@@ -29,6 +29,7 @@ import type { PiPane } from "../server/pi-visual/identity.ts";
 import type { ViewerSecret } from "../server/pi-visual/viewers.ts";
 import type { VisualDependencies } from "../server/pi-visual/service.ts";
 import { SshConnection } from "../server/ssh.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-web-ui-gui-view-"));
@@ -82,7 +83,7 @@ const until = async (done: () => boolean | Promise<boolean>, what: string, ms = 
 const desktopColour = (page: Page) => page.evaluate(() => {
   const canvas = document.querySelector(".pi-desktop-display canvas") as HTMLCanvasElement | null;
   const pixel = canvas?.getContext("2d")?.getImageData(20, 20, 1, 1).data;
-  return pixel ? [pixel[0], pixel[1], pixel[2]] : null;
+  return pixel ? [pixel[0]!, pixel[1]!, pixel[2]!] : null;
 });
 const near = (a: readonly number[] | null, b: readonly number[]) => !!a && a.every((value, index) => Math.abs(value - b[index]!) <= 6);
 
@@ -149,6 +150,7 @@ try {
     const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
     await new Promise<void>((resolve) => proxy.listen(local, "127.0.0.1", resolve));
     proxies.push(proxy);
+    return { listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
   const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
@@ -162,7 +164,7 @@ try {
 
   const browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
   stops.unshift(() => void browser.close());
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US" });
+  const context = await appContext(browser, { viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   failurePage = page;
   const errors: string[] = [];
@@ -199,8 +201,8 @@ try {
     await dialog.getByText("View only: input is blocked").waitFor();
     const before = g.inputs.length;
     await screen.focus(); await page.keyboard.press("z");
-    // fixed wait: proving that nothing arrives after switching back to view-only
-    await Bun.sleep(300);
+    // nothing arrives after switching back to view-only
+    for (const deadline = Date.now() + 300; g.inputs.length === before && Date.now() < deadline;) await Bun.sleep(25);
     assert.equal(g.inputs.length, before, "view-only again passes no input");
     assert.equal(g.connects.length, connects, "the same connection throughout");
     assert.ok(!g.inputs.some((row) => row[0] === "pi-input"), "the switch never reaches guacd");
@@ -242,8 +244,8 @@ try {
   await dialog.getByRole("button", { name: "Close" }).click();
   await until(() => localGuacd.sockets.size === 0, "closing ends that guacd connection");
   // the command was one: nothing opens again after it closed
-  // fixed wait: proving that no second desktop opens (the server watches Pi's log for 10 s after an Enter)
-  await Bun.sleep(1500);
+  // no second desktop opens (the server watches Pi's log for 10 s after an Enter)
+  for (const deadline = Date.now() + 1500; Date.now() < deadline && await dialog.count() === 0;) await Bun.sleep(50);
   assert.equal(await dialog.count(), 0, "a desktop opened once per command");
 
   // 2. a name no desktop has fails clearly, and opens nothing else

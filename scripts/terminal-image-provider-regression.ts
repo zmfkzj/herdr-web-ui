@@ -41,6 +41,7 @@ import { createServer } from "../server/index.ts";
 import { agentGet, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import { socketPath } from "../server/bridge.ts";
 import { SshConnection } from "../server/ssh.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRow } from "./shown-rows.ts";
 import { responsesProvider, type ScriptedCall } from "./fixtures/responses-provider.ts";
@@ -104,7 +105,7 @@ const result: Record<string, unknown> = { mode, package: pkg, umbrella, integrat
 try {
   const browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
   stops.unshift(() => void browser.close());
-  const context = await browser.newContext({ viewport: { width: 1600, height: 1400 }, locale: "en-US", deviceScaleFactor: 1 });
+  const context = await appContext(browser, { viewport: { width: 1600, height: 1400 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   failurePage = page;
 
@@ -168,6 +169,7 @@ try {
     const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
     await new Promise<void>((done) => proxy.listen(local, "127.0.0.1", done));
     proxies.push(proxy);
+    return { listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
   const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });

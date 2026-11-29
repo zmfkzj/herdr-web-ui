@@ -35,6 +35,7 @@ import { createServer } from "../server/index.ts";
 import { paneSendKeys, paneSendText, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import { socketPath } from "../server/bridge.ts";
 import { SshConnection } from "../server/ssh.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRows } from "./shown-rows.ts";
 
@@ -163,6 +164,7 @@ try {
     const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
     await new Promise<void>((done) => proxy.listen(local, "127.0.0.1", done));
     proxies.push(proxy);
+    return { listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
   const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
@@ -176,7 +178,7 @@ try {
 
   const browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
   stops.unshift(() => void browser.close());
-  const context = await browser.newContext({ viewport: { width: 1200, height: 800 }, locale: "en-US" });
+  const context = await appContext(browser, { viewport: { width: 1200, height: 800 } });
   await context.addInitScript((id) => {
     Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
     localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "direct" }));
@@ -227,8 +229,8 @@ try {
     const before = sent.length;
     await input.press(shortcut);
     await until(() => sent.length > before, `${shortcut} sends a frame`);
-    // fixed wait: proves that no further frame follows the first (an ESC CR beside the key would come here)
-    await page.waitForTimeout(settle);
+    // for `settle` ms no further frame may follow the first (an ESC CR beside the key would come here)
+    for (const deadline = Date.now() + settle; sent.length === before + 1 && Date.now() < deadline;) await Bun.sleep(25);
     return sent.slice(before);
   };
   const ALT_ENTER: Sent[] = [{ type: "keys", keys: ["alt+enter"] }];
@@ -271,15 +273,15 @@ try {
     });
     await page.screenshot({ path: join(evidence, `${label}-follow-up-queued.png`) });
     assert.deepEqual(followFrames, ALT_ENTER, `${label}: one Alt+Enter while answering is one alt+enter key`);
-    // fixed wait: proves that pi sends no request for the follow-up in this time
-    await page.waitForTimeout(NO_REQUEST_WAIT_MS);
+    // pi sends no request for the follow-up in this time
+    for (const deadline = Date.now() + NO_REQUEST_WAIT_MS; requestsOf(followUp) === 0 && Date.now() < deadline;) await Bun.sleep(25);
     assert.equal(requestsOf(followUp), 0, `${label}: the follow-up waits for the answer`);
     model.release(first);
     await until(() => requestsOf(followUp) === 1, `${label}: pi sends the follow-up after the answer`);
     await shows(`answered ${followUp}`, `${label}: pi shows the follow-up's answer`);
     await page.screenshot({ path: join(evidence, `${label}-follow-up-answered.png`) });
-    // fixed wait: proves that pi sends no request for the follow-up in this time
-    await page.waitForTimeout(NO_REQUEST_WAIT_MS);
+    // pi sends no second request for the follow-up in this time
+    for (const deadline = Date.now() + NO_REQUEST_WAIT_MS; requestsOf(followUp) === 1 && Date.now() < deadline;) await Bun.sleep(25);
     assert.equal(requestsOf(followUp), 1, `${label}: the follow-up is sent once`);
 
     // Shift+Enter still breaks pi's line, and Enter submits both lines as one message

@@ -20,6 +20,7 @@ import { herdrRpc, paneRead, paneSendKeys, paneSendText } from "../server/herdr/
 import { PtySession } from "../server/pty/session.ts";
 import { MachineRelay } from "../server/machine-relay.ts";
 import type { MachineManager } from "../server/machines.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import type { ServerMessage } from "../shared/protocol.ts";
 
@@ -109,7 +110,7 @@ try {
   }
 
   browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, locale: "en-US" });
+  const page = await (await appContext(browser, { viewport: { width: 1280, height: 850 } })).newPage();
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript((id) => localStorage.setItem(`ovis:view:${id}`, "terminal"), pane);

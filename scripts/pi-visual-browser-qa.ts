@@ -8,6 +8,7 @@ import { createServer as netServer, type Socket } from "node:net";
 import { chromium } from "playwright-core";
 import { PiVisualService, type PiPane } from "../server/pi-visual/service.ts";
 import { DesktopTunnel, instruction, InstructionParser } from "../server/pi-visual/guacamole.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
 const root=mkdtempSync(join(tmpdir(),"pi-visual-browser-"));const outputs=join(process.cwd(),"evidence","pi-visual");mkdirSync(outputs,{recursive:true});
@@ -54,7 +55,7 @@ try {
   process.env["HERDR_PI_GUACD_ENABLED"]="1";
   browser=await chromium.launch({executablePath:chromePath(),headless:true,args:["--no-sandbox"]});
   for(const [name,width,height] of [["desktop",1440,1000],["mobile",390,844]] as const){
-    const context=await browser.newContext({viewport:{width,height}});const page=await context.newPage();const failures:string[]=[];page.on("pageerror",error=>failures.push(error.message));
+    const context=await appContext(browser,{viewport:{width,height}});const page=await context.newPage();const failures:string[]=[];page.on("pageerror",error=>failures.push(error.message));
     await page.goto(`http://127.0.0.1:${server.port}`);await page.getByText("Pi workers and desktop",{exact:true}).click();await page.getByText("Review the visual interface").waitFor();
     await page.getByRole("button",{name:"Review fixture image"}).click();await page.getByRole("button",{name:"Add center comment"}).waitFor();
     await page.waitForFunction(()=>{const image=document.querySelector(".pi-review-image img") as HTMLImageElement|null;return image?.complete&&image.naturalWidth;});
@@ -110,8 +111,8 @@ try {
       assert.equal(sent().filter(p=>p[0]==="mouse").at(-1)?.[3],"0");
       const before=sent().length;
       await screen.focus();await page.keyboard.press("c");await screen.click({position:{x:80,y:20}});
-      // fixed wait: proving that nothing arrives after view-only
-      await Bun.sleep(300);
+      // nothing arrives after view-only
+      for(const deadline=Date.now()+300;sent().length===before&&Date.now()<deadline;){await Bun.sleep(25);}
       assert.equal(sent().length,before,"view-only after the switch passed no input");
       assert.equal(desktopTickets,tickets,"no new ticket for a switch");
       assert.equal(await page.getByLabel("One-time viewer password",{exact:true}).inputValue(),"");
@@ -122,8 +123,8 @@ try {
       await page.getByText(/did not confirm the input switch/).waitFor({timeout:10000});
       await page.getByText("View only: input is blocked",{exact:true}).waitFor();
       await screen.focus();await page.keyboard.press("d");
-      // fixed wait: proving that nothing arrives while the switch was unanswered
-      await Bun.sleep(300);
+      // nothing arrives while the switch was unanswered
+      for(const deadline=Date.now()+300;sent().length===before&&Date.now()<deadline;){await Bun.sleep(25);}
       assert.equal(sent().length,before,"an unanswered switch passed no input");
       dropSwitch=false;
       await page.screenshot({path:join(outputs,"desktop-switch-unanswered.png")});

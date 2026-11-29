@@ -3,7 +3,9 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { legacyName } from "../legacy-env.ts";
-import { spawnHcConnect } from "./connection.ts";
+import { spawnHcConnect } from "./hc-connect.ts";
+import { HcConnection, HcError } from "./connection.ts";
+import { FakeHcCore } from "./core.fake.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "ovis-hc-connect-env-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -25,11 +27,9 @@ it.skipIf(process.platform === "win32")("runs hc connect without the server's ow
     HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_TAB_ID: "w1:t1", HERDR_WORKSPACE_ID: "w1", HERDR_SOCKET_PATH: join(dir, "herdr.sock"), HERDR_AGENT: "claude", HERDR_BIN_PATH: "/usr/bin/herdr" };
   const user = { HC_SOCKET: join(dir, "hc.sock"), XDG_RUNTIME_DIR: join(dir, "run"), LANG: "ko_KR.UTF-8", SSH_AUTH_SOCK: join(dir, "agent.sock"), PATH: process.env["PATH"] ?? "/usr/bin:/bin" };
   const leaked = (env: Record<string, string>) => Object.keys(server).filter((name) => name in env);
-  // as runtime.ts hcEnv() hands it in (OVIS_HC_ENV over this process's env)
   const given = await connectEnv({ ...server, ...user });
   expect(leaked(given)).toEqual([]);
   expect(given).toMatchObject(user);
-  // and with no env given: this process's own, the usual case
   const saved = Object.fromEntries(Object.keys({ ...server, ...user }).map((name) => [name, process.env[name]]));
   Object.assign(process.env, server, user);
   try {
@@ -39,4 +39,18 @@ it.skipIf(process.platform === "win32")("runs hc connect without the server's ow
   } finally {
     for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
+});
+
+it("ends a line whole though its onEnd throws: the call waiting on it is refused and the transport killed, then the error reaches the caller", async () => {
+  const core = new FakeHcCore();
+  let kills = 0;
+  const hc = new HcConnection(() => {
+    const transport = core.transport();
+    const kill = transport.kill.bind(transport);
+    transport.kill = () => { kills++; kill(); };
+    return transport;
+  }, { onEnd: () => { throw new Error("the owner broke"); } });
+  const waiting = hc.call("machine.list", {}).then(() => "answered", (error: unknown) => (error instanceof HcError ? error.kind : "other"));
+  expect(() => hc.close()).toThrow("the owner broke");
+  expect({ call: await waiting, kills }).toEqual({ call: "closed", kills: 1 });
 });

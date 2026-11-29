@@ -1,3 +1,4 @@
+/// <reference path="../../lib/pi-visual/guacamole.d.ts" />
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";

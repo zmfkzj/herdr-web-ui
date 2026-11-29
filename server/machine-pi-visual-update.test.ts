@@ -66,7 +66,7 @@ async function scenario<T>(options: Options, act: (context: Context) => Promise<
       throw new Error(`Unexpected remote command: ${script}`);
     };
     SshConnection.prototype.forward = async (local: number, _remote: number) => {
-      relays.push(Bun.serve({ hostname: "127.0.0.1", port: local,
+      const relay = Bun.serve({ hostname: "127.0.0.1", port: local,
         fetch(request, server) {
           if (request.headers.get("authorization") !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
           const path = new URL(request.url).pathname;
@@ -79,7 +79,9 @@ async function scenario<T>(options: Options, act: (context: Context) => Promise<
           if (path === "/ws" && server.upgrade(request, { data: undefined })) return;
           return new Response("not found", { status: 404 });
         }, websocket: { message() {} },
-      }));
+      });
+      relays.push(relay);
+      return { listening: () => relay.port !== undefined, close: async () => { relay.stop(true); } };
     };
     const first = await until(manager.setup({ destination: "fixture-only" }).id);
     expect(first.phase).toBe("connected");

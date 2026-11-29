@@ -1,22 +1,21 @@
 /**
- * Inline images in the terminal (docs/terminal-images.md). The pi images extension marks each
- * row of an image it draws natively with one linked U+2800 cell right of the image; herdr keeps
- * the link, not the pixels. This module finds those cells on the xterm screen, fetches each image
- * from the pane's own pi session, and draws it over its rows in a layer above the text.
+ * Pictures in the terminal (docs/terminal-images.md). libghostty draws the sixel, iTerm2 and Kitty
+ * pictures a program writes into the stream, within the caps useTerminalImages sets: that section comes first.
  *
- * Nothing here writes to the terminal, reads its scrollback or decides what a cell holds: the
- * attach stream stays the truth. A marker cell counts from the print that wrote it under its link
- * until anything else is written over it, it is erased, or the screen moves; the image only when
- * the server finds it in the session the marker names with the digest it names.
+ * The rest draws pi's own images: the pi images extension marks each row of an image it draws natively
+ * with one linked U+2800 cell right of the image; herdr keeps the link, not the pixels. libghostty keeps
+ * that link on the cell it was printed under, so this module reads the marker cells off the rows in view,
+ * fetches each image from the pane's own pi session, and draws it over its rows in a layer above the text.
  *
- * The xterm image addon, which draws sixel and iTerm2 pictures a program
- * writes into the stream, is loaded here too (useTerminalImages, holdForPictures): its section comes first.
+ * Nothing here writes to the terminal or decides what a cell holds: the attach stream stays the truth. A
+ * marker cell counts while it shows U+2800 under its link: anything printed over it, an erase or a reset
+ * takes it away, and a scroll or a reflow moves it with its row. The image is drawn only when the server
+ * finds it in the session the marker names with the digest it names.
  */
-import { useEffect, useRef } from "react";
-import type { IBuffer, IDisposable, Terminal } from "@xterm/xterm";
-import type { IImageAddonOptions, ImageAddon } from "@xterm/addon-image";
-import { itermPictures, type OscStreamHandler, type PictureFeed, type PictureLimits } from "./itermPictures.ts";
-
+import { useEffect } from "react";
+import type { GhosttyTerminal } from "./ghostty/terminal.ts";
+import type { PictureLimits } from "./itermPictures.ts";
+import type { ScreenLine, ScreenRows } from "./terminalScreen.ts";
 import { machinePath } from "../../shared/machines.ts";
 import { attachmentFileName, mentionFileName, type GalleryImage } from "./imageViewer.ts";
 import {
@@ -32,348 +31,71 @@ import {
   type TerminalImagePlacement,
 } from "../../shared/terminal-images.ts";
 
-/**
- * Caps on what a pane's pictures may hold in this tab. Decoded pictures are RGBA in memory, four bytes
- * a pixel: the addon's own defaults (16 megapixels a picture, 128 MB stored) suit a desk, not a phone's
- * WebView, which a tab past its memory share is reloaded from. Past the stored cap the oldest picture
- * goes first; one larger than the pixel cap is not drawn at all.
- */
-export function terminalImageOptions(coarse: boolean): IImageAddonOptions {
+/** Caps on inline picture payloads and decoded pixels; a phone WebView gets a smaller budget. */
+export function terminalImageOptions(coarse: boolean): PictureLimits {
   return coarse
-    ? { pixelLimit: 2048 * 2048, storageLimit: 16, sixelSizeLimit: 8_000_000, iipSizeLimit: 8_000_000 }
-    : { pixelLimit: 4096 * 4096, storageLimit: 64 };
+    ? { pixelLimit: 2048 * 2048, sixelSizeLimit: 8_000_000, sizeLimit: 8_000_000 }
+    : { pixelLimit: 4096 * 4096, sixelSizeLimit: 25_000_000, sizeLimit: 20_000_000 };
 }
 
-interface Loaded {
-  addon: ImageAddon;
-  /** the window reports the terminal answered before the addon turned its pixel size reports on */
-  windowOptions: Terminal["options"]["windowOptions"];
-  /** whether the setting is on for it now */
-  enabled: boolean;
-  /** drops a multipart iTerm2 picture still coming in (lib/itermPictures.ts) */
-  resetPictures(): void;
-}
-
-/**
- * Registers an OSC handler that is fed a payload piece by piece on xterm's own parser, as the addon does.
- * xterm's public handlers take the payload as one string and are not called for one past 10,000,000
- * characters: such a picture went past them. Null where the parser is not where xterm 6 keeps it.
- */
-export function registerOscStream(terminal: Terminal, ident: number, handler: OscStreamHandler): IDisposable | null {
-  type Parser = { registerOscHandler?(ident: number, handler: OscStreamHandler): IDisposable };
-  const parser = (terminal as unknown as { _core?: { _inputHandler?: { _parser?: Parser } } })._core?._inputHandler?._parser;
-  return typeof parser?.registerOscHandler === "function" ? parser.registerOscHandler(ident, handler) : null;
-}
-
-const SWALLOW: OscStreamHandler = { start() {}, put() {}, end: () => true };
-
-/**
- * The addon's own iTerm2 decoder, fed a whole `File=` payload as the parser would feed it: the addon has
- * no public way in, and lib/itermPictures.ts hands it the pictures it cannot read as they came. Null
- * where an addon of another version keeps it elsewhere: those pictures are then left to the addon.
- */
-function iipFeed(addon: ImageAddon): PictureFeed | null {
-  const iip = (addon as unknown as { _handlers?: Map<string, Partial<OscStreamHandler>> })._handlers?.get("iip");
-  if (typeof iip?.start !== "function" || typeof iip.put !== "function" || typeof iip.end !== "function") return null;
-  const handler = iip as OscStreamHandler;
-  const chunk = new Uint32Array(0x10000);
-  return (payload) => {
-    handler.start();
-    for (let at = 0; at < payload.length; at += chunk.length) {
-      const end = Math.min(payload.length, at + chunk.length);
-      for (let i = at; i < end; i++) chunk[i - at] = payload.charCodeAt(i);
-      handler.put(chunk, 0, end - at);
-    }
-    return handler.end(true);
-  };
-}
-
-/**
- * One addon for a terminal's whole life, loaded the first time pictures are on. A cell keeps the id of
- * the picture drawn in it, and a new addon numbers its pictures from 1 again: loaded anew after being
- * disposed, it drew its first picture into every cell an old picture 1 had left.
- */
-const loaded = new WeakMap<Terminal, Loaded>();
-
-/** output held for a terminal until its pictures are decided (holdForPictures), with what resumes it */
-const holding = new WeakMap<Terminal, { resumes: Array<() => void>; timer: ReturnType<typeof setTimeout> }>();
-/** the addon's chunk did not load: no output waits for it again */
-let unavailable = false;
-/**
- * How long output waits for the addon's chunk: a stalled fetch (a phone on a slow link) must not stop the
- * pane. The mount acknowledges what waits, so the server's flow control (server/output-window.ts) does not
- * take the wait for a reader that stopped.
- */
-const PICTURES_WAIT_MS = 1000;
-/** terminals that waited that long once: their output no longer waits, a picture before the addon is lost */
-const waitedOut = new WeakSet<Terminal>();
-const release = (terminal: Terminal): void => {
-  const held = holding.get(terminal);
-  if (held === undefined) return;
-  holding.delete(terminal);
-  clearTimeout(held.timer);
-  for (const resume of held.resumes) resume();
-};
-
-/**
- * Output that may hold a picture (an OSC 1337 or a DCS, sixel's form) waits for the addon: xterm drops a
- * picture parsed before it, and with no choice stored the addon loads only once the server listed its
- * features, as the first output comes (#3184). True when `resume` is called once useTerminalImages has
- * turned pictures on or off for this terminal, or once PICTURES_WAIT_MS passed; false when nothing need wait.
- */
-/**
- * A DCS or an OSC 1337, or a frame ending inside an OSC 1337's introducer (split across two frames). A frame
- * ending in a bare ESC does not wait: most are a key sequence's first byte, and a DCS split there is rare.
- */
-const PICTURE_START = /\x1bP|1337;|\x1b\](?:1(?:3(?:37?)?)?)?$/;
-
-export function holdForPictures(terminal: Terminal, data: string, resume: () => void): boolean {
-  if (unavailable || waitedOut.has(terminal) || loaded.get(terminal)?.enabled === true || !PICTURE_START.test(data)) return false;
-  const held = holding.get(terminal);
-  if (held) held.resumes.push(resume);
-  else holding.set(terminal, { resumes: [resume], timer: setTimeout(() => { waitedOut.add(terminal); release(terminal); }, PICTURES_WAIT_MS) });
-  return true;
-}
-
-/** Build-time constant: on only in the browser lane's demo build (lib/crashProbe.ts). */
-declare const __HERDR_TEST_HOOKS__: boolean;
-
-/** the colour at a picture's top left corner, for the browser scripts' probe */
-function pictureColour(picture: CanvasImageSource | undefined): number[] | null {
-  if (picture === undefined) return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = 1;
-  canvas.height = 1;
-  const context = canvas.getContext("2d")!;
-  context.drawImage(picture, 0, 0);
-  return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)];
-}
-
-const SIZE_REPORTS = { getWinSizePixels: true, getCellSizePixels: true, getWinSizeChars: true };
-
-/**
- * Settings -> Terminal -> Pictures in the terminal: draws sixel and iTerm2 inline images (imgcat,
- * img2sixel, chafa, yazi) with xterm's image addon, loaded only once the setting is on. It does not
- * draw kitty's graphics protocol. The pictures reach the tab only where the attach stream carries
- * them: herdr-core passes a pane's output on as it is, herdr draws the pane from its own grid again
- * and drops them; a pane drawn again (attached anew) comes back without its pictures either way.
- */
-/** whether xterm draws iTerm2 and sixel pictures in this terminal (Pictures in the terminal is on and loaded) */
-export function terminalDrawsPictures(terminal: Terminal): boolean {
-  return loaded.get(terminal)?.enabled === true;
-}
-
-export function useTerminalImages(terminal: Terminal | null, enabled: boolean, coarse: boolean): void {
-  // the addon takes the caps of the pointer at the moment it loads, not at the moment its import began
-  const coarseRef = useRef(coarse);
-  coarseRef.current = coarse;
+export function useTerminalImages(terminal: GhosttyTerminal | null, enabled: boolean, coarse: boolean): void {
   useEffect(() => {
-    if (terminal === null) return;
-    const present = loaded.get(terminal);
-    if (!enabled) {
-      release(terminal);
-      if (present === undefined) return;
-      // off: its pictures go, and the next ones are taken before the addon sees them
-      present.addon.reset();
-      // an iTerm2 picture still decoding places itself once done: cleared again after what came before
-      // (the parser waits for a decode before it reads on)
-      terminal.write("", () => { if (!present.enabled) present.addon.reset(); });
-      present.enabled = false;
-      present.resetPictures();
-      terminal.options.windowOptions = present.windowOptions;
-      const swallowed: IDisposable[] = [
-        terminal.parser.registerDcsHandler({ final: "q" }, () => true),
-        registerOscStream(terminal, 1337, SWALLOW) ?? terminal.parser.registerOscHandler(1337, () => true),
-      ];
-      return () => { for (const handler of swallowed) handler.dispose(); };
-    }
-    if (present !== undefined) {
-      present.enabled = true;
-      terminal.options.windowOptions = { ...present.windowOptions, ...SIZE_REPORTS };
-      release(terminal);
-      return;
-    }
-    let gone = false;
-    import("@xterm/addon-image").then(({ ImageAddon }) => {
-      if (gone || loaded.has(terminal)) return;
-      // the addon turns xterm's pixel size reports on (the bridge passes the cell size on to hc, which
-      // answers the program with it); turned off, the terminal answers as it did before
-      const windowOptions = { ...terminal.options.windowOptions };
-      const options = terminalImageOptions(coarseRef.current);
-      const addon = new ImageAddon(options);
-      terminal.loadAddon(addon);
-      // registered after the addon, so it reads each iTerm2 payload first (xterm asks the newest handler first)
-      const feed = iipFeed(addon);
-      const limits: PictureLimits = { sizeLimit: options.iipSizeLimit ?? 20_000_000, pixelLimit: options.pixelLimit ?? 16_777_216 };
-      const pictures = feed && itermPictures(feed, () => limits);
-      const entry: Loaded = { addon, windowOptions, enabled: true, resetPictures: () => pictures?.reset() };
-      // xterm feeds every handler each piece and asks only at the end who takes it: while off, a payload
-      // that began then is not held here
-      let taking = false;
-      const stream: OscStreamHandler | null = pictures && {
-        start: () => { taking = entry.enabled; pictures.stream.start(); },
-        put: (data, start, end) => { if (taking) pictures.stream.put(data, start, end); },
-        end: (success) => pictures.stream.end(success && taking),
-      };
-      if (pictures && stream && !registerOscStream(terminal, 1337, stream)) terminal.parser.registerOscHandler(1337, pictures.handle);
-      // XTSMGRAPHICS goes unanswered, as without the addon: hc leaves it to its viewers, and two
-      // browsers on one pane answered it late, into the program's next read (measured on hc 0.1.17).
-      // xterm disposes the handler with the terminal, as it does the addon.
-      terminal.parser.registerCsiHandler({ prefix: "?", final: "S" }, () => true);
-      loaded.set(terminal, entry);
-      if (typeof __HERDR_TEST_HOOKS__ === "boolean" && __HERDR_TEST_HOOKS__ && terminal.element) {
-        // browser scripts ask which picture a cell holds (never in a release build)
-        Object.assign(terminal.element, { imageAt: (col: number, row: number) => pictureColour(addon.getImageAtBufferCell(col, row)) });
-      }
-    }, (error: unknown) => {
-      unavailable = true;
-      console.error("terminal pictures could not be loaded", error);
-    }).finally(() => { if (!gone) release(terminal); });
-    return () => {
-      gone = true;
-      release(terminal);
-    };
-    // the caps are the ones of the screen the addon was loaded on; a change of pointer moves the stored cap below
-  }, [terminal, enabled]);
-
-  useEffect(() => {
-    const present = terminal === null ? undefined : loaded.get(terminal);
-    if (present !== undefined) present.addon.storageLimit = terminalImageOptions(coarse).storageLimit!;
-  }, [terminal, coarse]);
+    if (terminal) terminal.pictureLimits = enabled ? terminalImageOptions(coarse) : null;
+  }, [terminal, enabled, coarse]);
 }
 
 // Pi image markers (docs/terminal-images.md)
 
-/** More marker cells than a screen can honestly hold are forged: the rest are not recorded. */
+/** More marker cells than a screen can honestly hold are forged: the rest are not read. */
 export const MAX_MARKER_CELLS = 2048;
 
-interface Cursor { x: number; y: number }
+/** What the markers are read from: the terminal's rows, history first, and the first one in view. */
+export type MarkerRows = Pick<ScreenRows, "viewportY" | "getLine">;
 
-/**
- * The marker cells written to one screen. herdr's attach stream only places the cursor and
- * writes cells (it never scrolls), and a cell it rewrites comes with its link or without one, so
- * a cell is a marker exactly when the last print over it was the one character printed under a
- * marker link. Writes are followed as the parser makes them (`hyperlink`, `printed`, `shifted`);
- * erasing is caught by the cell no longer showing U+2800 (`validate`); anything that moves rows
- * (a scroll, a wrapping print, inserted or deleted lines) forgets every marker, failing closed
- * until herdr writes them again.
- */
-export class TerminalImageMarkers {
-  #cells = new Map<string, MarkerCell>();
-  /** the marker link the stream has open (until its next OSC 8), and whether nothing was printed under it yet */
-  #open: { marker: TerminalImageMarker; fresh: boolean } | null = null;
-
-  /**
-   * An OSC 8 payload (`params;uri`): it ends the link before it and may open a marker link.
-   * Answers whether it was an image marker link (valid or not).
-   */
-  hyperlink(payload: string): boolean {
-    this.#open = null;
-    const separator = payload.indexOf(";");
-    if (separator === -1) return false;
-    const uri = payload.slice(separator + 1);
-    if (!uri.startsWith(TERMINAL_IMAGE_SCHEME)) return false;
-    const marker = parseTerminalImageMarker(uri);
-    if (marker !== null) this.#open = { marker, fresh: true };
-    return true;
-  }
-
-  /**
-   * Characters were printed, the cursor going from `from` to `to`. On one row they covered
-   * [from.x, to.x) (insert mode pushes the rest of the row along; a print that does not advance
-   * changed the cell before or the last one); those cells stop being markers, but for the single
-   * cell printed first under a fresh marker link, which becomes one. A print that left its row
-   * wrapped, and may have scrolled: every marker is forgotten.
-   */
-  printed(from: Cursor, to: Cursor, cols: number, insert = false): void {
-    const open = this.#open;
-    if (open) this.#open = { marker: open.marker, fresh: false };
-    if (this.#cells.size === 0 && !open?.fresh) return;
-    if (to.y !== from.y || to.x < from.x) {
-      this.clear();
-      return;
-    }
-    const start = to.x === from.x ? from.x - 1 : from.x;
-    const end = insert ? cols : Math.max(to.x, from.x + 1);
-    for (let x = Math.max(0, start); x < end; x++) this.#cells.delete(`${x},${from.y}`);
-    if (open?.fresh && to.x === from.x + 1 && from.x < cols && from.y >= 0) {
-      if (this.#cells.size >= MAX_MARKER_CELLS) return;
-      this.#cells.set(`${from.x},${from.y}`, { x: from.x, y: from.y, marker: open.marker });
-    }
-  }
-
-  /** Cells of row `y` from `x` on moved sideways (inserted or deleted characters). */
-  shifted(at: Cursor): void {
-    for (const [key, cell] of this.#cells) if (cell.y === at.y && cell.x >= at.x) this.#cells.delete(key);
-  }
-
-  /** Drop the cells that no longer show the marker character; true when any went. */
-  validate(charAt: (x: number, y: number) => string | undefined): boolean {
-    let changed = false;
-    for (const [key, cell] of this.#cells) {
-      if (charAt(cell.x, cell.y) === TERMINAL_IMAGE_MARKER_CHAR) continue;
-      this.#cells.delete(key);
-      changed = true;
-    }
-    return changed;
-  }
-
-  /** Forget every marker cell (the screen moved, or is another one). */
-  clear(): void { this.#cells.clear(); }
-
-  /** A terminal reset: no cell and no open link survive it. */
-  reset(): void {
-    this.#cells.clear();
-    this.#open = null;
-  }
-
-  has(x: number, y: number): boolean { return this.#cells.has(`${x},${y}`); }
-
-  get size(): number { return this.#cells.size; }
-
-  placements(screen: { cols: number; rows: number }, charAt: (x: number, y: number) => string | undefined = () => undefined): TerminalImagePlacement[] {
-    // a U+2800 that is no marker where a marker could be: one overwritten without its link
-    const bare = (x: number, y: number) => !this.has(x, y) && charAt(x, y) === TERMINAL_IMAGE_MARKER_CHAR;
-    return terminalImagePlacements(this.#cells.values(), screen, bare);
-  }
+/** The marker cells in view, by view coordinates, and whether a cell in view shows U+2800 without being one. */
+export interface ScreenMarkers {
+  cells: MarkerCell[];
+  bare(x: number, y: number): boolean;
 }
 
-/** The character a screen cell shows, by cursor coordinates (rows from the active buffer's base). */
-export function screenCharAt(buffer: IBuffer, x: number, y: number): string | undefined {
-  return buffer.getLine(buffer.baseY + y)?.getCell(x)?.getChars();
-}
-
-type PrintHandler = { print: (data: Uint32Array, start: number, end: number) => void };
-
 /**
- * Follow what one terminal's parser writes, for `markers`: its prints, and the controls that move
- * cells. xterm 5.5 has no public print hook, so this terminal's own InputHandler `print` is wrapped
- * (the parser calls it through the instance); without that internal, null, and no image is drawn.
+ * The marker cells of the rows in view: a cell that shows U+2800 and keeps an `x-pi-image:` link that is a
+ * marker. A marker is one cell: a run of U+2800 printed under one link (beside each other on a row) is a
+ * link's text, and none of it counts. `bare` is a U+2800 in view that is no marker (one written over
+ * without its link). At most MAX_MARKER_CELLS are read.
  */
-export function followTerminalWrites(term: Terminal, markers: TerminalImageMarkers): IDisposable | null {
-  const handler = (term as unknown as { _core?: { _inputHandler?: Partial<PrintHandler> } })._core?._inputHandler;
-  if (!handler || typeof handler.print !== "function" || Object.prototype.hasOwnProperty.call(handler, "print")) return null;
-  const original = handler.print;
-  const cursor = (): Cursor => ({ x: term.buffer.active.cursorX, y: term.buffer.active.cursorY });
-  function print(this: PrintHandler, data: Uint32Array, start: number, end: number): void {
-    const from = cursor();
-    original!.call(this, data, start, end);
-    markers.printed(from, cursor(), term.cols, term.modes.insertMode);
+export function screenMarkers(rows: MarkerRows, screen: { cols: number; rows: number }): ScreenMarkers {
+  const lines = new Map<number, ScreenLine | undefined>();
+  const lineAt = (y: number): ScreenLine | undefined => {
+    if (!lines.has(y)) lines.set(y, y >= 0 && y < screen.rows ? rows.getLine(rows.viewportY + y) : undefined);
+    return lines.get(y);
+  };
+  const shows = (line: ScreenLine, x: number): boolean => x >= 0 && x < line.length && line.translateToString(false, x, x + 1) === TERMINAL_IMAGE_MARKER_CHAR;
+  const parsed = new Map<string, TerminalImageMarker | null>();
+  const cells: MarkerCell[] = [];
+  const found = new Set<string>();
+  read: for (let y = 0; y < screen.rows; y++) {
+    const line = lineAt(y);
+    if (!line?.hyperlink) continue;
+    const width = Math.min(line.length, screen.cols);
+    for (let x = 0; x < width; x++) {
+      const uri = line.hyperlink(x);
+      if (uri === null || !uri.startsWith(TERMINAL_IMAGE_SCHEME) || !shows(line, x)) continue;
+      // another U+2800 beside it under the same link: printed as one run, no marker
+      if ((x > 0 && line.hyperlink(x - 1) === uri && shows(line, x - 1)) || (x + 1 < line.length && line.hyperlink(x + 1) === uri && shows(line, x + 1))) continue;
+      let marker = parsed.get(uri);
+      if (marker === undefined) { marker = parseTerminalImageMarker(uri); parsed.set(uri, marker); }
+      if (marker === null) continue;
+      cells.push({ x, y, marker });
+      found.add(`${x},${y}`);
+      if (cells.length >= MAX_MARKER_CELLS) break read;
+    }
   }
-  handler.print = print;
-  const forget = () => { markers.clear(); return false; };
-  const shift = () => { markers.shifted(cursor()); return false; };
-  const disposables: IDisposable[] = [
-    // a scroll (a line feed or a wrap at the bottom, IND, NEL) moves every row
-    term.onScroll(() => markers.clear()),
-    ...["S", "T", "L", "M"].map((final) => term.parser.registerCsiHandler({ final }, forget)),
-    ...["@", "P"].map((final) => term.parser.registerCsiHandler({ final }, shift)),
-    term.parser.registerEscHandler({ final: "M" }, forget),
-  ];
   return {
-    dispose: () => {
-      if (handler.print === print) delete handler.print;
-      for (const disposable of disposables) disposable.dispose();
+    cells,
+    bare: (x, y) => {
+      const line = lineAt(y);
+      return line !== undefined && !found.has(`${x},${y}`) && shows(line, x);
     },
   };
 }
@@ -567,6 +289,9 @@ export class TerminalImageLoader {
   /** Images decoded now (for tests). */
   get cached(): number { return [...this.#entries.values()].filter((entry) => entry.state === "ready").length; }
 
+  /** Images fetched or decoded now (for tests). */
+  get loading(): number { return [...this.#entries.values()].filter((entry) => entry.state === "loading").length; }
+
   /** Forget everything decoded or pending (the terminal went away). */
   dispose(): void {
     this.#disposed = true;
@@ -654,20 +379,25 @@ export function terminalImageGallery(machineId: string, paneId: string, placemen
   };
 }
 
+
+/** What a layer draws over: the terminal's grid and its rows, and its element once it is open. */
+export interface ImageTerminal {
+  readonly cols: number;
+  readonly rows: number;
+  readonly buffer: { readonly active: MarkerRows };
+  readonly element?: HTMLElement | undefined;
+}
+
 /**
  * The layer one terminal draws its images in: a box over `.xterm-screen`, clipped to it, that
  * takes no pointer events but on the images themselves: a click on one runs `onOpen` with its
  * placement (the pane opens it in the image viewer); a press there starts no terminal selection.
- * Placements are recomputed after each parsed write; an image loading for a placement that has
- * since gone is not drawn. Without a way to follow the terminal's writes (another xterm build),
- * nothing is drawn.
+ * Placements are read again on the frame after each drawn one (the mount calls `schedule`) once a
+ * marker link went by since the last reset, or while something is drawn; an image loading for a
+ * placement that has since gone is not drawn.
  */
 export class TerminalImageLayer {
-  readonly markers = new TerminalImageMarkers();
   readonly loader: TerminalImageLoader;
-  /** whether writes are followed; false draws nothing */
-  readonly following: boolean;
-  #follow: IDisposable | null;
   #layer: HTMLDivElement | null = null;
   #shown = new Map<string, HTMLDivElement>();
   /** what each drawn box shows now, for its click */
@@ -675,45 +405,46 @@ export class TerminalImageLayer {
   /** runs when an image drawn in the terminal is clicked */
   onOpen: ((placement: TerminalImagePlacement, image: LoadedImage) => void) | null = null;
   #placements: TerminalImagePlacement[] = [];
+  /** a marker link was written since the last reset: until then no row is read */
+  #marked = false;
   #frame: number | null = null;
   #resize: ResizeObserver | null = null;
   #disposed = false;
 
   constructor(
-    private readonly term: Terminal,
+    private readonly term: ImageTerminal,
     private readonly source: (placement: TerminalImagePlacement) => TerminalImageSource | null,
     loader?: TerminalImageLoader,
   ) {
     this.loader = loader ?? new TerminalImageLoader();
     // an image that became ready, or may be asked for again, is drawn where it is wanted now
     this.loader.onChange = () => this.#render();
-    this.#follow = followTerminalWrites(term, this.markers);
-    this.following = this.#follow !== null;
   }
 
-  /** The OSC 8 handler's view: a link ends, a marker link may open. */
+  /** The OSC 8 handler's view of a link the stream opens or ends: a marker link makes the rows worth reading. */
   hyperlink(payload: string): void {
-    this.markers.hyperlink(payload);
+    const separator = payload.indexOf(";");
+    if (separator !== -1 && payload.startsWith(TERMINAL_IMAGE_SCHEME, separator + 1)) this.#marked = true;
   }
 
-  /** Everything drawn so far stops counting (a resize, another pane, a buffer switch). */
+  /** The cells moved by themselves (a resize, a reflow): what is drawn goes until the rows are read again. */
   clear(): void {
-    this.markers.clear();
     this.#placements = [];
     this.#render();
+    this.schedule();
   }
 
-  /** A terminal reset (RIS): no marker cell and no open link survive it. */
+  /** Another pane, or a reset: nothing is drawn, and no row is read until a marker link comes again. */
   reset(): void {
-    this.markers.reset();
+    this.#marked = false;
     this.#placements = [];
     this.#render();
   }
 
-  /** After a parsed write: re-read the marker cells on the next frame. */
+  /** After a drawn frame: read the marker cells again on the next one. */
   schedule(): void {
     if (this.#disposed || this.#frame !== null) return;
-    if (this.markers.size === 0 && this.#placements.length === 0) return;
+    if (!this.#marked && this.#placements.length === 0) return;
     this.#frame = requestAnimationFrame(() => {
       this.#frame = null;
       this.update();
@@ -722,10 +453,9 @@ export class TerminalImageLayer {
 
   update(): void {
     if (this.#disposed) return;
-    const buffer = this.term.buffer.active;
-    const charAt = (x: number, y: number) => screenCharAt(buffer, x, y);
-    this.markers.validate(charAt);
-    this.#placements = this.following ? this.markers.placements({ cols: this.term.cols, rows: this.term.rows }, charAt) : [];
+    const screen = { cols: this.term.cols, rows: this.term.rows };
+    const markers = this.#marked ? screenMarkers(this.term.buffer.active, screen) : null;
+    this.#placements = markers ? terminalImagePlacements(markers.cells, screen, markers.bare) : [];
     this.#render();
   }
 
@@ -812,8 +542,6 @@ export class TerminalImageLayer {
 
   dispose(): void {
     this.#disposed = true;
-    this.#follow?.dispose();
-    this.#follow = null;
     if (this.#frame !== null) cancelAnimationFrame(this.#frame);
     this.#frame = null;
     for (const element of this.#shown.values()) element.remove();

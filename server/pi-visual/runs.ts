@@ -76,6 +76,8 @@ export class GuiViewRuns<C extends object> {
     private readonly now = Date.now,
     /** between two reads of a watched log; tests shorten it */
     private readonly pollMs = POLL_MS,
+    /** after each read of a watched log (tests wait for it) */
+    private readonly polled: () => void = () => {},
   ) {}
 
   /** `client` delivered an Enter to `paneId` at `at` (this server's clock, before the write). */
@@ -137,7 +139,7 @@ export class GuiViewRuns<C extends object> {
         watch.enters = watch.enters.filter((item) => item !== enter);
         this.ran(enter.client, paneId, run.worker, enter.at);
       }
-    } catch { /* an unreadable log or process ran nothing this server can name */ } finally { watch.busy = false; }
+    } catch { /* an unreadable log or process ran nothing this server can name */ } finally { watch.busy = false; this.polled(); }
     if (this.watches.get(paneId) !== watch) return;
     const now = this.now();
     watch.enters = watch.enters.filter((enter) => now - enter.at <= GUI_VIEW_RUN_MS);

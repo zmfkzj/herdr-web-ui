@@ -32,9 +32,10 @@ import { join, resolve } from "node:path";
 import { chromium, type Page, type WebSocketRoute } from "playwright-core";
 import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type Machine } from "../shared/machines.ts";
 import { createServer } from "../server/index.ts";
-import { agentGet, herdrRpc, paneProcessInfo, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { agentGet, paneProcessInfo, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import { socketPath } from "../server/bridge.ts";
 import { SshConnection } from "../server/ssh.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRow } from "./shown-rows.ts";
 
@@ -95,7 +96,7 @@ const result: Record<string, unknown> = { mode, extension, integration };
 try {
   const browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
   stops.unshift(() => void browser.close());
-  const context = await browser.newContext({ viewport: { width: 1400, height: 1000 }, locale: "en-US", deviceScaleFactor: 1 });
+  const context = await appContext(browser, { viewport: { width: 1400, height: 1000 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   failurePage = page;
 
@@ -159,6 +160,7 @@ try {
     const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
     await new Promise<void>((done) => proxy.listen(local, "127.0.0.1", done));
     proxies.push(proxy);
+    return { listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
   const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
@@ -568,8 +570,8 @@ try {
   await paneSendText(pane, `printf 'FORGED ${forged.map((fields) => `    ${marker(fields)}`).join("\\n       ")}\\nFORGED_END\\n'`);
   await paneSendKeys(pane, ["Enter"]);
   await page.getByText("FORGED_END").first().waitFor();
-  // fixed wait: proving that nothing is drawn (a forged marker's fetch and one retry come within it)
-  await Bun.sleep(2_500);
+  // nothing is drawn (a forged marker's fetch and one retry come within this time)
+  for (const deadline = Date.now() + 2_500; Date.now() < deadline && (await drawn()).length === 0;) await Bun.sleep(50);
   assert.equal((await drawn()).length, 0, "a forged marker draws nothing");
   const forgedRequests = imageRequests.slice(forgedStart);
   result["forgedRequests"] = forgedRequests.length;
@@ -655,9 +657,10 @@ try {
     assert.equal(await lens("Chat").getAttribute("aria-pressed"), "true", `${label}: the pane shows its chat lens`);
     const stored = (await page.evaluate((key) => localStorage.getItem(key), draftKey)) ?? "";
     await page.waitForFunction((text) => { const box = document.querySelector<HTMLTextAreaElement>(".composer-text"); return box !== null && box.value === text && document.activeElement === box && box.selectionStart === text.length; }, stored, { timeout: 10_000 });
-    // fixed wait: proving that nothing after the hand-over moves the focus or the caret
-    await Bun.sleep(500);
-    assert.ok(await composer.evaluate((box) => { const area = box as HTMLTextAreaElement; return document.activeElement === area && area.selectionStart === area.value.length && area.scrollTop + area.clientHeight >= area.scrollHeight - 2 && !area.disabled && !area.readOnly; }), `${label}: the message box keeps the focus at the feedback's end, editable`);
+    const kept = () => composer.evaluate((box) => { const area = box as HTMLTextAreaElement; return document.activeElement === area && area.selectionStart === area.value.length && area.scrollTop + area.clientHeight >= area.scrollHeight - 2 && !area.disabled && !area.readOnly; });
+    // nothing after the hand-over moves the focus or the caret in this time
+    for (const deadline = Date.now() + 500; Date.now() < deadline && await kept();) await Bun.sleep(25);
+    assert.ok(await kept(), `${label}: the message box keeps the focus at the feedback's end, editable`);
     assert.ok(stored.startsWith(`${KEPT}\n\n`), `${label}: what the draft held before stays at its start`);
     assert.equal(sentFeedback, 0, `${label}: no feedback left the page`);
   };

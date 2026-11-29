@@ -53,7 +53,8 @@ export function addDraft(machine: string,pane: string,text: string): void {
   if(draft.sending) throw new Error("A message is being sent. Try again afterwards.");
   const next=appendQuote(draft.text,text,MAX_COMPOSER_CHARS);
   if(next===null) throw new Error("Too long for the message draft");
-  composerDrafts.set(key,next);
+  // added after what is there, as a quote is: the files placed in the draft stay where they are
+  composerDrafts.set(key,next,"append");
   // the pane's composer shows it as soon as it is there (the chat lens), never sending it
   composerDrafts.reveal(key);
 }

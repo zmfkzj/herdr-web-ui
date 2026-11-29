@@ -3,18 +3,16 @@
  * service and carries the provider's return from the system browser over its loopback server; the
  * page finishes the sign-in itself with the PKCE verifier it kept, as a browser tab does.
  */
+import { AccountService } from "./service.ts";
 import { beginSignIn, finishOwnSignIn } from "./signin.ts";
 import { ACCOUNT_PROVIDERS } from "./store.ts";
 import type { AccountProvider, AccountSession, AccountStore } from "./store.ts";
 
-/** What the desktop app's preload offers its server's pages, when it names an account service. */
 export interface DesktopAccountBridge {
   readonly service: string;
-  /** the sign-ins the service offers; GitHub alone when none is named */
   readonly providers?: readonly string[];
   /** a loopback redirect for one sign-in */
   start(): Promise<string>;
-  /** opens the sign-in in the system browser; resolves with the callback's query */
   open(url: string): Promise<string>;
 }
 
@@ -24,15 +22,18 @@ export function desktopAccount(): DesktopAccountBridge | null {
     ? bridge as DesktopAccountBridge : null;
 }
 
-/** The sign-ins the desktop app was built to offer: GitHub alone unless it names Google or Apple too. */
 export function desktopProviders(bridge: DesktopAccountBridge): AccountProvider[] {
   const offered = ACCOUNT_PROVIDERS.filter((provider) => bridge.providers?.includes(provider));
   return offered.length > 0 ? offered : ["github"];
 }
 
+export interface DesktopMethodLink { readonly linkToken: string; readonly bearer: string; readonly generation?: string }
+
 /** `link`: adds the provider to the signed-in account (AccountService.addMethod), redeemed with its access token. */
-export async function desktopSignIn(provider: AccountProvider, bridge: DesktopAccountBridge, store: AccountStore, link?: { linkToken: string; bearer: string }): Promise<AccountSession> {
-  const redirectUri = await bridge.start();
-  const url = await beginSignIn(provider, { store, service: bridge.service, redirectUri, ...(link ? { linkToken: link.linkToken } : {}) });
+export async function desktopSignIn(provider: AccountProvider, bridge: DesktopAccountBridge, store: AccountStore, link?: DesktopMethodLink): Promise<AccountSession> {
+  const generation = link?.generation ?? await AccountService.signInGeneration(store);
+  const redirectUri = () => bridge.start();
+  const url = await beginSignIn(provider, { store, service: bridge.service, redirectUri, generation, ...(link ? { linkToken: link.linkToken } : {}) });
+  await AccountService.checkGeneration(store, generation);
   return finishOwnSignIn(url, await bridge.open(url), { store, ...(link ? { bearer: link.bearer } : {}) });
 }

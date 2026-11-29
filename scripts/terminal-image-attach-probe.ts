@@ -7,7 +7,7 @@
  * A shell in an owned pane of the test herdr prints, stage by stage: five markers of a 12 x 6 image
  * and one more (draw); row 8's marker again as U+2800 without its link (bare); rows 4..7 too
  * (bareAll); the markers again (restore). Each stage's bytes are read through the server's WebSocket
- * and through a loopback MachineRelay (not real SSH), fed into a headless xterm wired as
+ * and through a loopback MachineRelay (not real SSH), fed into a libghostty screen wired as
  * PaneTerminal wires it, and reported with the control sequences herdr used (it only places the
  * cursor and writes cells: no line feed or scroll). A last attach shows the full first frame.
  * Output: TERMINAL_IMAGE_PROBE_DIR (default: a temp dir) holds each stage's bytes and result.json.
@@ -16,12 +16,12 @@ import "./test-herdr.ts";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Terminal } from "@xterm/xterm";
 import { createServer } from "../server/index.ts";
 import { herdrRpc, paneProcessInfo, paneSendKeys, paneSendText } from "../server/herdr/client.ts";
 import { MachineRelay } from "../server/machine-relay.ts";
 import type { MachineManager } from "../server/machines.ts";
 import type { ServerMessage } from "../shared/protocol.ts";
+import { testTerminal, type TestTerminal } from "../src/lib/ghostty/testTerminal.test-support.ts";
 import { hyperlinkFilter } from "../src/lib/terminalFileLinks.ts";
 import { TerminalImageLayer } from "../src/lib/terminalImages.ts";
 
@@ -53,6 +53,8 @@ for (const [name, data] of Object.entries(stages)) writeFileSync(join(root, `${n
 let workspace: string | undefined; let server: ReturnType<typeof createServer> | undefined;
 let proxy: ReturnType<typeof Bun.serve<{ relay: MachineRelay }>> | undefined; const sockets: WebSocket[] = []; const relays = new Set<MachineRelay>();
 const result: Record<string, unknown> = {};
+const terms: TestTerminal[] = [];
+const views: Record<string, { bytes: string; chunks: number; term: TestTerminal; layer: TerminalImageLayer; pending: Promise<void> }> = {};
 try {
   const created = await herdrRpc<{ workspace: { workspace_id: string }; root_pane: { pane_id: string } }>("workspace.create", { label: "herdr-web-ui-test-terminal-image-probe", cwd: root, focus: false });
   workspace = created.workspace.workspace_id; const pane = created.root_pane.pane_id;
@@ -66,14 +68,13 @@ try {
     if (app.upgrade(request, { data: { relay } })) return; relay.close(); return new Response("upgrade failed", { status: 400 });
   }, websocket: { open(c) { c.data.relay.bind(c); }, message(c, d) { c.data.relay.message(d); }, close(c) { c.data.relay.close(); relays.delete(c.data.relay); } } });
 
-  // each attach feeds a headless xterm wired as PaneTerminal wires it, chunk by chunk as received
-  const views: Record<string, { bytes: string; chunks: number; term: Terminal; layer: TerminalImageLayer; pending: Promise<void> }> = {};
+  // each attach feeds a libghostty screen wired as PaneTerminal wires it, chunk by chunk as received
   const attach = async (name: string, port: number) => {
-    const term = new Terminal({ allowProposedApi: true, cols: 80, rows: 24, scrollback: 0 });
+    const term = await testTerminal({ cols: 80, rows: 24 });
+    terms.push(term);
     const layer = new TerminalImageLayer(term, () => null);
     const filter = hyperlinkFilter();
     term.parser.registerOscHandler(8, (payload) => { layer.hyperlink(payload); return filter.handler(payload); });
-    term.parser.registerEscHandler({ final: "c" }, () => { layer.reset(); return false; });
     const view = views[name] = { bytes: "", chunks: 0, term, layer, pending: Promise.resolve() };
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`); sockets.push(ws);
     ws.onmessage = (event) => {
@@ -88,8 +89,8 @@ try {
     await until(() => view.bytes.length > 0, `${name} first frame`);
     return ws;
   };
-  await attach("local", server.port);
-  await attach("relay", proxy.port);
+  await attach("local", server.port!);
+  await attach("relay", proxy.port!);
   const settle = async () => { let last = -1; for (let i = 0; i < 40; i++) { const n = views["local"]!.bytes.length + views["relay"]!.bytes.length; if (n === last) break; last = n; await Bun.sleep(150); } for (const view of Object.values(views)) await view.pending; };
   const placements = (name: string) => { const { layer } = views[name]!; layer.update(); return layer.placements.map((p) => `${p.ref} ${p.left},${p.top} rows ${p.firstRow}-${p.lastRow}`); };
   const cell = (name: string, x: number, y: number) => views[name]!.term.buffer.active.getLine(y)?.getCell(x)?.getChars();
@@ -121,7 +122,7 @@ try {
     };
   }
   // a fresh attach after everything: the full first frame
-  await attach("reconnect", server.port); await settle();
+  await attach("reconnect", server.port!); await settle();
   result["reconnect"] = { local: placements("reconnect"), sequences: [...new Set([...views["reconnect"]!.bytes.matchAll(/\x1b\[[0-9;?]*[A-Za-z@`]|\x1b[A-Z78=>c]|\n|\r/g)].map((m) => m[0].replace(/\d+/g, "n")))] };
   writeFileSync(join(root, "go-end"), "");
   result["chunks"] = { local: views["local"]!.chunks, relay: views["relay"]!.chunks };
@@ -131,5 +132,6 @@ try {
   console.log(`terminal image attach probe: ${out}`);
 } finally {
   for (const ws of sockets) ws.close(); for (const r of relays) r.close(); proxy?.stop(true); server?.stop();
+  for (const term of terms) term.dispose();
   if (workspace) await herdrRpc("workspace.close", { workspace_id: workspace }).catch(() => {});
 }

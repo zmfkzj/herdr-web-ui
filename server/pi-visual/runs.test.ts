@@ -30,10 +30,18 @@ function harness(options: { isPi?: (pane: string) => boolean; uid?: number; supp
   let now = T0;
   const ran: { client: string; pane: string; worker: string }[] = [];
   const clients = { a: { name: "a" }, b: { name: "b" } };
+  let polls = 0;
   const runs = new GuiViewRuns<{ name: string }>(async (pane) => (options.isPi ?? ((id) => id !== "p2"))(pane), (client, pane, worker) => ran.push({ client: client.name, pane, worker }),
-    system(log, options), () => now);
-  // fixed wait: one real poll of the watcher's own timer (400 ms) passes, also where nothing must arrive
-  const tick = async (ms: number) => { now += ms; await Bun.sleep(ms === 0 ? 5 : Math.min(ms, 450) + 30); };
+    system(log, options), () => now, 5, () => { polls++; });
+  /**
+   * The clock moves on by `ms`, and the watcher reads the log at least once wholly after that (or watches nothing any
+   * more): a read already under way may have begun before, so two more are waited for.
+   */
+  const tick = async (ms: number) => {
+    now += ms;
+    const next = polls + 2;
+    for (const deadline = Date.now() + 5_000; polls < next && runs.size() > 0 && Date.now() < deadline;) await Bun.sleep(1);
+  };
   return { log, ran, clients, runs, tick, at: () => now, set: (value: number) => { now = value; } };
 }
 

@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paneSendKeys, paneSendText } from "../server/herdr/client.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRows } from "./shown-rows.ts";
 
@@ -75,7 +76,7 @@ process.stdin.on("data", (data) => {
   try {
     for (const platform of ["MacIntel", "Linux x86_64"]) {
       const mac = platform === "MacIntel";
-      const context = await browser.newContext({ viewport: { width: 1100, height: 650 } });
+      const context = await appContext(browser, { viewport: { width: 1100, height: 650 } });
       await context.addInitScript(({ platform, paneId }) => {
         Object.defineProperty(navigator, "platform", { get: () => platform });
         localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "direct" }));
@@ -154,7 +155,10 @@ process.stdin.on("data", (data) => {
           }
           const option = await framesOf(() => input.press("Alt+b"));
           assert.equal(option.some((frame) => frame.type === "keys"), false, `${platform} ${mode}: an Option letter is never a herdr key`);
-          if (!mac) assert.deepEqual(option, [typed("\x1bb")], `${platform} ${mode}: Alt+b stays xterm's ESC b`);
+          // under modifyOtherKeys level 2 an Option letter goes as xterm encodes it there (keys.ts altOtherKeySequence);
+          // a mirror never hears that request, so its Alt+b stays ESC b
+          const altB: string = mode === "modify" && !mirrored ? "\x1b[27;3;98~" : "\x1bb";
+          if (!mac) assert.deepEqual(option, [typed(altB)], `${platform} ${mode}: Alt+b is ${JSON.stringify(altB)}`);
           await stop();
           console.log(`PASS ${platform} ${mode}${mirrored ? " (mirrored)" : ""}: Alt+Enter reaches the pane as ${JSON.stringify(altEnter)} once; Enter, Shift/Ctrl/Meta+Enter and Option letters unchanged`);
         }
@@ -173,7 +177,7 @@ process.stdin.on("data", (data) => {
           textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
           textarea.value = "한";
           textarea.dispatchEvent(new CompositionEvent("compositionupdate", { data: "한", bubbles: true }));
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          await new Promise((resolve) => requestAnimationFrame(resolve));
           textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "한", bubbles: true }));
           const enter = { key: "Enter", code: "Enter", keyCode: 13, which: 13, altKey: true, bubbles: true, cancelable: true };
           textarea.dispatchEvent(new KeyboardEvent("keydown", enter));
@@ -232,8 +236,8 @@ async function checkRefusals(page: Page, paneId: string, io: {
   before = io.sent().length;
   await input.press("Alt+Enter");
   await banner(BESIDE_DRAFT).waitFor();
-  // fixed wait: nothing may arrive in this time
-  await page.waitForTimeout(NO_SEND_WAIT_MS);
+  // nothing may arrive in this time
+  for (const deadline = Date.now() + NO_SEND_WAIT_MS; io.sent().length === before && Date.now() < deadline;) await Bun.sleep(25);
   assert.equal(io.sent().length, before, "nothing is sent beside a held draft");
   assert.equal(await page.locator(".terminal-banner-draft .draft-text").textContent(), "held", "the draft is kept");
   await dismiss(BESIDE_DRAFT);
@@ -246,8 +250,8 @@ async function checkRefusals(page: Page, paneId: string, io: {
   before = io.sent().length;
   await input.focus();
   await input.press("Alt+Enter");
-  // fixed wait: nothing may arrive in this time
-  await page.waitForTimeout(NO_SEND_WAIT_MS);
+  // nothing may arrive in this time
+  for (const deadline = Date.now() + NO_SEND_WAIT_MS; io.sent().length === before && Date.now() < deadline;) await Bun.sleep(25);
   assert.equal(io.sent().length, before, "a view-only terminal sends nothing");
   io.route().send(JSON.stringify({ type: "role-ack", mode: "interact" }));
   await page.locator(".terminal-banner-observe").waitFor({ state: "hidden" });

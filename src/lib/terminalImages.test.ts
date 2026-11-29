@@ -1,8 +1,9 @@
-import { describe, expect, it } from "bun:test";
-import { Terminal } from "@xterm/xterm";
+import { afterEach, describe, expect, it } from "bun:test";
 
+import { testTerminal, type TestTerminal } from "./ghostty/testTerminal.test-support.ts";
 import { hyperlinkFilter } from "./terminalFileLinks.ts";
-import { IMAGE_LIMITS, imageDimensions, MAX_MARKER_CELLS, TerminalImageLayer, TerminalImageLoader, TerminalImageMarkers, terminalImageGallery, terminalImageSource } from "./terminalImages.ts";
+import type { ScreenLine } from "./terminalScreen.ts";
+import { IMAGE_LIMITS, imageDimensions, MAX_MARKER_CELLS, screenMarkers, TerminalImageLayer, TerminalImageLoader, terminalImageGallery, terminalImageSource } from "./terminalImages.ts";
 import { sourceFromImage } from "./pi-visual/api.ts";
 
 const DIGEST = "0123456789abcdef0123456789abcdef";
@@ -10,7 +11,6 @@ const SESSION = "0190abcd-0000-7000-8000-000000000001";
 /** The extension's value encoding: encodeURIComponent, plus RFC 3986's `!'()*` (it leaves those raw). */
 const rfc3986 = (value: string) => encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 const uri = (y: number, ref = "pi:call_01:0") => `x-pi-image:v1?s=${SESSION}&ref=${rfc3986(ref)}&h=${DIGEST}&c=12&r=6&y=${y}`;
-const link = (y: number, ref?: string) => `;${uri(y, ref)}`;
 
 /** Cursor to a screen cell, as herdr's attach stream places it (0-based here, 1-based on the wire). */
 const at = (row: number, col: number) => `\x1b[${row + 1};${col + 1}H`;
@@ -19,21 +19,21 @@ const marker = (y: number, ref?: string) => `\x1b]8;;${uri(y, ref)}\x1b\\\u2800\
 /** A 12 x 6 image at column 2, row 3: its markers at column 14, rows 4..8 (y = 1..5). */
 const image = (ref?: string, top = 3) => [1, 2, 3, 4, 5].map((y) => at(top + y, 14) + marker(y, ref)).join("");
 
-/** A real xterm (5.5, headless), wired as PaneTerminal wires it: the layer sees each OSC 8 first. */
-function terminal(cols = 40, rows = 12) {
-  const term = new Terminal({ allowProposedApi: true, cols, rows, scrollback: 0 });
+const terminals: TestTerminal[] = [];
+afterEach(() => { for (const term of terminals.splice(0)) term.dispose(); });
+
+/** A real libghostty screen with the parser hooks, wired as the mount wires it: the layer and the link filter see each OSC 8 first. */
+async function terminal(cols = 40, rows = 12) {
+  const term = await testTerminal({ cols, rows });
+  terminals.push(term);
   const layer = new TerminalImageLayer(term, () => null);
   const filter = hyperlinkFilter();
   term.parser.registerOscHandler(8, (payload) => {
     layer.hyperlink(payload);
     return filter.handler(payload);
   });
-  term.parser.registerEscHandler({ final: "c" }, () => {
-    layer.reset();
-    return false;
-  });
   const write = async (data: string) => {
-    await new Promise<void>((resolve) => term.write(data, resolve));
+    term.write(data);
     layer.update();
     return layer.placements.map((placement) => `${placement.ref} ${placement.left},${placement.top} rows ${placement.firstRow}-${placement.lastRow}`);
   };
@@ -56,7 +56,7 @@ const HERDR_MARKER_FRAMES = {
 
 describe("terminal image markers from real herdr attach bytes", () => {
   it("drops a marker herdr rewrote as a bare U+2800, keeps the rest, and takes it back when rewritten", async () => {
-    const { term, write } = terminal(80, 24);
+    const { term, write } = await terminal(80, 24);
     const frame = (name: keyof typeof HERDR_MARKER_FRAMES) => HERDR_MARKER_FRAMES[name].replace(/\{URI(\d)\}/g, (_, y: string) => uri(Number(y)));
     expect(await write(frame("draw"))).toEqual(["pi:call_01:0 2,3 rows 3-8", "pi:call_01:0 2,11 rows 11-12"]);
     expect(await write(frame("bare"))).toEqual(["pi:call_01:0 2,3 rows 3-7", "pi:call_01:0 2,11 rows 11-12"]);
@@ -67,7 +67,7 @@ describe("terminal image markers from real herdr attach bytes", () => {
   });
 
   it("is not thrown by where the stream is cut into chunks", async () => {
-    const { write } = terminal(80, 24);
+    const { write } = await terminal(80, 24);
     const draw = HERDR_MARKER_FRAMES.draw.replace(/\{URI(\d)\}/g, (_, y: string) => uri(Number(y)));
     // one write per character: an OSC, its U+2800 and the end of its link in separate writes
     for (const char of draw.slice(0, -1)) await write(char);
@@ -75,28 +75,40 @@ describe("terminal image markers from real herdr attach bytes", () => {
   });
 });
 
-describe("terminal image markers on a real xterm", () => {
-  it("follows the terminal's writes (xterm 5.5's print), and lets go on dispose", () => {
-    const { term, layer } = terminal();
-    const handler = (term as unknown as { _core: { _inputHandler: object } })._core._inputHandler;
-    expect(layer.following).toBe(true);
-    expect(Object.prototype.hasOwnProperty.call(handler, "print")).toBe(true);
-    layer.dispose();
-    expect(Object.prototype.hasOwnProperty.call(handler, "print")).toBe(false);
+describe("terminal image markers on a libghostty screen", () => {
+  it("reads no row before a marker link went by, nor after a reset until one comes again", async () => {
+    const { term, layer, write } = await terminal();
+    // a marker cell libghostty keeps, written before the layer heard any marker link: not read
+    term.write(`\x1b]8;;${uri(1)}\x1b\\`);
+    term.write(`${at(4, 14)}\u2800\x1b]8;;\x1b\\`);
+    layer.reset();
+    layer.update();
+    expect(layer.placements).toEqual([]);
+    expect(await write(image())).toEqual(["pi:call_01:0 2,3 rows 3-8"]);
+    layer.reset();
+    expect(layer.placements).toEqual([]);
+  });
+
+  it("keeps a marker link on its cell without making it a link anyone opens", async () => {
+    const { term, write } = await terminal();
+    await write(image());
+    expect(term.buffer.active.getLine(4)?.hyperlink?.(14)).toBe(uri(1));
+    // the cell after it, printed once the link ended, carries none
+    expect(term.buffer.active.getLine(4)?.hyperlink?.(15) ?? null).toBeNull();
   });
 
   it("places an image where herdr writes its markers", async () => {
-    const { write } = terminal();
+    const { write } = await terminal();
     expect(await write(image())).toEqual(["pi:call_01:0 2,3 rows 3-8"]);
     // a frame that rewrites the same markers (a redraw) keeps it where it is
     expect(await write(image())).toEqual(["pi:call_01:0 2,3 rows 3-8"]);
     // a provider's composite id (OpenAI Responses `${call_id}|${item id}`), punctuated, is the same
-    const { write: writeComposite } = terminal();
+    const { write: writeComposite } = await terminal();
     expect(await writeComposite(image("pi:call_E2E|fc_(x)*!':0"))).toEqual(["pi:call_E2E|fc_(x)*!':0 2,3 rows 3-8"]);
   });
 
   it("forgets a marker cell overwritten by U+2800 without its link (the glyph alone proves nothing)", async () => {
-    const { write } = terminal();
+    const { write } = await terminal();
     await write(image());
     // herdr rewrites a cell whose link went: the bare character, the link already ended
     expect(await write(`${at(8, 14)}\u2800`)).toEqual(["pi:call_01:0 2,3 rows 3-7"]);
@@ -107,7 +119,7 @@ describe("terminal image markers on a real xterm", () => {
   });
 
   it("draws only the rows that still carry a marker, and not the image line over an overwritten first marker", async () => {
-    const { write } = terminal();
+    const { write } = await terminal();
     await write(image());
     expect(await write(`${at(6, 14)}\u2800`)).toEqual(["pi:call_01:0 2,3 rows 3-5", "pi:call_01:0 2,3 rows 7-8"]);
     // the first marker (y = 1, row 4) overwritten: row 4 is not taken for the image line
@@ -115,7 +127,7 @@ describe("terminal image markers on a real xterm", () => {
   });
 
   it("ends a marker under another link, a run printed through it, or a different marker", async () => {
-    const { write } = terminal();
+    const { write } = await terminal();
     await write(image());
     expect(await write(`${at(8, 14)}\x1b]8;;https://example.com/\x1b\\\u2800\x1b]8;;\x1b\\`)).toEqual(["pi:call_01:0 2,3 rows 3-7"]);
     expect(await write(`${at(7, 12)}ab\u2800`)).toEqual(["pi:call_01:0 2,3 rows 3-6"]);
@@ -123,42 +135,65 @@ describe("terminal image markers on a real xterm", () => {
     expect(await write(at(6, 14) + marker(1, "pi:call_02:0"))).toEqual(["pi:call_01:0 2,3 rows 3-5", "pi:call_02:0 2,5 rows 5-6"]);
   });
 
-  it("marks nothing for a marker link with no cell, more than one, or a forged one", async () => {
-    const { write } = terminal();
-    expect(await write(`${at(4, 14)}\x1b]8;;${uri(1)}\x1b\\\x1b]8;;\x1b\\`)).toEqual([]);
-    expect(await write(`${at(4, 14)}\x1b]8;;${uri(1)}\x1b\\\u2800\u2800\x1b]8;;\x1b\\`)).toEqual([]);
-    expect(await write(`${at(4, 14)}\x1b]8;;x-pi-image:v1?s=x\x1b\\\u2800\x1b]8;;\x1b\\`)).toEqual([]);
-    // printing after a marker's own cell, under its link still open, adds nothing
-    expect(await write(`${at(9, 20)}\x1b]8;;${uri(2)}\x1b\\\u2800${at(10, 20)}\u2800\x1b]8;;\x1b\\`)).toEqual(["pi:call_01:0 8,7 rows 8-9"]);
+  it("marks nothing for a marker link with no cell, a run of cells, or a forged one", async () => {
+    expect(await (await terminal()).write(`${at(4, 14)}\x1b]8;;${uri(1)}\x1b\\\x1b]8;;\x1b\\`)).toEqual([]);
+    expect(await (await terminal()).write(`${at(4, 14)}\x1b]8;;${uri(1)}\x1b\\\u2800\u2800\x1b]8;;\x1b\\`)).toEqual([]);
+    expect(await (await terminal()).write(`${at(4, 14)}\x1b]8;;x-pi-image:v1?s=x\x1b\\\u2800\x1b]8;;\x1b\\`)).toEqual([]);
+    // libghostty keeps the link a cell was printed under: one printed on another row under a marker link still open
+    // stands for that marker there too
+    expect(await (await terminal()).write(`${at(9, 20)}\x1b]8;;${uri(2)}\x1b\\\u2800${at(10, 20)}\u2800\x1b]8;;\x1b\\`))
+      .toEqual(["pi:call_01:0 8,7 rows 8-9", "pi:call_01:0 8,8 rows 9-10"]);
   });
 
-  it("forgets markers on erase, scroll, inserted characters and reset; the next full frame brings them back", async () => {
-    const { write } = terminal();
+  it("moves with its rows (erase, scroll, inserted characters) and goes with a reset; the next full frame brings it back", async () => {
+    const erased = await terminal();
+    await erased.write(image());
+    expect(await erased.write(`${at(8, 0)}\x1b[2K`)).toEqual(["pi:call_01:0 2,3 rows 3-7"]);
+    // two characters inserted before a marker move it, and the footprint it names, along its row
+    const shifted = await terminal();
+    await shifted.write(image());
+    expect(await shifted.write(`${at(7, 0)}\x1b[2@`)).toEqual(["pi:call_01:0 2,3 rows 3-6", "pi:call_01:0 4,3 rows 6-7", "pi:call_01:0 2,3 rows 8-8"]);
+    const { write } = await terminal();
     await write(image());
-    expect(await write(`${at(8, 0)}\x1b[2K`)).toEqual(["pi:call_01:0 2,3 rows 3-7"]);
-    expect(await write(`${at(7, 0)}\x1b[2@`)).toEqual(["pi:call_01:0 2,3 rows 3-6"]);
-    expect(await write(image())).toEqual(["pi:call_01:0 2,3 rows 3-8"]);
-    // a line feed at the bottom scrolls every row: nothing herdr wrote stays where it was noted
-    expect(await write(`${at(11, 0)}\n`)).toEqual([]);
+    // a line feed at the bottom scrolls every row: the markers, and the image, go up with them
+    expect(await write(`${at(11, 0)}\n`)).toEqual(["pi:call_01:0 2,2 rows 2-7"]);
     // herdr's full frame: erase, then every cell again
     expect(await write(`\x1b[2J${image()}`)).toEqual(["pi:call_01:0 2,3 rows 3-8"]);
-    expect(await write("\x1b[3S")).toEqual([]);
+    expect(await write("\x1b[3S")).toEqual(["pi:call_01:0 2,0 rows 0-5"]);
     expect(await write(`\x1b[2J${image()}`)).toEqual(["pi:call_01:0 2,3 rows 3-8"]);
     expect(await write("\x1bc")).toEqual([]);
     // after a reset the stream's open link is gone too: a bare U+2800 marks nothing
     expect(await write(`\x1b]8;;${uri(1)}\x1b\\\x1bc${at(4, 14)}\u2800`)).toEqual([]);
   });
 
-  it("records no more than a screen can honestly hold", () => {
-    const markers = new TerminalImageMarkers();
-    for (let i = 0; i < MAX_MARKER_CELLS + 50; i++) {
-      const x = 14 + (i % 50), y = Math.floor(i / 50);
-      markers.hyperlink(link(1, `pi:call_${i}:0`));
-      markers.printed({ x, y }, { x: x + 1, y }, 200);
-    }
-    expect(markers.size).toBe(MAX_MARKER_CELLS);
-    markers.clear();
-    expect(markers.size).toBe(0);
+  it("reads the rows in view: a view scrolled back shows the images of the rows it shows", async () => {
+    const term = await testTerminal({ cols: 40, rows: 12, scrollback: 100 });
+    terminals.push(term);
+    const layer = new TerminalImageLayer(term, () => null);
+    const filter = hyperlinkFilter();
+    term.parser.registerOscHandler(8, (payload) => { layer.hyperlink(payload); return filter.handler(payload); });
+    term.write(image());
+    // twelve lines more push the image's rows into history
+    term.write(`${at(11, 0)}${"\n".repeat(12)}`);
+    layer.update();
+    expect(layer.placements).toEqual([]);
+    term.scrollFromBottom(12);
+    layer.update();
+    expect(layer.placements.map((placement) => `${placement.left},${placement.top} rows ${placement.firstRow}-${placement.lastRow}`)).toEqual(["2,3 rows 3-8"]);
+  });
+
+  it("reads no more than a screen can honestly hold", () => {
+    const cols = 50, rows = 60;
+    // every cell a lone marker of its own picture
+    const line = (y: number): ScreenLine => ({
+      isWrapped: false, length: cols,
+      getCell: () => undefined,
+      translateToString: () => "\u2800",
+      hyperlink: (x) => uri(1, `pi:call_${y * cols + x}:0`),
+    });
+    const markers = screenMarkers({ viewportY: 0, getLine: line }, { cols, rows });
+    expect(cols * rows).toBeGreaterThan(MAX_MARKER_CELLS);
+    expect(markers.cells.length).toBe(MAX_MARKER_CELLS);
   });
 });
 
@@ -193,8 +228,11 @@ describe("imageDimensions", () => {
 
 const answer = (body: Uint8Array, headers: Record<string, string> = {}, status = 200) =>
   new Response(body as Uint8Array<ArrayBuffer>, { status, headers: { "content-type": "image/png", "x-herdr-pi-session": SESSION, ...headers } });
-// fixed wait: one macrotask turn lets the stubbed fetch, read and decode chains settle
-const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); await Bun.sleep(1); };
+/** Until no load the loader started is still on its way: the stubbed fetch, read and decode chains settled. */
+const settled = async (loader: TerminalImageLoader) => {
+  for (const deadline = Date.now() + 5_000; loader.loading > 0 && Date.now() < deadline;) await Bun.sleep(1);
+  expect(loader.loading).toBe(0);
+};
 
 describe("TerminalImageLoader", () => {
   const decode = async (blob: Blob) => ({ url: `blob:${blob.size}`, width: 1, height: 1 });
@@ -215,7 +253,7 @@ describe("TerminalImageLoader", () => {
     let changes = 0;
     loader.onChange = () => { changes++; };
     for (const key of Object.keys(answers)) expect(loader.get(key, key, SESSION, none)).toBeNull();
-    await flush();
+    await settled(loader);
     expect(loader.get("ok", "ok", SESSION, none)?.url).toMatch(/^blob:/);
     for (const key of Object.keys(answers).filter((key) => key !== "ok")) expect(loader.get(key, key, SESSION, none)).toBeNull();
     expect(Object.fromEntries(loader.refusals.map(({ key, reason }) => [key, reason]))).toEqual({
@@ -236,14 +274,14 @@ describe("TerminalImageLoader", () => {
     }, () => now);
     loader.get("late", "late", SESSION, none);
     loader.get("forged", "forged", SESSION, none);
-    await flush();
+    await settled(loader);
     // within the back-off nothing is asked again; a refused type is never asked again
     expect(loader.get("late", "late", SESSION, none)).toBeNull();
     now = 2_000;
     written = true;
     loader.get("forged", "forged", SESSION, none);
     expect(loader.get("late", "late", SESSION, none)).toBeNull();
-    await flush();
+    await settled(loader);
     expect(loader.get("late", "late", SESSION, none)).not.toBeNull();
     expect(asked).toEqual(["late", "forged", "late"]);
     loader.dispose();
@@ -251,18 +289,24 @@ describe("TerminalImageLoader", () => {
 
   it("decodes two at a time and keeps the cache bounded without dropping what is on screen", async () => {
     let running = 0, peak = 0, decoded = 0;
+    // each decode waits until the test lets it go: loads overlap as far as the loader lets them, and the limit shows
+    const decoding: (() => void)[] = [];
     const loader = new TerminalImageLoader(async (blob) => {
       running++; peak = Math.max(peak, running);
-      // fixed wait: a decode that takes time, so loads overlap and the limit shows
-      await Bun.sleep(2);
+      await new Promise<void>((resolve) => decoding.push(resolve));
       running--; decoded++;
       return { url: `blob:${blob.size}`, width: 1, height: 1 };
     }, async () => answer(png(8, 8)));
     const keys = Array.from({ length: IMAGE_LIMITS.entries + 8 }, (_, i) => `k${i}`);
     const shown = new Set(["k0"]);
     for (const key of keys) loader.get(key, key, SESSION, () => shown);
-    for (let i = 0; i < 200 && decoded < keys.length; i++) await Bun.sleep(5);
-    await flush();
+    // one decode let go once as many as may run at once are decoding (or all that are left)
+    for (const deadline = Date.now() + 5_000; decoded < keys.length && Date.now() < deadline;) {
+      if (decoding.length >= Math.min(IMAGE_LIMITS.concurrent, keys.length - decoded)) decoding.shift()!();
+      await Bun.sleep(1);
+    }
+    expect(decoded).toBe(keys.length);
+    await settled(loader);
     expect(peak).toBe(IMAGE_LIMITS.concurrent);
     expect(loader.cached).toBe(IMAGE_LIMITS.entries);
     expect(loader.get("k0", "k0", SESSION, () => shown)).not.toBeNull();
@@ -328,7 +372,7 @@ describe("terminalImageGallery", () => {
   });
 
   it("places a pasted picture's file-ref markers like a tool image's", async () => {
-    const { write } = terminal();
+    const { write } = await terminal();
     expect(await write(image("file:/home/u/.ovis/paste 1.png"))).toEqual(["file:/home/u/.ovis/paste 1.png 2,3 rows 3-8"]);
   });
 });
