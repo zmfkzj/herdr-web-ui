@@ -39,12 +39,15 @@ function store(dir: string, journal?: DeviceJournal): DeviceStore {
 const admit = (journal: DeviceJournal, row: string, no: number) =>
   journal.append({ kind: "admit", how: "list", key: null, no, row, label: `Phone ${row}`, by: null, account: "acct_1" });
 
-/** Frames of one WebSocket in arrival order. */
+/**
+ * The first `count` frames of one WebSocket in arrival order. Frames behind them (the snapshot, or its error where no
+ * herdr runs) are left out: one read of the socket may carry them before the awaiting test goes on.
+ */
 async function frames(port: number, cookie: string, count: number): Promise<{ list: { type: string; [field: string]: unknown }[]; socket: WebSocket }> {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie } } as unknown as string[]);
   const list: { type: string; [field: string]: unknown }[] = [];
   await new Promise<void>((resolve, reject) => {
-    socket.onmessage = (event) => { list.push(JSON.parse(String(event.data))); if (list.length >= count) resolve(); };
+    socket.onmessage = (event) => { if (list.length < count) list.push(JSON.parse(String(event.data))); if (list.length >= count) resolve(); };
     socket.onerror = () => reject(new Error("socket failed"));
   });
   return { list, socket };
@@ -125,9 +128,19 @@ describe("the device journal (P10, P15)", () => {
     const dir = stateDir();
     const journal = DeviceJournal.open(dir);
     const kept = admit(journal, "aaaaaaaaaaaaaaaa", 5);
-    for (let index = 0; index < 1_050; index += 1) journal.append({ kind: "drop", how: "list", key: null, no: 6, row: "bbbbbbbbbbbbbbbb", label: "Other", by: null, account: "acct_1" });
+    // 1,050 entries past the admission, as many appends would leave them, but seeded in one write (an append rewrites and
+    // flushes the whole file); the last is a real append, which trims the history back to the cap
+    const path = join(dir, JOURNAL_FILE);
+    const doc = JSON.parse(readFileSync(path, "utf8")) as { next_seq: number; entries: unknown[] };
+    for (let index = doc.entries.length; index < JOURNAL_MAX + 50; index += 1) {
+      doc.entries.push({ kind: "drop", how: "list", key: null, no: 6, row: "bbbbbbbbbbbbbbbb", label: "Other", by: null, account: "acct_1",
+        seq: doc.next_seq, id: `drop${index}`, at: new Date(0).toISOString() });
+      doc.next_seq += 1;
+    }
+    writeFileSync(path, JSON.stringify(doc));
+    DeviceJournal.open(dir).append({ kind: "drop", how: "list", key: null, no: 6, row: "bbbbbbbbbbbbbbbb", label: "Other", by: null, account: "acct_1" });
     const reopened = DeviceJournal.open(dir);
-    expect(reopened.entries().length).toBeLessThanOrEqual(1_000);
+    expect(reopened.entries()).toHaveLength(JOURNAL_MAX);
     expect(reopened.entries().some((entry) => entry.id === kept.id)).toBe(false);
     expect(reopened.openNotices().map((entry) => entry.id)).toEqual([kept.id]);
     // a row that had not seen the trimmed entries is told how many it missed, and the open one is still offered
@@ -139,7 +152,7 @@ describe("the device journal (P10, P15)", () => {
     expect(DeviceJournal.open(dir).openNotices()).toHaveLength(1);
     reopened.decide(kept.id);
     expect(DeviceJournal.open(dir).openNotices()).toHaveLength(0);
-  }, 30_000);
+  });
 
   test("S2P-10, T57: reconnect replays a decision made after the device acknowledged the open admission", () => {
     const dir = stateDir();
