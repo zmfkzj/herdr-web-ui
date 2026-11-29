@@ -21,7 +21,7 @@
  */
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
 const RELEASES = "https://github.com/devswha/ovis/releases/download";
@@ -102,7 +102,7 @@ export function architectures(path: string): string[] {
 export const expectedArchitectures = (targets: string[]): string[] =>
   targets.map((target) => `${target.includes("-apple-") ? "macho" : "elf"}-${target.split("-")[0]}`).sort();
 
-function build(asset: string, out: string): void {
+export function build(asset: string, out: string): void {
   const targets = ASSETS[asset];
   if (!targets) throw new Error(`Unknown asset ${asset}; one of ${Object.keys(ASSETS).join(", ")}`);
   mkdirSync(out, { recursive: true });
@@ -192,7 +192,7 @@ function verifiedFor(target: string, crate: string): boolean {
  * When it fails, a host already in place stays only when it is the one verified
  * for these very sources; any other is removed, so the server never runs a host it would not install.
  */
-export async function install(options: { releases?: string; target?: string; platform?: string; part?: Part } = {}): Promise<{ ok: boolean; message: string }> {
+export async function install(options: { releases?: string; target?: string; platform?: string; part?: Part; run?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
   const part = options.part ?? PTY_HOST;
   const target = options.target ?? join(root, "bin", part.name);
   let sources: ReturnType<typeof crateTree> = { error: "the crate sources could not be read" };
@@ -241,7 +241,9 @@ export const TREE_RELEASE = "pty-sidecar-";
  * One place a host may come from: a release (`version`: its manifest must be that version's) or the
  * prerelease of a crate tree (any version: the crate check is what ties it to these sources).
  */
-async function attempt(crate: string, target: string, options: { platform?: string; part: Part }, source: { base: string; name: string; version?: string }): Promise<{ ok: boolean; message: string; elsewhere?: boolean }> {
+async function attempt(crate: string, target: string, options: { platform?: string; part: Part; run?: boolean }, source: { base: string; name: string; version?: string }): Promise<{ ok: boolean; message: string; elsewhere?: boolean }> {
+  // `run: false` for another platform's binary (a remote bundle's): its SHA-256 is what vouches for it, and the destination runs it
+  const runs = (path: string) => options.run === false || runsHere(path, part);
   const { part } = options;
   const platform = options.platform ?? `${process.platform}-${process.arch}`;
   const asset = PLATFORM_ASSET[platform];
@@ -265,7 +267,7 @@ async function attempt(crate: string, target: string, options: { platform?: stri
   }
   const expected = entry["sha256"];
   const file = entry["file"];
-  if (verifiedFor(target, crate) && sha256(readFileSync(target)) === expected && runsHere(target, part)) return { ok: true, message: `${part.label} of ${name} already installed at ${target}` };
+  if (verifiedFor(target, crate) && sha256(readFileSync(target)) === expected && runs(target)) return { ok: true, message: `${part.label} of ${name} already installed at ${target}` };
   let bytes: Uint8Array;
   try {
     bytes = await download(`${base}/${file}`, signal);
@@ -279,7 +281,7 @@ async function attempt(crate: string, target: string, options: { platform?: stri
   try {
     writeFileSync(temporary, bytes, { mode: 0o755, flag: "wx" });
     chmodSync(temporary, 0o755);
-    if (!runsHere(temporary, part)) return { ok: false, message: `${file} does not run on this PC; nothing was installed` };
+    if (!runs(temporary)) return { ok: false, message: `${file} does not run on this PC; nothing was installed` };
     // the record goes first: a host in place without one is removed by the next failed install, never trusted
     rmSync(recordOf(target), { force: true });
     renameSync(temporary, target);
@@ -288,6 +290,68 @@ async function attempt(crate: string, target: string, options: { platform?: stri
     rmSync(temporary, { force: true });
   }
   return { ok: true, message: `installed the ${part.label} of ${name} (sha256 ${digest}) at ${target}` };
+}
+
+/** a binary a remote bundle carries: the record and SHA-256 that vouch for it when a release's manifest did (server-artifact.ts) */
+export interface Carried { binary: string; record?: string; sha256?: string }
+
+/**
+ * The PTY host and ACP keeper a remote bundle for `platform` carries when HERDR_BUNDLE_PTY_SIDECAR names none
+ * (scripts/build-remote-bundle.ts), kept in `dir` under the names `build` gives them (ovis-pty-sidecar-<asset>,
+ * ovis-acp-keeper-<asset>). First the binaries the release (or the crate trees' prerelease) built from this checkout's
+ * crate sources, each checked against its manifest's SHA-256 as `install` checks it; one for another platform is never
+ * run here, the bundle's builder checks its architecture and the destination runs it before activation. When no such
+ * host is published and the asset runs on this PC, both are built from these sources (`build`: rustup and cargo). A
+ * keeper that can be neither fetched nor built is left out: such a bundle runs no ACP keeper.
+ */
+export async function bundleParts(platform: string, dir: string, options: { releases?: string; build?: typeof build; host?: string; log?: (line: string) => void } = {}): Promise<{ ptySidecar: Carried; acpKeeper?: Carried }> {
+  const asset = PLATFORM_ASSET[platform];
+  if (!asset) throw new Error(`no ${PTY_HOST.label} for ${platform}`);
+  const log = options.log ?? console.log;
+  const host = options.host ?? `${process.platform}-${process.arch}`;
+  const fileOf = (part: Part) => join(dir, `${part.name}-${asset}`);
+  const fetched = await Promise.all(PARTS.map((part) =>
+    install({ part, platform, run: platform === host, target: fileOf(part), ...(options.releases ? { releases: options.releases } : {}) })));
+  PARTS.forEach((part, i) => log(`${platform}: ${fetched[i]!.message}`));
+  const verified = (part: Part): Carried => {
+    const record = recordOf(fileOf(part));
+    return { binary: fileOf(part), record, sha256: (JSON.parse(readFileSync(record, "utf8")) as Installed).sha256 };
+  };
+  if (fetched[0]!.ok) return { ptySidecar: verified(PTY_HOST), ...(fetched[1]!.ok ? { acpKeeper: verified(ACP_KEEPER) } : {}) };
+  const advice = `set HERDR_BUNDLE_PTY_SIDECAR to a ${PTY_HOST.label} built for ${asset} (bun scripts/pty-sidecar.ts build ${asset} <dir> on a PC it runs on, or ovis-pty-sidecar-${asset} from a release built from these crate sources)`;
+  // `build` runs what it built: only a PC the asset runs on builds it
+  if (PLATFORM_ASSET[host] !== asset) throw new Error(`${platform}: no ${PTY_HOST.label} for the bundle (${fetched[0]!.message}), and this PC cannot build one for ${asset}: ${advice}`);
+  log(`${platform}: building the ${PTY_HOST.label} and the ${ACP_KEEPER.label} from this checkout (bun scripts/pty-sidecar.ts build ${asset} ${dir})`);
+  try {
+    (options.build ?? build)(asset, dir);
+  } catch (error) {
+    throw new Error(`${platform}: no ${PTY_HOST.label} for the bundle (${fetched[0]!.message}), and building one failed (${message(error)}): ${advice}`);
+  }
+  return { ptySidecar: { binary: fileOf(PTY_HOST) }, ...(existsSync(fileOf(ACP_KEEPER)) ? { acpKeeper: { binary: fileOf(ACP_KEEPER) } } : {}) };
+}
+
+/** the ACP keeper `build` puts beside the PTY host it names (ovis-acp-keeper-<asset> beside ovis-pty-sidecar-<asset>) */
+function keeperBeside(host: string): string | undefined {
+  const name = basename(host);
+  const keeper = join(dirname(host), name.replace(/^ovis-pty-sidecar/, "ovis-acp-keeper"));
+  return name.startsWith("ovis-pty-sidecar") && existsSync(keeper) ? keeper : undefined;
+}
+
+/**
+ * What a remote bundle for `platform` carries beside its server (scripts/build-remote-bundle.ts): nothing on Windows (the
+ * server mirrors panes there); the PTY host `named` (HERDR_BUNDLE_PTY_SIDECAR) as it is, with the keeper beside it if any;
+ * otherwise `bundleParts`' into `dir`. Either way each binary must hold code for the platform's CPU.
+ */
+export async function bundleBinaries(platform: string, named: string | undefined, dir: string, options: Parameters<typeof bundleParts>[2] = {}): Promise<{ ptySidecar: Carried; acpKeeper?: Carried } | undefined> {
+  if (platform.startsWith("win32-")) return undefined;
+  const keeper = named ? keeperBeside(named) : undefined;
+  const carried = named ? { ptySidecar: { binary: named }, ...(keeper ? { acpKeeper: { binary: keeper } } : {}) } : await bundleParts(platform, dir, options);
+  const want = `${platform.startsWith("darwin-") ? "macho" : "elf"}-${platform.endsWith("arm64") ? "aarch64" : "x86_64"}`;
+  for (const binary of [carried.ptySidecar.binary, carried.acpKeeper?.binary]) {
+    if (binary && !architectures(binary).includes(want)) throw new Error(`${binary} has no ${want} code: ${architectures(binary).join(", ")}`);
+  }
+  if (!carried.acpKeeper) (options.log ?? console.log)(`${platform}: no ovis-acp-keeper beside ${carried.ptySidecar.binary}, so this bundle has no ACP keeper`);
+  return carried;
 }
 
 if (import.meta.main) {

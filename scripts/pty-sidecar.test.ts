@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ACP_KEEPER, architectures, crateTree, expectedArchitectures, install, TREE_RELEASE, type Manifest } from "./pty-sidecar.ts";
+import { ACP_KEEPER, architectures, bundleBinaries, bundleParts, crateTree, expectedArchitectures, install, TREE_RELEASE, type Manifest } from "./pty-sidecar.ts";
 
 import { generateKeyPair, PTY_ASSETS, SERVER_PLATFORMS, releaseFile, DIST_ARCHIVE, signManifest, writeManifest, RELEASE_PUBLIC_KEY } from "./server-manifest.ts";
 
@@ -194,6 +194,96 @@ describe("install", () => {
       const path = keeperTarget();
       expect(await install({ releases, target: path, platform: "linux-x64", part: ACP_KEEPER })).toEqual({ ok: true, message: expect.stringContaining(`prerelease ${TREE_RELEASE}${tree.slice(0, 12)}`) });
       expect(readFileSync(path, "utf8")).toBe(KEEPER);
+    });
+  });
+
+  describe("a remote bundle's binaries", () => {
+    const keeperSources = crateTree(undefined, ACP_KEEPER.crate);
+    const keeperTree = "tree" in keeperSources ? keeperSources.tree : "";
+    const publishKeeper = (binary = KEEPER) => {
+      files.set(`/v${version}/ovis-acp-keeper-linux-x64`, binary);
+      files.set(`/v${version}/ovis-acp-keeper.json`, JSON.stringify({ version, crate: keeperTree, assets: { "linux-x64": { file: "ovis-acp-keeper-linux-x64", sha256: sha256(binary) } } }));
+    };
+    const quiet = { log: () => {} };
+    const neverBuilt = () => { throw new Error("built"); };
+    // a binary of another PC: it does not answer here as the host would
+    const FOREIGN = "#!/bin/sh\nexit 0\n";
+    const ELF_X64 = (() => { const bytes = new Uint8Array(64); bytes.set([0x7f, 0x45, 0x4c, 0x46]); bytes[18] = 0x3e; return bytes; })();
+    const bundleDir = () => join(dir, crypto.randomUUID());
+
+    it("takes both of the release's binaries, verified, with the records that vouch for them", async () => {
+      files.clear();
+      publish(HOST);
+      publishKeeper();
+      const at = bundleDir();
+      const carried = await bundleParts("linux-x64", at, { releases, host: "linux-x64", build: neverBuilt, ...quiet });
+      expect(carried).toEqual({
+        ptySidecar: { binary: join(at, "ovis-pty-sidecar-linux-x64"), record: join(at, "ovis-pty-sidecar-linux-x64.json"), sha256: sha256(HOST) },
+        acpKeeper: { binary: join(at, "ovis-acp-keeper-linux-x64"), record: join(at, "ovis-acp-keeper-linux-x64.json"), sha256: sha256(KEEPER) },
+      });
+      expect(JSON.parse(readFileSync(carried.ptySidecar.record!, "utf8"))).toEqual({ crate: tree, sha256: sha256(HOST), version });
+      // a rerun keeps what is verified
+      expect((await bundleParts("linux-x64", at, { releases, host: "linux-x64", build: neverBuilt, ...quiet })).ptySidecar.sha256).toBe(sha256(HOST));
+    });
+
+    it("takes another platform's binary on its SHA-256 alone, never running it, and leaves out a keeper it cannot get", async () => {
+      files.clear();
+      publish(FOREIGN, { assets: { "linux-x64": { file: "ovis-pty-sidecar-linux-x64", sha256: sha256(FOREIGN) } } });
+      const at = bundleDir();
+      const carried = await bundleParts("linux-x64", at, { releases, host: "darwin-arm64", build: neverBuilt, ...quiet });
+      expect(carried).toEqual({ ptySidecar: expect.objectContaining({ sha256: sha256(FOREIGN) }) });
+      expect(readFileSync(carried.ptySidecar.binary, "utf8")).toBe(FOREIGN);
+      // for this PC the same binary must run as the host
+      files.clear();
+      publish(FOREIGN, { assets: { "linux-x64": { file: "ovis-pty-sidecar-linux-x64", sha256: sha256(FOREIGN) } } });
+      let built = false;
+      await bundleParts("linux-x64", bundleDir(), { releases, host: "linux-x64", build: () => { built = true; }, ...quiet });
+      expect(built).toBe(true);
+    });
+
+    it("refuses another platform's binary whose SHA-256 differs, and builds nothing this PC cannot run", async () => {
+      files.clear();
+      publish(`${HOST}# tampered\n`);
+      const at = bundleDir();
+      const refused = bundleParts("linux-x64", at, { releases, host: "darwin-arm64", build: neverBuilt, ...quiet });
+      await expect(refused).rejects.toThrow("does not match its SHA-256");
+      await expect(bundleParts("linux-x64", at, { releases, host: "darwin-arm64", build: neverBuilt, ...quiet })).rejects.toThrow("this PC cannot build one for linux-x64: set HERDR_BUNDLE_PTY_SIDECAR");
+      expect(existsSync(join(at, "ovis-pty-sidecar-linux-x64"))).toBe(false);
+    });
+
+    it("builds both from these sources when no release has them, and says how to name one when that fails", async () => {
+      files.clear();
+      const at = bundleDir();
+      const carried = await bundleParts("linux-x64", at, { releases, host: "linux-x64", ...quiet, build: (asset, out) => {
+        expect([asset, out]).toEqual(["linux-x64", at]);
+        mkdirSync(out, { recursive: true });
+        for (const name of ["ovis-pty-sidecar", "ovis-acp-keeper"]) writeFileSync(join(out, `${name}-${asset}`), name);
+      } });
+      expect(carried).toEqual({ ptySidecar: { binary: join(at, "ovis-pty-sidecar-linux-x64") }, acpKeeper: { binary: join(at, "ovis-acp-keeper-linux-x64") } });
+      await expect(bundleParts("linux-x64", bundleDir(), { releases, host: "linux-x64", ...quiet, build: () => { throw new Error("no musl target"); } }))
+        .rejects.toThrow(/HTTP 404.*building one failed \(no musl target\): set HERDR_BUNDLE_PTY_SIDECAR/);
+    });
+
+    it("takes a named host as it is with the keeper beside it, carries nothing on Windows, and refuses another CPU's code", async () => {
+      files.clear();
+      const named = join(bundleDir(), "ovis-pty-sidecar-linux-x64");
+      mkdirSync(join(named, ".."), { recursive: true });
+      writeFileSync(named, ELF_X64);
+      const options = { releases, host: "linux-x64", build: neverBuilt, ...quiet };
+      expect(await bundleBinaries("linux-x64", named, bundleDir(), options)).toEqual({ ptySidecar: { binary: named } });
+      writeFileSync(join(named, "../ovis-acp-keeper-linux-x64"), ELF_X64);
+      expect(await bundleBinaries("linux-x64", named, bundleDir(), options)).toEqual({ ptySidecar: { binary: named }, acpKeeper: { binary: join(named, "../ovis-acp-keeper-linux-x64") } });
+      expect(await bundleBinaries("win32-x64", named, bundleDir(), options)).toBeUndefined();
+      expect(await bundleBinaries("win32-x64", undefined, bundleDir(), options)).toBeUndefined();
+      await expect(bundleBinaries("linux-arm64", named, bundleDir(), options)).rejects.toThrow("has no elf-aarch64 code: elf-x86_64");
+      await expect(bundleBinaries("darwin-x64", named, bundleDir(), options)).rejects.toThrow("has no macho-x86_64 code");
+    });
+
+    it("refuses a fetched binary without the platform's CPU code before anything is staged", async () => {
+      files.clear();
+      publish(HOST);
+      publishKeeper();
+      await expect(bundleBinaries("linux-x64", undefined, bundleDir(), { releases, host: "linux-x64", build: neverBuilt, ...quiet })).rejects.toThrow("has no elf-x86_64 code: unknown");
     });
   });
 });

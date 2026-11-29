@@ -1,16 +1,17 @@
 /**
  * A remote PC's runtime: the compiled server and what runs beside it (scripts/server-artifact.ts), its Rust PTY host
- * (HERDR_BUNDLE_PTY_SIDECAR, required on Linux and macOS) and checksum-pinned herdr. Every platform's bundle is assembled
+ * (required on Linux and macOS: the one HERDR_BUNDLE_PTY_SIDECAR names, else the release's built from these crate sources,
+ * else one built here: scripts/pty-sidecar.ts bundleParts) and checksum-pinned herdr. Every platform's bundle is assembled
  * from the compile and verified downloads on any OS; only one built for this PC runs its PTY smoke test here. A Windows
  * bundle is the server alone: herdr has no `terminal attach` there (no PTY), and herdr itself comes from its own
  * installer, which setup runs (server/remote-host.ts).
  */
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { REMOTE_BUNDLE_VERSION } from "../shared/machines.ts";
 import { PI_VISUAL_BUNDLE_FEATURE } from "../shared/pi-visual.ts";
-import { architectures, runsHere } from "./pty-sidecar.ts";
+import { bundleBinaries, PLATFORM_ASSET, runsHere } from "./pty-sidecar.ts";
 import { binaryName, stageServerArtifact } from "./server-artifact.ts";
 import type { ServerPlatform } from "./server-manifest.ts";
 
@@ -69,28 +70,17 @@ function verifyMachO(path: string): void {
   if (bytes.readUInt32LE(0) !== 0xfeedfacf || bytes.readUInt32LE(4) !== cpu) throw new Error(`Wrong macOS architecture: ${path}`);
 }
 
-/** the ACP keeper `scripts/pty-sidecar.ts build` puts beside the PTY host it names (ovis-acp-keeper-<asset> beside ovis-pty-sidecar-<asset>) */
-function keeperBeside(host: string): string | undefined {
-  const name = basename(host);
-  const keeper = join(dirname(host), name.replace(/^ovis-pty-sidecar/, "ovis-acp-keeper"));
-  return name.startsWith("ovis-pty-sidecar") && existsSync(keeper) ? keeper : undefined;
-}
-
 try {
-  const ptySidecar = windows ? undefined : process.env["HERDR_BUNDLE_PTY_SIDECAR"];
-  const acpKeeper = ptySidecar ? keeperBeside(ptySidecar) : undefined;
-  const want = `${mac ? "macho" : "elf"}-${platform.endsWith("arm64") ? "aarch64" : "x86_64"}`;
-  for (const binary of [ptySidecar, acpKeeper]) {
-    if (binary && !architectures(binary).includes(want)) throw new Error(`${binary} has no ${want} code: ${architectures(binary).join(", ")}`);
-  }
-  // the bundle's only PTY host: without it no terminal of the PC could attach
-  if (!ptySidecar && !windows) throw new Error(`${platform}: set HERDR_BUNDLE_PTY_SIDECAR to the Rust PTY host for it (bun scripts/pty-sidecar.ts build <asset> <dir> builds one, or take ovis-pty-sidecar-<asset> from a release)`);
-  if (ptySidecar && !acpKeeper) console.log(`${platform}: no ovis-acp-keeper beside ${ptySidecar}, so this bundle has no ACP keeper`);
-  // nothing native on Windows: without a PTY host the server mirrors panes (server/pty/sidecar.ts)
+  // the bundle's only PTY host: without it no terminal of the PC could attach. Named, it is taken as it is, with the keeper
+  // beside it if any; otherwise the release's verified binaries, or ones built here from these sources, kept for the next
+  // build in the crate's (ignored) target directory. Nothing native on Windows: the server mirrors panes (server/pty/sidecar.ts)
+  const carried = await bundleBinaries(platform, process.env["HERDR_BUNDLE_PTY_SIDECAR"] || undefined,
+    join(root, "crates/pty-sidecar/target/remote-bundle", PLATFORM_ASSET[platform] ?? platform));
+  const ptySidecar = carried?.ptySidecar.binary;
   await stageServerArtifact({
     platform: serverPlatform, dir: stage,
-    ...(ptySidecar ? { ptySidecar: { binary: ptySidecar } } : {}),
-    ...(acpKeeper ? { acpKeeper: { binary: acpKeeper } } : {}),
+    ...(carried ? { ptySidecar: carried.ptySidecar } : {}),
+    ...(carried?.acpKeeper ? { acpKeeper: carried.acpKeeper } : {}),
   });
   const bundle = { version: REMOTE_BUNDLE_VERSION, features: FEATURES, platform, server: (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string }).version, bun: Bun.version };
   if (windows) {

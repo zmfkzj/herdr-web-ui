@@ -18,9 +18,9 @@ mkdirSync(bundle); mkdirSync(home);
 const server = join(bundle, windows ? "ovis-server.exe" : "ovis-server");
 const herdr = windows ? process.env["OVIS_HERDR_BIN"] || join(process.env["LOCALAPPDATA"] ?? "", "Programs/Herdr/bin/herdr.exe") : join(bundle, "bin/herdr");
 if (windows) assert.ok(existsSync(herdr), `herdr is not installed at ${herdr}`);
-// The PC this stands for has no Node of its own: the terminal attach must run on the Node the
-// bundle carries (#265: looked up on the launch PATH alone, such a PC mirrored instead). So every
-// PATH entry that holds a node is left out; a Windows bundle carries none and mirrors.
+// The PC this stands for has no Node of its own: the terminal attach must run on what the bundle
+// carries, its Rust PTY host (#265: a runtime looked up on the launch PATH alone left such a PC mirrored).
+// So every PATH entry that holds a node is left out; a Windows bundle carries no host and mirrors.
 const delimiter = windows ? ";" : ":";
 const path = (process.env["PATH"] ?? "").split(delimiter).filter((dir) => dir && !existsSync(join(dir, windows ? "node.exe" : "node"))).join(delimiter);
 // the pane's shell is a plain one: a login shell with an empty HOME may stop to ask how it should be set up
@@ -30,7 +30,8 @@ let child: ReturnType<typeof Bun.spawn> | undefined;
 try {
   const archive = resolve(`remote-bundles/herdr-web-ui-${process.platform}-${process.arch}.tgz`);
   assert.equal(Bun.spawnSync(["tar", "xzf", archive, "-C", bundle]).exitCode, 0);
-  if (!windows && process.env["HERDR_BUNDLE_PTY_SIDECAR"]) {
+  // every Linux and macOS bundle carries one (scripts/build-remote-bundle.ts stops without it)
+  if (!windows) {
     const host = Bun.spawnSync([join(bundle, "bin/ovis-pty-sidecar")], { stdin: "ignore", stderr: "pipe" });
     assert.equal(host.exitCode, 2, "the bundle's Rust PTY host runs and prints its usage");
     assert.match(host.stderr.toString(), /^pty-sidecar: usage:/);
@@ -75,7 +76,7 @@ try {
     ws.send(JSON.stringify({ type: "attach", pane_id: paneId, cols: 100, rows: 30 }));
     await until("the terminal paints", () => frames.some((frame) => frame.type === "pty-data" && frame.pane_id === paneId));
     const mirrored = frames.some((frame) => frame.type === "pane-geometry" && frame.pane_id === paneId && frame.fixed === true);
-    assert.equal(mirrored, windows, windows ? "a Windows bridge mirrors the pane's screen" : "the bundle's own Node runs the terminal attach: no mirror");
+    assert.equal(mirrored, windows, windows ? "a Windows bridge mirrors the pane's screen" : "the bundle's Rust PTY host runs the terminal attach: no mirror");
     ws.send(JSON.stringify({ type: "input", pane_id: paneId, text: windows ? "echo \"smoke-$(40+2)\"\r" : "echo smoke-$((40+2))\r" }));
     await until("typing reaches the shell and its output comes back", () => frames.some((frame) => frame.type === "pty-data" && frame.pane_id === paneId && (frame.data ?? "").includes("smoke-42")));
     console.log(`Remote bundle live terminal passed (${mirrored ? "mirror" : "attach"})`);
