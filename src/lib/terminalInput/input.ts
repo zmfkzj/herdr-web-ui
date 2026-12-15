@@ -348,19 +348,22 @@ export class TerminalInput {
       return true;
     }
 
-    // HACK: Process A-Z in the keypress event to fix an issue with macOS IMEs where lower case
-    // letters cannot be input while caps lock is on.
-    if (event.key && !event.ctrlKey && !event.altKey && !event.metaKey && event.key.length === 1) {
-      if (event.key.charCodeAt(0) >= 65 && event.key.charCodeAt(0) <= 90) {
-        return true;
-      }
-    }
+    const printable = event.key && !event.ctrlKey && !event.altKey && !event.metaKey && event.key.length === 1;
 
     // A Linux input method without in-app preedit picks a candidate with a digit key: the keydown
     // names the digit, and the keypress and input that follow carry the candidate (xterm.js #6036).
     // Send the digit from those events, as Space already is.
-    if (this.platform.isLinux && !this.host.screenReaderMode?.() && event.key && !event.ctrlKey && !event.altKey && !event.metaKey && /^[0-9]$/.test(event.key)) {
+    if (printable && this.platform.isLinux && !this.host.screenReaderMode?.() && /^[0-9]$/.test(event.key)) {
       this._digitAwaitsKeyPress = true;
+      return true;
+    }
+
+    // HACK: Process A-Z in the keypress event to fix an issue with macOS IMEs where lower case
+    // letters cannot be input while caps lock is on.
+    // A shifted key goes there too: its keypress carries what the input method made of it, while
+    // its keydown names the plain layout's key. With Korean Sebeolsik 390 and no syllable
+    // composing, Shift+, and Shift+. come down as < and > but type 2 and 3.
+    if (printable && (/^[A-Z]$/.test(event.key) || (event.shiftKey && !event.code.startsWith('Numpad')))) {
       return true;
     }
 

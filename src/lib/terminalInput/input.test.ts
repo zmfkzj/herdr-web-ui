@@ -61,6 +61,30 @@ test("application keypad mode still sends the patched xterm printable keypad byt
   } finally { term.dispose(); }
 });
 
+const PLATFORMS = [
+  { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36" },
+  { platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36" },
+  { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36" },
+];
+
+// Korean Sebeolsik 390 with no syllable composing: the keydown names the plain layout's key, and
+// the keypress and input that follow carry the digit the input method typed.
+for (const platform of PLATFORMS) {
+  test(`a printable key sends what the input method typed, not its keydown's key (${platform.platform})`, () => {
+    const { term, sent } = fixture({ platform });
+    try {
+      for (const [key, code, keyCode, typed] of [["M", "KeyM", 77, "1"], ["<", "Comma", 188, "2"], [">", "Period", 190, "3"], ["?", "Slash", 191, "?"]] as const) {
+        const keydown = dispatch(term.textarea, "keydown", { key, code, keyCode, shiftKey: true });
+        expect(keydown.defaultPrevented).toBe(false);
+        dispatch(term.textarea, "keypress", { key: typed, code, keyCode: typed.charCodeAt(0), charCode: typed.charCodeAt(0), which: typed.charCodeAt(0), shiftKey: true });
+        dispatch(term.textarea, "input", { inputType: "insertText", data: typed, isComposing: false });
+        dispatch(term.textarea, "keyup", { key, code, keyCode, shiftKey: true });
+      }
+      expect(sent).toEqual(["1", "2", "3", "?"]);
+    } finally { term.dispose(); }
+  });
+}
+
 test("DOM paste uses plain text, normalizes it, and leaves clipboard default handling unchanged", () => {
   const { term, modes, sent } = fixture();
   try {

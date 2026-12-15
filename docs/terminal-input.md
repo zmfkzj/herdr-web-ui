@@ -483,6 +483,20 @@ IME delivered the candidates. `scripts/terminal-linux-ime-regression.ts` replays
 fails without the patch. A word picked with a digit was not traced: the replay assumes Chrome
 sends no keypress for more than one character.
 
+### Korean Sebeolsik 390: shifted punctuation that types a digit
+
+Sebeolsik 390 types 1 to 9 with Shift and `m , . j k l u i o`. With no syllable composing, the
+keydown names the key of the plain layout (`M`, `<`, `>`), and the keypress and input that follow
+carry the digit the input method typed. Stock xterm leaves only A to Z to keypress (its fix for
+macOS input methods under Caps Lock) and sends any other printable key from keydown, so Shift+,
+and Shift+. went out as `<` and `>`, while the letters gave 1 and 4 to 9. Next to a syllable the
+keydown is 229 and the composition path already sent the digit. The patch leaves every shifted
+printable key without Ctrl, Alt or Meta to its keypress, as the capital letters are, except a
+numpad key. An unshifted key still goes out from keydown, which cancels it: leaving it to keypress
+too would keep all typed text in the textarea, where Safari's replacement ranges and an input
+method's context would see it. `src/lib/terminalInput/input.test.ts` replays the keys on macOS,
+Linux and Windows.
+
 ### Native Android/Gboard check
 
 On 2026-10-03, an Android 16 Google Play x86_64 emulator (API 36 revision 7, Pixel 7,
