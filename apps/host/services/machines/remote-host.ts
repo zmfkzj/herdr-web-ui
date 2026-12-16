@@ -19,6 +19,7 @@ import { parseFoundHerdrSessions, validHerdrSocket } from "../../herdr-host/herd
 import type { BridgeDescriptor } from "./bridge.ts";
 import { shellQuote } from "../access/machine-security.ts";
 import { bundleFile, type InstallStage } from "./remote-bundle.ts";
+import { refusePublishedBundle } from "./fork-bundle.ts";
 import type { SshConnection } from "./ssh.ts";
 import { psQuote } from "../../platform/powershell.ts";
 import { WAITING_FOR_WINDOWS_LOGIN } from "../../herdr-host/windows-herdr-start.ts";
@@ -298,6 +299,7 @@ function bodies(lines: string[]): { path: string; descriptor: BridgeDescriptor |
 /** sha256 asset upload, both-sides verification, extraction, atomic activation: shared by both hosts. */
 async function fetchBundle(platform: string, signal: AbortSignal, options: InstallOptions) {
   const report = options.onProgress ?? (() => {});
+  await refusePublishedBundle(platform);
   const asset = await bundleFile(platform, signal, { cacheDir: options.cacheDir, ...(options.feature ? { feature: options.feature } : {}), onProgress: (done, total) => report("download", done, total) });
   report("upload", 0, asset.size);
   return { asset, input: { path: asset.path, onProgress: (done: number) => report("upload", done, asset.size), onUploaded: () => report("install", 0, null) } };
