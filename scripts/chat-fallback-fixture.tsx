@@ -1,9 +1,10 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
-import "../src/styles.css";
-import { ChatView } from "../src/components/ChatView.tsx";
-import { SettingsProvider } from "../src/lib/settings.ts";
-import type { AgentStatus, ConversationMetadata } from "../shared/protocol.ts";
+import "../apps/web/src/tailwind.css";
+import "../apps/web/src/styles.css";
+import { ChatView } from "../apps/web/src/components/ChatView.tsx";
+import { SettingsProvider } from "../apps/web/src/lib/settings.ts";
+import type { AgentStatus, ConversationMetadata } from "../packages/protocol/protocol.ts";
 declare global { interface Window { chatFallbackQA: {
   pane: (pane: string) => void; refresh: () => void; agent: (agent: string | null) => void; status: (status: AgentStatus | undefined) => void;
   metadata: (pane: string) => ConversationMetadata | null | undefined;
@@ -33,6 +34,6 @@ function Fixture() {
       wake();
     }),
   };
-  return <main style={{ height: "100vh", display: "flex", flexDirection: "column" }}><div style={{ position: "relative", flex: 1, minHeight: 0 }}><ChatView key={pane} paneId={pane} refreshKey={refresh} promptRefreshKey={refresh} promptDock={dock} connected ended={false} agent={pane === "shell" ? null : agent} agentStatus={status} conversationPushes={new URLSearchParams(location.search).has("pushes")} onMetadata={onMetadata} onTerminalOutput={onTerminalOutput} /></div><div ref={setDock} /></main>;
+  return <main style={{ height: "100vh", display: "flex", flexDirection: "column" }}><div style={{ position: "relative", flex: 1, minHeight: 0 }}><ChatView interactive={pane === "agent"} key={pane} paneId={pane} refreshKey={refresh} promptRefreshKey={refresh} promptDock={dock} connected ended={false} agent={pane === "shell" ? null : agent} agentStatus={status} conversationPushes={new URLSearchParams(location.search).has("pushes")} onMetadata={onMetadata} onTerminalOutput={onTerminalOutput} /></div><div ref={setDock} /></main>;
 }
 createRoot(document.getElementById("root")!).render(<React.StrictMode><SettingsProvider><Fixture /></SettingsProvider></React.StrictMode>);

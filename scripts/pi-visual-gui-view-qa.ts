@@ -16,19 +16,19 @@
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { connect as tcpConnect, createServer as tcpServer, type Server, type Socket } from "node:net";
+import { connect as tcpConnect, createServer as tcpServer, type Server, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
-import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type Machine } from "../shared/machines.ts";
-import { createServer } from "../server/index.ts";
-import { herdrRpc, sessionSnapshot, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { socketPath } from "../server/bridge.ts";
-import { instruction, InstructionParser } from "../server/pi-visual/guacamole.ts";
-import type { PiPane } from "../server/pi-visual/identity.ts";
-import type { ViewerSecret } from "../server/pi-visual/viewers.ts";
-import type { VisualDependencies } from "../server/pi-visual/service.ts";
-import { SshConnection } from "../server/ssh.ts";
+import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type Machine } from "../packages/protocol/machines.ts";
+import { createServer } from "../apps/host/index.ts";
+import { herdrRpc, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import { socketPath } from "../apps/host/services/machines/bridge.ts";
+import { instruction, InstructionParser } from "../apps/host/services/pi-visual/guacamole.ts";
+import type { PiPane } from "../apps/host/services/pi-visual/identity.ts";
+import type { ViewerSecret } from "../apps/host/services/pi-visual/viewers.ts";
+import type { VisualDependencies } from "../apps/host/services/pi-visual/service.ts";
+import { SshConnection } from "../apps/host/services/machines/ssh.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
@@ -146,11 +146,11 @@ try {
     if (script.includes('for f in "$HOME/.config/herdr-web-ui/bridges/"')) return JSON.stringify(descriptor);
     throw new Error(`the fixture host runs nothing else: ${script.slice(0, 80)}`);
   };
-  SshConnection.prototype.forward = async (local: number) => {
+  SshConnection.prototype.forward = async () => {
     const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
-    await new Promise<void>((resolve) => proxy.listen(local, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
     proxies.push(proxy);
-    return { listening: () => proxy.listening, close: async () => { proxy.close(); } };
+    return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
   const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });

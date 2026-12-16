@@ -1,21 +1,22 @@
 /**
  * The hosted shell: the same client, built for a static host (Cloudflare Pages, app.ovis.sh)
  * instead of a PC's own server, `vite build --mode shell` -> dist-shell/. A phone that scanned a
- * pairing code opens it and reaches its PC through the Ovis relay (src/lib/relay/boot.ts).
+ * pairing code opens it and reaches its PC through the Ovis relay (apps/web/src/lib/relay/boot.ts).
  *
  * Each PC is its own app on that one origin, under `/s/<server_id>/`: an installed app's scope,
  * its service worker and so its push subscription are per PC (one PushSubscription per service
  * worker scope and VAPID key), so a second PC never takes the first one's alerts. The host has
  * no code of its own: `_redirects` answers every such path with the one index.html, the manifest
  * and the worker (200 rewrites, the address stays), and `_headers` carries the policy the PC's
- * server would send, derived from it (server/static.ts `shellContentSecurityPolicy`).
+ * server would send, derived from it (apps/host/routes/static.ts `shellContentSecurityPolicy`).
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Plugin } from "vite";
-import { relayEndpoint } from "../shared/relay-offer.ts";
-import { GLOBAL_RELAY, REGIONAL_APPS, REGIONAL_RELAYS } from "../shared/relay-regions.ts";
-import { accountServiceOrigin, DEFAULT_ACCOUNT_SERVICE, IMMUTABLE_CACHE, pagePolicy, REVALIDATE, shellContentSecurityPolicy } from "../shared/web-policy.ts";
+import { relayEndpoint } from "../packages/mux/relay-offer.ts";
+import { RENDER_HOST_HTML, RENDER_PATH } from "../packages/protocol/render-host.ts";
+import { GLOBAL_RELAY, REGIONAL_APPS, REGIONAL_RELAYS } from "../packages/protocol/relay-regions.ts";
+import { accountServiceOrigin, DEFAULT_ACCOUNT_SERVICE, IMMUTABLE_CACHE, KEPT_PATH, KEPT_SET_COOKIE, pagePolicy, REVALIDATE, SHELL_POLICY_FILES, shellContentSecurityPolicy } from "../packages/protocol/web-policy.ts";
 
 export const SHELL_MODE = "shell";
 export const SHELL_OUT_DIR = "dist-shell";
@@ -97,7 +98,7 @@ export const IOS_APP_ID = `${APPLE_TEAM_ID}.${APP_ID}`;
 /**
  * The files that let the phone apps open a PC's page on app.ovis.sh (a pairing link tapped in a
  * message, or the camera reading the PC's QR code) instead of the browser: Android checks
- * `assetlinks.json` for the app's `autoVerify` link (app/android/app/src/main/AndroidManifest.xml),
+ * `assetlinks.json` for the app's `autoVerify` link (apps/mobile/android/app/src/main/AndroidManifest.xml),
  * iOS `apple-app-site-association` for an app whose Associated Domains name this host. Only a PC's
  * scope, `/s/`, is the app's: the front page stays the hosted shell's.
  */
@@ -110,8 +111,6 @@ export function appLinkFiles(): Record<string, string> {
     ".well-known/apple-app-site-association": `${JSON.stringify({ applinks: { details: [{ appIDs: [IOS_APP_ID], components: [{ "/": "/s/*" }] }] } }, null, 2)}\n`,
   };
 }
-
-export const RENDER_PATH = "/s/:id/~render";
 
 /**
  * Where Pages serves render.html from: its extensionless address. A rewrite to `/render.html` is
@@ -140,8 +139,8 @@ export function shellRedirects(): string {
 }
 
 /**
- * The shell's two policies, as every host of it sends them (Pages `_headers`, the Caddyfile, and the Android app that
- * carries the shell, which reads them back from the `_headers` of the copy it carries: app/scripts/bundled-shell.ts):
+ * The shell's two policies, as every host of it sends them (Pages `_headers`, and the regional copy's Caddy site and the
+ * Android app that carries the shell, which both read them back from the `_headers` of the copy they serve):
  * `page` on every path, `render` alone on a PC's render host.
  */
 export function shellPolicies(): { page: string; render: string } {
@@ -151,14 +150,14 @@ export function shellPolicies(): { page: string; render: string } {
 /**
  * Pages `_headers`: the shell's policy on everything, the render host's own policy on its path
  * (the first is detached there: Pages joins a header set twice with a comma), and the caching
- * rules the PC's server applies (server/static.ts): hashed assets for good, the shell, the worker
+ * rules the PC's server applies (apps/host/routes/static.ts): hashed assets for good, the shell, the worker
  * and the manifest revalidated on every load, under a PC's scope too. A hashed asset the deployment
  * lacks is a 404 (MISSING_ASSET_PAGE), never the page under the assets' year-long caching.
  */
 export function shellHeaders(): string {
   const policies = shellPolicies();
   return [
-    "# Derived from the PC server's policy: server/static.ts shellContentSecurityPolicy(Object.values(REGIONAL_APPS)) (scripts/shell-build.ts)",
+    "# Derived from the PC server's policy: apps/host/routes/static.ts shellContentSecurityPolicy(Object.values(REGIONAL_APPS)) (scripts/shell-build.ts)",
     "/*",
     `  Content-Security-Policy: ${policies.page}`,
     "",
@@ -172,6 +171,11 @@ export function shellHeaders(): string {
     "  Content-Type: application/json",
     "",
     ...["/", "/index.html", "/sw.js", "/manifest.webmanifest", "/s/*"].flatMap((path) => [path, `  Cache-Control: ${REVALIDATE}`, ""]),
+    // the mark that this browser held Ovis, from the host: a browser clearing the page's storage keeps it (apps/web/src/lib/relay/keptStorage.ts)
+    KEPT_PATH,
+    `  Set-Cookie: ${KEPT_SET_COOKIE}`,
+    "  Cache-Control: no-store",
+    "",
   ].join("\n");
 }
 
@@ -209,23 +213,31 @@ export function shellCaddyfile(site: string, root = "/opt/ovis-shell/current"): 
     `\t@manifest path_regexp manifest ${scope}/manifest\\.webmanifest$`,
     `\t@worker path_regexp worker ${scope}/sw\\.js$`,
     `\t@revalidate path / /index.html /sw.js /manifest.webmanifest /s/*`,
-    `\t@hidden path /_headers /_redirects`,
+    `\t@hidden path /_headers /_redirects /${SHELL_POLICY_FILES.page} /${SHELL_POLICY_FILES.render}`,
     `\t@asset {\n\t\tpath /assets/*\n\t\tfile\n\t}`,
     `\t@missingasset {\n\t\tpath /assets/*\n\t\tnot file\n\t}`,
-    `\theader @notrender Content-Security-Policy "${shellPolicies().page}"`,
-    `\theader @render Content-Security-Policy "${shellPolicies().render}"`,
+    // what the headers below read: a file missing, unreadable or empty is no value (null) or an empty one
+    `\t@nopolicy expression \`[${Object.values(SHELL_POLICY_FILES).map((name) => `"file.${root}/${name}"`).join(", ")}].exists(p, ph(req, p) in [null, ""])\``,
+    // read on every answer from the copy served (apps/relay/shell-mirror.ts writes them), never written in here: the site is
+    // written once, and a policy it held stayed when a later release changed it (no WebAssembly, so no terminal, #5174)
+    `\theader @notrender Content-Security-Policy "{file.${root}/${SHELL_POLICY_FILES.page}}"`,
+    `\theader @render Content-Security-Policy "{file.${root}/${SHELL_POLICY_FILES.render}}"`,
     // only a file there is pinned for a year: a missing one is file_server's 404, asked for again (MISSING_ASSET_PAGE)
     `\theader @asset Cache-Control "${IMMUTABLE_CACHE}"`,
     `\theader @missingasset Cache-Control "no-store"`,
     `\theader @revalidate Cache-Control "${REVALIDATE}"`,
+    `\theader ${KEPT_PATH} Set-Cookie "${KEPT_SET_COOKIE}"`,
+    `\theader ${KEPT_PATH} Cache-Control "no-store"`,
     // as Pages answers it: the first script on app.ovis.sh compares this copy's build with its own
     `\theader /build.json Access-Control-Allow-Origin "*"`,
     `\trespond @hidden 404`,
+    // a policy that cannot be read is an empty header, so a copy without them is not served at all
+    `\trespond @nopolicy 503`,
     `\thandle @render {\n\t\trewrite * /render.html\n\t}`,
     `\thandle @manifest {\n\t\trewrite * /manifest.webmanifest\n\t}`,
     `\thandle @worker {\n\t\trewrite * /sw.js\n\t}`,
     `\thandle_path /s/* {\n\t\trewrite * /index.html\n\t}`,
-    // relay/shell-mirror.ts drops the precompressed copies, which Pages never serves as files
+    // apps/relay/shell-mirror.ts drops the precompressed copies, which Pages never serves as files
     `\tencode zstd gzip`,
     `\tfile_server`,
     "}",
@@ -235,30 +247,10 @@ export function shellCaddyfile(site: string, root = "/opt/ovis-shell/current"): 
 
 export function shellFiles(manifest: string): Record<string, string> {
   return {
-    "render.html": `<!doctype html><html><head><meta charset="utf-8"><title>Ovis</title></head><body><script>
-function render(event) {
-  if (event.source !== parent || event.data?.type !== "ovis-render" || typeof event.data.html !== "string") return;
-  removeEventListener("message", render);
-  if (event.data.scripts !== true) {
-    // The page's scripts are off until the person asks for them: it is drawn in a frame of its own that runs
-    // none. That frame keeps this document's policy, so the page's styles, pictures and fonts draw as they do
-    // with scripts.
-    const page = document.createElement("iframe");
-    page.setAttribute("sandbox", "");
-    page.srcdoc = event.data.html;
-    page.style.cssText = "position:fixed;inset:0;width:100%;height:100%;border:0";
-    document.body.replaceChildren(page);
-    return;
-  }
-  document.open();
-  document.write(event.data.html);
-  document.close();
-}
-addEventListener("message", render);
-parent.postMessage({ type: "ovis-render-ready" }, "*");
-</script></body></html>`,
+    "render.html": RENDER_HOST_HTML,
     "manifest.webmanifest": shellManifest(manifest),
     [MISSING_ASSET_PAGE]: "<!doctype html><title>Not found</title><p>Not found</p>\n",
+    [KEPT_PATH.slice(1)]: "1\n",
     _redirects: shellRedirects(),
     _headers: shellHeaders(),
     ...appLinkFiles(),
@@ -273,14 +265,14 @@ export function shellBuild(): Plugin {
     config: () => ({ build: { rollupOptions: { output: SHELL_FILE_NAMES } }, worker: { rollupOptions: { output: SHELL_FILE_NAMES } } }),
     configResolved(config) {
       const path = join(config.root, "public", "manifest.webmanifest");
-      if (!existsSync(path)) throw new Error("public/manifest.webmanifest is missing: the shell derives its manifest from it");
+      if (!existsSync(path)) throw new Error("apps/web/public/manifest.webmanifest is missing: the shell derives its manifest from it");
       manifest = readFileSync(path, "utf8");
     },
     transformIndexHtml: {
       order: "post",
       handler: (html) => shellIndexHtml(html, process.env),
     },
-    // after Vite copied public/ (the app's manifest among it), which these replace or join
+    // after Vite copied apps/web/public/ (the app's manifest among it), which these replace or join
     writeBundle(options) {
       if (!options.dir) throw new Error("the shell build has no output directory");
       mkdirSync(options.dir, { recursive: true });

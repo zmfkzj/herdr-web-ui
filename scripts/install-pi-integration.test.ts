@@ -103,7 +103,12 @@ it("bundles a standalone Node module that pi can load", async () => {
 
   expect(output.split("\n")[0]).toBe(PI_INTEGRATION_OWNERSHIP_BANNER);
   expect(output).toContain("@eko24ive/pi-ask:submit");
-  expect(output).not.toMatch(/from ["']\.\.\/(?:server|shared)\//);
+  expect(output).not.toMatch(/from ["'](?:\.\.\/)+(?:server|shared|packages)\//);
   const loaded = await import(path) as { default: unknown };
   expect(typeof loaded.default).toBe("function");
+  // pi's own package is left to pi, which maps it as it loads the extension, and asked for only on a model read:
+  // nothing else is installed beside the one file, and it loads where pi-ai is not there
+  expect(output).not.toMatch(/^import[^\n]*@earendil-works\/pi-ai/m);
+  expect(output).toMatch(/import\(["']@earendil-works\/pi-ai["']\)/);
+  expect(readdirSync(join(root, "extensions"))).toEqual(["herdr-web-ui.js"]);
 });

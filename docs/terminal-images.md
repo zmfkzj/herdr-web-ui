@@ -62,7 +62,7 @@ nothing. A watching device is refused it like any file read. A path whose marker
 characters gets no marker; the extension then draws the text-cell preview instead. Native Kitty output is otherwise unchanged; the first image row carries no marker because
 pi's fullscreen mode puts a cropped image line there.
 
-`shared/terminal-images.ts` parses it strictly (six keys once each, pi's session-id rule, the ref
+`packages/protocol/terminal-images.ts` parses it strictly (six keys once each, pi's session-id rule, the ref
 grammar of the image endpoint, 1–1000 cells); anything else is no marker. Such links are swallowed
 like other links this app cannot open, so they are never drawn as links. The image endpoint, the
 chat's tool images and a pi tool's whole output take the same id rule (`parsePiImageRef`,
@@ -70,7 +70,7 @@ chat's tool images and a pi tool's whole output take the same id rule (`parsePiI
 
 ## What the browser does
 
-`src/lib/terminalImages.ts`, wired in `PaneTerminal.tsx`:
+`apps/web/src/lib/terminalImages.ts`, wired in `PaneTerminal.tsx`:
 
 - **Which cells are markers.** herdr's attach stream only places the cursor (`CSI row;col H`), sets
   styles and modes, erases (`CSI 2 J` on a full frame) and writes cells; a cell whose text, style or
@@ -152,12 +152,12 @@ not show stale ones).
 
 ## Checks
 
-- `bun test shared/terminal-images.test.ts src/lib/terminalImages.test.ts`: contract parsing, forged
+- `bun test packages/protocol/terminal-images.test.ts apps/web/src/lib/terminalImages.test.ts`: contract parsing, forged
   and oversized markers, placement, clipping and split rows, loader limits, retries and PC/pane keys;
   marker tracking on a real (headless) xterm 5.5: overwrites by a bare U+2800, another link or a run,
   erase, scroll, inserted characters and reset; and herdr 0.9.5's own captured attach bytes for a
   marker rewritten without its link, fed whole and one character per write.
-- `server/pi.contract.test.ts`, `server/pi.test.ts`, `server/machine-proxy.test.ts`: session/digest
+- `apps/host/agents/pi/pi.contract.test.ts`, `apps/host/agents/pi/pi.test.ts`, `apps/host/routes/machine-proxy.test.ts`: session/digest
   binding, a reused tool call id in another session, the echo through a PC's proxy; provider ids
   (`call_…|fc_…`, `toolu_…|fc_…`, punctuation, quotes and backslashes, the 1024-character bound)
   for the chat's images and whole output and for a marker's read, here and through a PC.

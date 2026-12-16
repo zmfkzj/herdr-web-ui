@@ -11,15 +11,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import { KEY_BAR_FULL_ITEMS, type KeyBarItem } from "../apps/web/src/lib/keyBar.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext, installClock } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { appFaces } from "./app-faces.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
 import { serveDemo } from "./demo-server.ts";
-import { RECONNECTING_SHOWN_AFTER_MS } from "../src/lib/headerConnection.ts";
-
 const SETTINGS_KEY = "ovis:settings";
 const PREFIX = "/herdr-web-ui/demo/app/";
 /**
@@ -85,10 +84,13 @@ const RECORDER = `<script>(() => {
 
 const settled = (page: Page): Promise<void> => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
+// a Custom bar (Basic plus F5, and the Input line switch added first): it keeps the switch both ways, which switchMode taps
+const CUSTOM_KEY_BAR: KeyBarItem[] = [{ type: "control", control: "direct" }, ...KEY_BAR_FULL_ITEMS, { type: "key", key: "F5" }];
+
 async function phone(browser: Browser, settings: Settings, viewport = PHONE): Promise<BrowserContext> {
   const context = await appContext(browser, { viewport, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
-  await context.addInitScript(({ key, settings, pane, height }) => {
-    if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(settings));
+  await context.addInitScript(({ key, settings, pane, height, keyBarItems }) => {
+    if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify({ keyBarItems, ...settings }));
     localStorage.setItem(`ovis:view:${pane}`, "terminal");
     if (localStorage.getItem("ovis:phone-tabs") === null) localStorage.setItem("ovis:phone-tabs", JSON.stringify("header"));
     const visual = window.visualViewport!;
@@ -97,7 +99,7 @@ async function phone(browser: Browser, settings: Settings, viewport = PHONE): Pr
     (window as unknown as { viewportQA: Recorded["viewportQA"] }).viewportQA = {
       resize: (value) => { current = value; visual.dispatchEvent(new Event("resize")); },
     };
-  }, { key: SETTINGS_KEY, settings, pane: panes.shell, height: viewport.height });
+  }, { key: SETTINGS_KEY, settings, pane: panes.shell, height: viewport.height, keyBarItems: CUSTOM_KEY_BAR });
   return context;
 }
 
@@ -204,7 +206,8 @@ async function tapAnyway(key: Locator): Promise<void> {
 async function tabTo(page: Page): Promise<string[]> {
   await lineOf(page).focus();
   const stops: string[] = [];
-  for (let step = 0; step < 6; step++) {
+  // the keyboard control is pinned at the bar's end, after the row's panel keys (History among them)
+  for (let step = 0; step < 10; step++) {
     const stop = await page.evaluate(() => {
       const active = document.activeElement as HTMLElement | null;
       return { name: active?.getAttribute("aria-label") ?? active?.className ?? "none", control: active?.matches('.pane-frame:not(.is-hidden) .key-bar [data-key="keyboard"]:focus-visible') === true };
@@ -866,6 +869,9 @@ async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
       await socket(page, { type: "input-ready", pane_id: panes.shell });
       await ready(page);
       await page.clock.pauseAt(await page.evaluate(() => Date.now()) + FLUSH_MS);
+      // the server is away from the drop on: the reconnects find it away (the first one goes at once), so the loss lasts
+      // until it is back, and the header and its chip name it after the reconnect grace
+      await page.evaluate(() => { (window as unknown as QaWindow).socketsRefused = true; });
       await page.evaluate(() => { (window as unknown as QaWindow).recordedSockets.at(-1)!.close(); });
       await page.waitForFunction(() => document.querySelector<HTMLButtonElement>('.pane-frame:not(.is-hidden) .key-bar [data-key="keyboard"]')?.disabled === true);
       const offlineNow = (): Promise<[boolean | null, boolean, boolean]> => page.evaluate(() => [
@@ -878,13 +884,11 @@ async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
       assert.deepEqual(await offlineNow(), [true, false, true], "still offline after the capture: the screenshot shows the offline state");
       await page.keyboard.press("Shift");
       await page.getByText("Reconnecting to Ovis…").waitFor();
-      // the header and its chip name a reconnect only once it has lasted RECONNECTING_SHOWN_AFTER_MS: the reconnects
-      // meanwhile find the server away, so this loss lasts that long
-      await page.evaluate(() => { (window as unknown as QaWindow).socketsRefused = true; });
-      await page.clock.runFor(RECONNECTING_SHOWN_AFTER_MS);
+      // Keep the socket refused while the header schedules and runs its own grace timer.
+      // The paused clock is only needed to capture the state before that timer expires.
+      await page.clock.resume();
       await page.waitForFunction(() => document.querySelector(".conn-reconnecting") !== null && document.querySelector(".conn-live") === null);
       await page.evaluate(() => { (window as unknown as QaWindow).socketsRefused = false; });
-      await page.clock.resume();
       await page.waitForFunction(() => document.querySelector<HTMLButtonElement>('.pane-frame:not(.is-hidden) .key-bar [data-key="keyboard"]')?.disabled === false, undefined, { timeout: 20_000 });
       await role(page, "observe");
       await page.locator(".terminal-banner-observe").waitFor();
@@ -954,7 +958,7 @@ if (serveIos) {
       console.log(`SERVING http://127.0.0.1:${server.port}${PREFIX}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
       await new Promise<void>((resolve) => { process.once("SIGINT", () => resolve()); process.once("SIGTERM", () => resolve()); });
       console.log("stopping");
-    } finally { server.stop(true); }
+    } finally { await server.stop(true); }
   } finally { rmSync(app, { recursive: true, force: true }); }
 } else {
   await withDemoBrowser({ tempPrefix: "herdr-terminal-keyboard-demo-", afterTransport: `\n    ${RECORDER}` }, async ({ browser, baseUrl }) => {

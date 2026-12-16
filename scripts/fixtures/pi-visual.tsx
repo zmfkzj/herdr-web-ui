@@ -1,11 +1,11 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
-import { SettingsProvider } from "../../src/lib/settings.ts";
-import { paneLifetimes } from "../../src/lib/paneLifetime.ts";
-import type { Machine } from "../../shared/machines.ts";
-import { PiVisualTools } from "../../src/components/pi-visual/PiVisualTools.tsx";
-import { ImageReview } from "../../src/components/pi-visual/ImageReview.tsx";
-import "../../src/styles.css";
+import { SettingsProvider } from "../../apps/web/src/lib/settings.ts";
+import { paneLifetimes } from "../../apps/web/src/lib/paneLifetime.ts";
+import type { Machine } from "../../packages/protocol/machines.ts";
+import { PiVisualTools } from "../../apps/web/src/components/pi-visual/PiVisualTools.tsx";
+import { ImageReview } from "../../apps/web/src/components/pi-visual/ImageReview.tsx";
+import "../../apps/web/src/styles.css";
 // The app's roster proves which herdr this PC's panes belong to before it draws them
 // (lib/paneLifetime.ts): until then their drafts stay in this page, out of localStorage.
 paneLifetimes.observe([{ id: "local", snapshot: { panes: [], herdr_lifetime: "pi-visual-fixture-herdr" } } as unknown as Machine]);

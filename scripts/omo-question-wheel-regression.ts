@@ -1,20 +1,23 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, type Response as PageResponse } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { UsageService } from "../server/usage.ts";
-import { herdrRpc, paneScrollInfo, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { omoSessionFolder } from "../server/omo.ts";
-import { FLING_STOPPED_MS } from "../src/lib/touchFling.ts";
+import { createServer } from "../apps/host/index.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
+import { herdrRpc, paneScrollInfo, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import { omoSessionFolder } from "../apps/host/agents/omo/omo.ts";
+import { KEY_BAR_FULL_ITEMS } from "../apps/web/src/lib/keyBar.ts";
+import { FLING_STOPPED_MS } from "../apps/web/src/lib/touchFling.ts";
 import { chromePath } from "./chrome-path.ts";
 import { unlessGone } from "./response-gone.ts";
 import { shownRows } from "./shown-rows.ts";
-import type { ServerMessage, SessionSnapshot } from "../shared/protocol.ts";
+import type { ServerMessage, SessionSnapshot } from "../packages/protocol/protocol.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("omo-question-wheel-regression");
+await import("./test-herdr.ts");
 const state = mkdtempSync(join(tmpdir(), "omo-question-wheel-"));
 const evidence = process.env["CHECK_BROWSER_EVIDENCE_DIR"] || state;
 mkdirSync(evidence, { recursive: true });
@@ -51,7 +54,7 @@ try {
     writeFileSync(program, `
 import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
-import { processStartedAt } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "../server/process-start.ts")).href)};
+import { processStartedAt } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "../apps/host/platform/process-start.ts")).href)};
 const holders = ${JSON.stringify(join(sessions, "session-holders", id))};
 if (${omo}) {
 mkdirSync(holders, { recursive: true });
@@ -78,13 +81,18 @@ process.stdout.write(Array.from({ length: 400 }, (_, n) => "history " + n + "\\r
     await ready;
     fixtures.push({ pane, omo, log, transcript });
   }
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(state, "server"),
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(state, "server"),
     tailscaleOwner: null, usage: new UsageService(undefined, []) });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US", hasTouch: true });
-  await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({
-    language: "en", defaultView: "terminal", terminalInputMode: "direct", terminalWheelSpeed: 2, alertsOn: false,
-  })));
+  // Basic's bar across the screen's width: the phone size below then gives the grid another row count than the
+  // desktop's, which is how the resize is seen to reach herdr (the scroll metrics carry rows, not columns)
+  await context.addInitScript((items) => {
+    localStorage.setItem("ovis:settings", JSON.stringify({
+      language: "en", defaultView: "terminal", terminalInputMode: "direct", terminalWheelSpeed: 2, alertsOn: false,
+    }));
+    localStorage.setItem("ovis:key-bar", JSON.stringify({ items, custom: null, history: true, controls: true }));
+  }, KEY_BAR_FULL_ITEMS);
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
   const errors: string[] = [];
@@ -191,7 +199,8 @@ process.stdout.write(Array.from({ length: 400 }, (_, n) => "history " + n + "\\r
         const body = await bodyOf(response);
         return body !== undefined && body.scroll?.viewport_rows !== after.viewport_rows;
       });
-      await page.setViewportSize({ width: 390, height: 844 });
+      // Pick a phone height whose grid row count differs from the framed 1280x800 desktop card so the resize is observable via viewport_rows.
+      await page.setViewportSize({ width: 390, height: 780 });
       await page.waitForFunction(() => {
         const screen = document.querySelector(".xterm-screen");
         return screen && screen.getBoundingClientRect().width <= innerWidth;
@@ -284,7 +293,7 @@ process.stdout.write(Array.from({ length: 400 }, (_, n) => "history " + n + "\\r
   console.log(`PASS ${baseline ? "baseline captures wheel without scrolling" : "blocked OmO scrolls; other mouse applications keep wheel input"}`);
 } finally {
   await browser?.close();
-  server?.stop();
+  await server?.stop();
   for (const workspace of workspaces) await workspaceClose(workspace);
   rmSync(state, { recursive: true, force: true });
 }

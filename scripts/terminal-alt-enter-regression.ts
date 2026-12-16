@@ -3,7 +3,7 @@ import type { Browser, Page, WebSocketRoute } from "playwright-core";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paneSendKeys, paneSendText } from "../server/herdr/client.ts";
+import { paneSendKeys, paneSendText } from "../apps/host/herdr/client.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRows } from "./shown-rows.ts";
@@ -277,9 +277,9 @@ async function checkRefusals(page: Page, paneId: string, io: {
 
 if (import.meta.main) {
   await import("./test-herdr.ts");
-  const { createServer } = await import("../server/index.ts");
-  const { workspaceCreate, workspaceClose } = await import("../server/herdr/client.ts");
-  const { UsageService } = await import("../server/usage.ts");
+  const { createServer } = await import("../apps/host/index.ts");
+  const { workspaceCreate, workspaceClose } = await import("../apps/host/herdr/client.ts");
+  const { UsageService } = await import("../apps/host/services/usage/usage.ts");
   const { chromium } = await import("playwright-core");
   const root = mkdtempSync(join(tmpdir(), "herdr-alt-enter-qa-"));
   const server = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "", usage: new UsageService(undefined, []) });

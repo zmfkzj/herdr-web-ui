@@ -17,9 +17,9 @@ export interface InstallGjcIntegrationResult {
 }
 
 export async function buildIntegration(name: string, target: "bun" | "node"): Promise<string> {
-  const built = join(import.meta.dir, "..", "integrations", `${name}.js`);
+  const built = join(import.meta.dir, "../integrations", `${name}.js`);
   if (existsSync(built)) return readFileSync(built, "utf8");
-  const entrypoint = join(import.meta.dir, "..", "integrations", `${name}.ts`);
+  const entrypoint = join(import.meta.dir, "../apps/host/integrations", `${name}.ts`);
   const staging = mkdtempSync(join(tmpdir(), `herdr-${name}-integration-`));
   try {
     const result = await Bun.build({
@@ -29,6 +29,8 @@ export async function buildIntegration(name: string, target: "bun" | "node"): Pr
       splitting: false,
       outdir: staging,
       naming: "herdr-web-ui.js",
+      // the agent host's own package: pi maps it when it loads the extension, nothing installs it
+      external: ["@earendil-works/pi-ai"],
     });
     if (!result.success) {
       const diagnostics = result.logs.map((entry) => entry.message).join("\n");
@@ -85,7 +87,7 @@ function replaceAtomically(path: string, content: string, banner: string): void 
 export async function installExtensionFile(
   extensionPath: string,
   banner: string,
-  options: { remove?: boolean; build: () => Promise<string> },
+  options: { remove?: boolean | undefined; build: () => Promise<string> },
 ): Promise<InstallGjcIntegrationResult> {
   if (options.remove) {
     if (existingOwnership(extensionPath, banner) === "owned") rmSync(extensionPath);

@@ -26,15 +26,15 @@
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { connect as tcpConnect, createServer as tcpServer, type Server } from "node:net";
+import { connect as tcpConnect, createServer as tcpServer, type Server, type AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium, type Page, type WebSocketRoute } from "playwright-core";
-import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type Machine } from "../shared/machines.ts";
-import { createServer } from "../server/index.ts";
-import { agentGet, paneProcessInfo, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { socketPath } from "../server/bridge.ts";
-import { SshConnection } from "../server/ssh.ts";
+import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type Machine } from "../packages/protocol/machines.ts";
+import { createServer } from "../apps/host/index.ts";
+import { agentGet, paneProcessInfo, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import { socketPath } from "../apps/host/services/machines/bridge.ts";
+import { SshConnection } from "../apps/host/services/machines/ssh.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRow } from "./shown-rows.ts";
@@ -156,11 +156,11 @@ try {
     if (script.includes('for f in "$HOME/.config/herdr-web-ui/bridges/"')) return JSON.stringify(descriptor);
     throw new Error(`the fixture host runs nothing else: ${script.slice(0, 80)}`);
   };
-  SshConnection.prototype.forward = async (local: number) => {
+  SshConnection.prototype.forward = async () => {
     const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
-    await new Promise<void>((done) => proxy.listen(local, "127.0.0.1", done));
+    await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
     proxies.push(proxy);
-    return { listening: () => proxy.listening, close: async () => { proxy.close(); } };
+    return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
   const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
@@ -455,7 +455,7 @@ try {
   assert.ok(liveSocket, "the page's socket is routed");
   const dropped = liveSocket as WebSocketRoute;
   await dropped.close();
-  // a drop this short is not said (src/lib/reconnectGrace.ts): a new socket that brings the pane's frames again
+  // a drop this short is not said (apps/web/src/lib/reconnectGrace.ts): a new socket that brings the pane's frames again
   // is the reconnect and the re-attach
   await until(() => liveSocket !== dropped && liveFrames > 0, "the page reconnects and re-attaches the pane");
   await page.locator(".conn-live").first().waitFor();

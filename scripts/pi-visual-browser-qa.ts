@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as netServer, type Socket } from "node:net";
 import { chromium } from "playwright-core";
-import { PiVisualService, type PiPane } from "../server/pi-visual/service.ts";
-import { DesktopTunnel, instruction, InstructionParser } from "../server/pi-visual/guacamole.ts";
+import { PiVisualService, type PiPane } from "../apps/host/services/pi-visual/service.ts";
+import { DesktopTunnel, instruction, InstructionParser } from "../apps/host/services/pi-visual/guacamole.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 

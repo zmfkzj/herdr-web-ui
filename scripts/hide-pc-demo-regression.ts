@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 const evidence = process.env.UI_EVIDENCE_DIR;
@@ -67,6 +68,7 @@ interface OpenOptions { roster?: string[]; theme?: Theme; hidden?: string[] }
 async function open(browser: Browser, width: number, query: string, options: OpenOptions = {}): Promise<{ page: Page; errors: string[]; phone: boolean; close: () => Promise<void> }> {
   const phone = width <= 480;
   const context = await appContext(browser, { viewport: { width, height: phone ? 844 : 900 }, hasTouch: phone, isMobile: phone, colorScheme: options.theme ?? "light" });
+  await drawsNoDroplet(context);
   await context.addInitScript(({ roster, theme, hidden }) => {
     if (roster !== null) Object.assign(window, { hidePcRoster: roster });
     if (sessionStorage.getItem("hide-pc-seeded") !== null) return;
@@ -85,7 +87,6 @@ async function open(browser: Browser, width: number, query: string, options: Ope
 const pcsHead = (page: Page) => page.locator(".pcs-sidebar > :not(.machine-list)");
 const storedHidden = (page: Page): Promise<unknown> => page.evaluate(() => JSON.parse(localStorage.getItem("ovis:hidden-pcs") ?? "null"));
 const group = (page: Page, name: string) => page.locator(`section.machine-group[aria-label="PC ${name}"]`);
-const NO_DROPLET = ".droplet { visibility: hidden !important; }";
 
 async function sidebar(page: Page, phone: boolean): Promise<void> {
   if (phone) {
@@ -107,7 +108,7 @@ await withDemoBrowser({ tempPrefix: "herdr-hide-pc-demo-", prefix: "/", afterTra
       await page.waitForFunction(() => JSON.parse(localStorage.getItem("ovis:selection") ?? "null")?.machine_id === "work");
 
       await page.locator(".sidebar-footer-settings").click();
-      await openSettingsPage(page, "Devices and PCs");
+      await openSettingsPage(page, "PCs & devices");
       const dialog = page.locator(".settings-dialog");
       const work = dialog.getByRole("switch", { name: "Show Work PC in sidebar", exact: true });
       const laptop = dialog.getByRole("switch", { name: "Show Laptop in sidebar", exact: true });
@@ -160,7 +161,7 @@ await withDemoBrowser({ tempPrefix: "herdr-hide-pc-demo-", prefix: "/", afterTra
       assert.equal(await workGroup(page).count(), 0);
 
       await page.locator(".sidebar-footer-settings").click();
-      await openSettingsPage(page, "Devices and PCs");
+      await openSettingsPage(page, "PCs & devices");
       const back = page.locator(".settings-dialog").getByRole("switch", { name: "Show Work PC in sidebar", exact: true });
       await back.click();
       await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Show Work PC in sidebar"]')?.getAttribute("aria-checked") === "true");
@@ -214,10 +215,10 @@ await withDemoBrowser({ tempPrefix: "herdr-hide-pc-demo-", prefix: "/", afterTra
         const section = (await page.locator(".pcs-sidebar").boundingBox())!;
         const first = (await group(page, "Laptop").boundingBox())!;
         assert.ok(first.y - section.y < 16, `the first PC starts the PCs' section, with no head above it (${first.y - section.y}px)`);
-        if (evidence) { await still(page); await page.screenshot({ path: join(evidence, `hidden-pcs-sidebar-${width}-${theme}.png`), style: NO_DROPLET }); }
+        if (evidence) { await still(page); await page.screenshot({ path: join(evidence, `hidden-pcs-sidebar-${width}-${theme}.png`) }); }
 
         await page.locator(".sidebar-footer-settings").click();
-        await openSettingsPage(page, "Devices and PCs");
+        await openSettingsPage(page, "PCs & devices");
         const dialog = page.locator(".settings-dialog");
         const laptop = dialog.getByRole("switch", { name: "Show Laptop in sidebar", exact: true });
         await laptop.waitFor();

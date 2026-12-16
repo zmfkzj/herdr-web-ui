@@ -46,10 +46,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import { CHATS } from "../site/demo/fixtures.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
-import type { ConversationTurn } from "../shared/protocol.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { CHATS } from "../apps/web/site/demo/fixtures.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
+import type { ConversationTurn } from "../packages/protocol/protocol.ts";
 import { appFaces } from "./app-faces.ts";
 import { chromePath } from "./chrome-path.ts";
 import { moves, ringOwner, targetVerdict, walkFocus, type FocusStop, type Layout, type Rect, type RingRead } from "./design-gate-checks.ts";
@@ -336,7 +336,7 @@ const pcLoad = (on: boolean): Surface => ({
   },
 });
 
-const SETTINGS_PAGES = ["appearance", "chat", "terminal", "alerts", "agents", "shortcuts", "devices", "experimental", "about"] as const;
+const SETTINGS_PAGES = ["appearance", "chat", "terminal", "alerts", "shortcuts", "agents", "permissions", "models", "usage", "environments", "devices", "experimental", "about"] as const;
 
 const SURFACES: Surface[] = [
   {
@@ -437,11 +437,6 @@ const SURFACES: Surface[] = [
   },
   { id: "drawer-open", only: "phone", pane: panes.api, run: openDrawer },
   {
-    id: "phone-inbox", only: "phone", plain: true, ready: ".mode-inbox", storage: { "ovis:phone-inbox": "true" },
-    // the inbox mode's list also stands while it says Loading…: measured once a row is drawn
-    run: async (page) => { await page.locator(".mode-inbox .inbox-item").first().waitFor(); await settle(page); },
-  },
-  {
     id: "held-messages", pane: panes.web,
     storage: {
       // kept under the demo's herdr: with no record they would be an earlier release's and go to Recover unsent text
@@ -472,7 +467,7 @@ const SURFACES: Surface[] = [
     },
   },
   {
-    id: "account-sign-in", pane: panes.api, query: "&settings=devices&section=account", stage: { account: ACCOUNT },
+    id: "account-sign-in", pane: panes.api, query: "&settings=environments&section=account", stage: { account: ACCOUNT },
     run: async (page, env) => {
       await settingsPage(page, env);
       const group = page.locator('.settings-dialog [data-section="account"]');
@@ -560,7 +555,7 @@ const SURFACES: Surface[] = [
     run: async (page) => { await page.locator(".update-notice.is-line").first().waitFor(); await settle(page); },
   },
   {
-    id: "runtime-move", pane: panes.api, query: "&demo_runtime=both&settings=about&section=runtime", stage: { move: { plan: MOVE_PLAN } },
+    id: "runtime-move", pane: panes.api, query: "&demo_runtime=both&settings=environments&section=runtime", stage: { move: { plan: MOVE_PLAN } },
     run: openRuntimeMove,
   },
   {

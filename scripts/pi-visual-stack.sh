@@ -13,7 +13,7 @@ set -u -o pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 GUACD_BIN=${HERDR_STACK_GUACD_BIN:-/opt/herdr-guacd/sbin/guacd}
-# The server's desktop gateway always dials 127.0.0.1:4822 (server/pi-visual/service.ts), so
+# The server's desktop gateway always dials 127.0.0.1:4822 (apps/host/services/pi-visual/service.ts), so
 # guacd binds loopback only; the port override exists for isolated tests.
 GUACD_HOST=127.0.0.1
 GUACD_PORT=${HERDR_STACK_GUACD_PORT:-4822}

@@ -3,8 +3,10 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import { workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { chromePath } from "./chrome-path.ts";
+import { KEY_BAR_FULL_ITEMS } from "../apps/web/src/lib/keyBar.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 type KeyboardQA = Window & { keyboardQA: (height: number | null) => void };
 
@@ -23,13 +25,15 @@ export async function checkTerminalInputSpacing(browser: Browser, origin: string
     ]) {
       const context = await browser.newContext({ viewport: { width: size.width, height: size.height }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, locale: "en-US" });
       try {
-        await context.addInitScript(() => {
+        // Basic's bar across the screen's width, whose own padding holds the home indicator's room
+        await context.addInitScript((items) => {
           localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "line" }));
+          localStorage.setItem("ovis:key-bar", JSON.stringify({ items, custom: null, history: true, controls: true }));
           const viewport = window.visualViewport!;
           let height: number | null = null;
           Object.defineProperty(viewport, "height", { get: () => height ?? window.innerHeight });
           (window as unknown as KeyboardQA).keyboardQA = (value) => { height = value; viewport.dispatchEvent(new Event("resize")); };
-        });
+        }, KEY_BAR_FULL_ITEMS);
         const page = await context.newPage();
         if (size.inset > 0) {
           const cdp = await context.newCDPSession(page);
@@ -58,8 +62,8 @@ export async function checkTerminalInputSpacing(browser: Browser, origin: string
             // Chromium's hit test reaches up to a pixel past a box's top edge but not its bottom, so a
             // 42px expander fails below. A key scrolled out of the bar's view cannot be hit, so only
             // the ones in view are tried
-            // the row's own box, not the bar's: a key scrolled under the pinned More keys toggle beside the
-            // row cannot be hit either (on the narrowest screens the whole bar scrolls, KeyBar.css)
+            // the row's own box, not the bar's: a key scrolled out of the row cannot be hit either (on the
+            // narrowest screens the whole bar scrolls, KeyBar.css)
             const scroller = key.closest<HTMLElement>(".key-bar-row");
             const clip = scroller && getComputedStyle(scroller).display !== "contents" ? scroller.getBoundingClientRect() : bar;
             const inView = x > clip.left + 1 && x < Math.min(clip.right, window.innerWidth) - 1;
@@ -108,20 +112,21 @@ export async function checkTerminalInputSpacing(browser: Browser, origin: string
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("terminal-input-spacing-regression");
   await import("./test-herdr.ts");
   const { chromium } = await import("playwright-core");
-  const { createServer } = await import("../server/index.ts");
-  const { UsageService } = await import("../server/usage.ts");
+  const { createServer } = await import("../apps/host/index.ts");
+  const { UsageService } = await import("../apps/host/services/usage/usage.ts");
   const state = mkdtempSync(join(tmpdir(), "ovis-input-spacing-state-"));
   const evidence = process.env["UI_EVIDENCE_DIR"];
   if (evidence) mkdirSync(evidence, { recursive: true });
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
+  const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
   const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   try {
     await checkTerminalInputSpacing(browser, `http://127.0.0.1:${server.port}`, evidence);
   } finally {
     await browser.close();
-    server.stop();
+    await server.stop();
     rmSync(state, { recursive: true, force: true });
   }
 }

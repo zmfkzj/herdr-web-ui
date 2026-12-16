@@ -3,16 +3,16 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
+import { chromium, type Browser, type Locator } from "playwright-core";
 import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
-import type { UsageContext } from "../server/usage.ts";
+import type { UsageContext } from "../apps/host/services/usage/usage-read.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ovis-account-management-"));
 process.env["HERDR_SOCKET"] = join(root, "absent-herdr.sock");
-const { createServer } = await import("../server/index.ts");
-const { UsageLoginService } = await import("../server/usage-login.ts");
-const { UsageService, USAGE_PROVIDERS } = await import("../server/usage.ts");
+const { createServer } = await import("../apps/host/index.ts");
+const { UsageLoginService } = await import("../apps/host/services/usage/usage-login.ts");
+const { UsageService, USAGE_PROVIDERS } = await import("../apps/host/services/usage/usage.ts");
 const evidence = process.env["UI_EVIDENCE_DIR"] || join(root, "evidence");
 mkdirSync(evidence, { recursive: true });
 const app = join(root, "app");
@@ -67,7 +67,7 @@ window.fetch=(input,init)=>{
 import { join } from "node:path";
 if (process.argv.includes("--help")) { console.log("login"); process.exit(0); }
 const home = process.env.CLAUDE_CONFIG_DIR;
-process.stdout.write(await Bun.file(${JSON.stringify(join(import.meta.dir, "../server/fixtures/usage-login/claude.pty"))}).text());
+process.stdout.write(await Bun.file(${JSON.stringify(join(import.meta.dir, "../apps/host/fixtures/usage-login/claude.pty"))}).text());
 for await (const code of console) {
   if (code === "fail") process.exit(1);
   await Bun.write(join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fixture-renewed-" + home, expiresAt: 9999999999999, subscriptionType: "max" } }));
@@ -99,16 +99,18 @@ for await (const code of console) {
       await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)).map((animation) => animation.finished.catch(() => undefined))));
       await page.screenshot({ path: join(evidence, `${name}-${at}.png`) });
     };
+    // a wide page shows the picked agent's details beside the list, a phone under its row
+    const claudeDetails: Locator = page.locator(".agents-item[data-agent='claude'] .agents-details, .agents-detail-panel[data-agent='claude']");
     const open = async () => {
       await page.goto(`${web?.url.origin}/?settings=agents`);
       const toggle = page.locator(".agents-item[data-agent='claude'] .agents-toggle");
       await toggle.waitFor();
       if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
-      await page.locator(".agents-item[data-agent='claude'] .usage-accounts-row").first().waitFor();
+      await claudeDetails.locator(".usage-accounts-row").first().waitFor();
     };
     try {
       await open();
-      const agent = page.locator(".agents-item[data-agent='claude']");
+      const agent = claudeDetails;
       const rows = agent.locator("ol.agents-accounts > .usage-accounts-row");
       const removedRows = agent.locator(".usage-removed .usage-accounts-row");
       const dialogFits = async () => {
@@ -162,7 +164,7 @@ for await (const code of console) {
       assert.equal(await rows.first().getByRole("button", { name: /^Move .* up$/ }).isVisible(), false);
       assert.equal(await rows.last().getByRole("button", { name: /^Move .* down$/ }).isVisible(), false);
       await capture("5-removed-reordered");
-      api.stop(); api = start();
+      await api.stop(); api = start();
       await open();
       assert.deepEqual(await rows.locator(".usage-accounts-account").allTextContents(), order);
       assert.equal(await work.count(), 0);
@@ -180,12 +182,12 @@ for await (const code of console) {
       console.log(`PASS account-specific re-login, failed-login outcome, add, confirmed removal, restore, credential preservation, reorder, reload and server restart (${at})`);
     } finally {
       await context.close();
-      api.stop(); api = undefined;
+      await api.stop(); api = undefined;
     }
   }
 } finally {
   await browser?.close();
-  web?.stop(true);
-  api?.stop();
+  await web?.stop(true);
+  await api?.stop();
   rmSync(root, { recursive: true, force: true });
 }

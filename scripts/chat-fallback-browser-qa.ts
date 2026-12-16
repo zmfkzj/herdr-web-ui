@@ -4,14 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { build as viteBuild } from "vite";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
 import { chromePath } from "./chrome-path.ts";
-import { parseClaudeTranscript } from "../server/conversation.ts";
-import type { ConversationTurn, InteractivePrompt } from "../shared/protocol.ts";
+import { parseClaudeTranscript } from "../apps/host/panes/conversation.ts";
+import type { ConversationTurn, InteractivePrompt } from "../packages/protocol/protocol.ts";
 import type {} from "./chat-fallback-fixture.tsx";
-import { parseInteractivePrompt } from "../server/prompt.ts";
-import { parseOmpTranscript } from "../server/transcript-records.ts";
-import piNavigation from "../server/fixtures/pi-ask-navigation.json";
+import { parseInteractivePrompt } from "../apps/host/panes/prompt-read.ts";
+import { parseOmpTranscript } from "../apps/host/agents/common/transcript-records.ts";
+import piNavigation from "../apps/host/fixtures/pi-ask-navigation.json";
 /** `until`, or a failure naming `what` after 10 s: a callback the chat never makes fails the script, not the runner's timeout */
 const bounded = async (what: string, until: Promise<unknown>): Promise<void> => {
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -27,11 +27,13 @@ try {
   symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
   symlinkSync(join(repo, "scripts/chat-fallback-fixture.tsx"), join(root, "fixture.tsx"));
   writeFileSync(join(root, "index.html"), '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/fixture.tsx"></script></body></html>');
-  await viteBuild({ configFile: join(repo, "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
+  await viteBuild({ configFile: join(repo, "apps", "web", "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
   const terminalReads: string[] = [];
   let structured = false, resolveAgent!: () => void, agentReadArrived!: () => void;
   let lookupTimeout = false;
   let copilotWaiting = false;
+  const thread = "01a278d7-ccb1-7273-a3c8-6d0f73829601";
+  const historyReads: string[] = [];
   let source = "codex-transcript";
   let prompt: InteractivePrompt | null = null;
   let screenAnswer: Record<string, unknown> = {};
@@ -40,8 +42,15 @@ try {
   const agentRead = new Promise<void>((resolve) => { agentReadArrived = resolve; });
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const url = new URL(request.url), pane = url.searchParams.get("pane_id");
+    if (url.pathname === "/api/sessions/history") {
+      historyReads.push(url.search);
+      return Response.json({ thread_id: thread, conversation: { source: "codex-transcript", history_id: "read-only", cursor: null,
+        turns: [{ role: "assistant", ts: null, parts: [{ kind: "text", text: "The selected Codex history" }] }] } });
+    }
     if (url.pathname === "/api/pane/prompt") return Response.json({ prompt, outcomes: [] });
     if (url.pathname === "/api/pane/commands") return Response.json({ commands: [] });
+    // the composer's model pill asks whether the pane's agent takes a model change; these fictional agents do not
+    if (url.pathname === "/api/pane/model") return Response.json({ error: { code: "no_model_control", message: "This pane's agent takes no model change from here" } }, { status: 404 });
     if (url.pathname === "/api/pane/conversation") {
       if (pane === "screen") return Response.json({ cursor: null, turns: [], ...screenAnswer });
       if (copilotWaiting && pane === "agent") return Response.json({ source: "scrollback", turns: [], recovery: "waiting" });
@@ -72,6 +81,17 @@ try {
   await summary.waitFor();
   await page.getByText("Loading conversation…", { exact: true }).waitFor({ state: "detached" });
   assert.equal(terminalReads.length, 0, "a hidden terminal read cannot hold the initial chat");
+  const historyButton = page.getByRole("button", { name: "View Codex history by ID" });
+  await historyButton.click();
+  const history = page.getByRole("dialog", { name: "Codex history" });
+  await history.getByRole("textbox", { name: "Codex session ID" }).fill(thread);
+  await history.getByRole("button", { name: "View messages" }).click();
+  await history.getByText("The selected Codex history").waitFor();
+  assert.deepEqual(historyReads, [`?agent=codex&pane_id=agent&view_thread=${thread}`]);
+  await history.getByRole("button", { name: "Close", exact: true }).click();
+  await history.waitFor({ state: "detached" });
+  assert.equal(await transcript.getByText("The selected Codex history").count(), 0);
+  assert.equal(terminalReads.length, 0, "a saved history view leaves the live terminal alone");
   assert.equal(await page.locator(".chat-empty").count(), 0, "an agent terminal fallback does not claim the conversation is empty");
   if (process.env.UI_EVIDENCE_DIR) {
     mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
@@ -186,7 +206,7 @@ try {
   }
   {
     const rows = () => page.locator(".chat-turn-agent").last().evaluate((turn) => [...turn.children].flatMap((child) => {
-      if (child.classList.contains("chat-turn-meta")) return [];
+      if (child.classList.contains("chat-turn-meta") || child.classList.contains("chat-agent-head")) return [];
       if (child.classList.contains("work-block")) return [["work", ...[".work-block-title", ".work-block-summary"].map((part) => child.querySelector(part)?.textContent ?? "")].join(" ")];
       const words = (child as HTMLElement).innerText.trim();
       return words ? [words] : [];
@@ -247,16 +267,17 @@ try {
     turns = shelves("");
     await page.evaluate(() => window.chatFallbackQA.refresh());
     await transcript.getByText("Shelf b next.", { exact: true }).waitFor();
-    assert.deepEqual(await opened(), [false, true], "while the turn runs only its working run is open");
+    // Collapse work is on by default: the working run starts folded to one line too
+    assert.deepEqual(await opened(), [false, false], "while the turn runs its working run starts folded");
     const headRows = page.locator(".chat-turn-agent").last().locator(".work-block").last().locator(".work-block-rows");
     await heads.last().click();
-    await headRows.waitFor({ state: "hidden" });
-    assert.deepEqual(await opened(), [false, false], "the reader folds the working run");
+    await headRows.waitFor({ state: "visible" });
+    assert.deepEqual(await opened(), [false, true], "the reader opens the working run");
     turns = shelves("Shelf a is empty.");
     await page.evaluate(() => window.chatFallbackQA.refresh());
     await transcript.getByText("Shelf a is empty.", { exact: true }).waitFor();
-    assert.deepEqual(await opened(), [false, false, false], "a run that splits moves no fold to another block: the folded run stays folded");
-    await headRows.waitFor({ state: "hidden" });
+    assert.deepEqual(await opened(), [false, false, true], "a run that splits moves no fold to another block: the opened run stays open");
+    await headRows.waitFor({ state: "visible" });
     if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "claude-run-split.png") });
     // Words before a run's tools join it later (a Codex record marks them commentary): the run
     // keeps the fold the reader gave it (#2063).
@@ -269,15 +290,15 @@ try {
     await page.evaluate(() => window.chatFallbackQA.refresh());
     await transcript.getByText("Sorting shelf a.", { exact: true }).waitFor();
     assert.deepEqual(await rows(), ["Sorting shelf a.", "work Working\u2026 \u00b7 1 command"], "the words stand above the working run");
-    assert.deepEqual(await opened(), [true], "the working run is open");
+    assert.deepEqual(await opened(), [false], "the working run starts folded");
     await heads.last().click();
-    await headRows.waitFor({ state: "hidden" });
-    assert.deepEqual(await opened(), [false], "the reader folds the working run");
+    await headRows.waitFor({ state: "visible" });
+    assert.deepEqual(await opened(), [true], "the reader opens the working run");
     turns = sorting({ ...said("Sorting shelf a."), phase: "commentary" });
     await page.evaluate(() => window.chatFallbackQA.refresh());
-    await page.waitForFunction(() => [...[...document.querySelectorAll(".chat-turn-agent")].at(-1)!.children].every((child) => child.classList.contains("work-block")));
-    assert.deepEqual(await opened(), [false], "words that join the run keep it folded");
-    assert.equal(await transcript.getByText("Sorting shelf a.", { exact: true }).isVisible(), false, "and fold with it");
+    await page.waitForFunction(() => [...[...document.querySelectorAll(".chat-turn-agent")].at(-1)!.children].every((child) => child.classList.contains("work-block") || child.classList.contains("chat-agent-head")));
+    assert.deepEqual(await opened(), [true], "words that join the run keep it open");
+    assert.equal(await page.locator(".chat-turn-agent").last().locator(".work-block-rows").getByText("Sorting shelf a.", { exact: true }).isVisible(), true, "and show inside it");
     if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "run-words-join-fold.png") });
     await page.evaluate(() => window.chatFallbackQA.status(undefined));
     await live.waitFor({ state: "detached" });
@@ -285,7 +306,7 @@ try {
   }
   for (const viewport of [{ width: 390, height: 844 }, { width: 390, height: 420 }, { width: 1440, height: 900 }]) {
     await page.setViewportSize(viewport);
-    prompt = parseInteractivePrompt("claude", readFileSync(join(repo, "server/fixtures/claude-question-words-2.1.311-40.txt"), "utf8"))!;
+    prompt = parseInteractivePrompt("claude", readFileSync(join(repo, "apps", "host", "fixtures", "claude-question-words-2.1.311-40.txt"), "utf8"))!;
     assert.ok(prompt.screen_words, "the recorded question includes Claude's preceding words");
     await page.evaluate(() => { window.chatFallbackQA.agent("claude"); window.chatFallbackQA.refresh(); });
     const card = page.locator(".prompt-card");
@@ -494,5 +515,5 @@ try {
   console.log("chat fallback: browser OK (no hidden terminal reads, opened stalled output cannot block structured refresh, late cleanup, non-agent inline output, fallback error announcement and accurate empty state)");
 
 } finally {
-  await browser?.close(); server?.stop(true); rmSync(root, { recursive: true, force: true });
+  await browser?.close(); await server?.stop(true); rmSync(root, { recursive: true, force: true });
 }

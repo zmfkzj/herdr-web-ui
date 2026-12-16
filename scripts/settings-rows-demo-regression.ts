@@ -7,9 +7,11 @@ import { chromium } from "playwright-core";
 import { appContext } from "./app-context.ts";
 import { buildDemoApp, buildDevelopmentDemoApp } from "./demo-build.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
+import { partUnits } from "./script-parts.ts";
 import { openSettingsFolds, openSettingsPage, themeSide } from "./settings-page.ts";
 import { SETTINGS, closeSettings, dialogOf, historyHolds, openPalette, openSettings } from "./settings-pages-harness.ts";
-import { DEFAULT_SETTINGS, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../src/lib/settings.ts";
+import { DEFAULT_SETTINGS } from "../apps/web/src/lib/settings-model.ts";
+import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../apps/web/src/lib/settings-sanitize.ts";
 import { checkChromeTmpdir } from "./chrome-path.ts";
 
 // All files and HTTP traffic stay in these disposable, loopback-only apps; no herdr session is opened.
@@ -134,9 +136,9 @@ async function focusAndLandings(browser: import("playwright-core").Browser, url:
     await page.evaluate(() => {
       const passing = window.fetch, held: (() => void)[] = [];
       (window as unknown as { releaseCatalog: () => void }).releaseCatalog = () => { window.fetch = passing; for (const go of held.splice(0)) go(); };
-      window.fetch = (input, init) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname === "/api/agent-catalog"
+      window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname === "/api/agent-catalog"
         ? new Promise<Response>((resolve) => held.push(() => resolve(passing(input, init))))
-        : passing(input, init);
+        : passing(input, init)) as typeof fetch;
     });
     await dialog.getByRole("button", { name: "Check again", exact: true }).focus();
     await page.keyboard.press("Enter");
@@ -157,6 +159,8 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
     const context = await appContext(browser, width === 390 ? { viewport: { width, height: 844 }, isMobile: true, hasTouch: true, locale: "en" } : { viewport: { width, height: 900 }, locale: "en" });
     try {
       await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
+      // the phone is an iPhone, so lib/viewport.ts arms a field for its focus as Safari needs
+      if (width === 390) await context.addInitScript(() => Object.defineProperty(Navigator.prototype, "platform", { configurable: true, get: () => "iPhone" }));
       const page = await context.newPage();
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
@@ -189,20 +193,28 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
       const typedSize = results.getByRole("group", { name: "Terminal font size", exact: true }).getByRole("textbox", { name: "Terminal font size", exact: true });
       assert.equal(await typedSize.inputValue(), "14");
       assert.equal(await results.getByRole("group", { name: "Terminal font size", exact: true }).locator('[aria-live="polite"]').textContent(), "14px", `${width}px: a stepped size is announced`);
-      // a finger's field is read at --fs-input or larger, so iOS does not zoom into it
-      if (width === 390) assert.ok(await typedSize.evaluate((input) => {
-        const probe = document.createElement("span");
-        probe.style.fontSize = "var(--fs-input)";
-        document.body.append(probe);
-        const least = Number.parseFloat(getComputedStyle(probe).fontSize);
-        probe.remove();
-        return Number.parseFloat(getComputedStyle(input).fontSize) >= least;
-      }), `${width}px: the typed size is read at --fs-input or larger`);
+      // a finger's typed size rests at the interface stepper's size and a tap arms it to --fs-input or larger, so iOS does
+      // not zoom into it
+      if (width === 390) {
+        const size = (node: typeof typedSize) => node.evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize));
+        const least = await page.evaluate(() => {
+          const probe = document.createElement("span");
+          probe.style.fontSize = "var(--fs-input)";
+          document.body.append(probe);
+          const px = Number.parseFloat(getComputedStyle(probe).fontSize);
+          probe.remove();
+          return px;
+        });
+        const uiSize = await size(results.getByRole("group", { name: "Interface font size", exact: true }).locator("output"));
+        assert.equal(await size(typedSize), uiSize, `${width}px: the typed size rests at the interface stepper's size`);
+        await typedSize.tap();
+        assert.ok(await size(typedSize) >= least, `${width}px: a tap arms the typed size to --fs-input or larger`);
+      }
       await typedSize.fill("30");
       await typedSize.press("Enter");
       assert.equal(await typedSize.inputValue(), "14", `${width}px: a size out of range is refused`);
       const rangeLine = results.locator(`[id="${await typedSize.getAttribute("aria-describedby")}"]`);
-      assert.equal(await rangeLine.textContent(), "Enter 10–22px", `${width}px: the field is described by its range`);
+      assert.equal(await rangeLine.textContent(), "Enter 9–22px", `${width}px: the field is described by its range`);
       assert.equal(await rangeLine.isVisible(), true, `${width}px: a refused size shows the range`);
       await typedSize.focus();
       await typedSize.selectText();
@@ -225,7 +237,8 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
       await page.waitForFunction(() => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize === 14);
 
       await search.fill("quick replies");
-      assert.deepEqual(await shown(), [["Chat", ["Show above the message box"]]], `${width}px: the Quick replies group's setting is found by the group's name`);
+      // the Lean key bar carries a Quick replies key, so its layout row is found too
+      assert.deepEqual(await shown(), [["Chat", ["Show above the message box"]], ["Terminal", ["Key bar layout"]]], `${width}px: the Quick replies group's setting is found by the group's name`);
       await search.fill("openai api key");
       await results.locator('input[aria-label="OpenAI API key"]').waitFor();
 
@@ -317,8 +330,7 @@ async function foldedGroups(browser: import("playwright-core").Browser, url: str
       await more.locator("> summary").click();
       await panel.getByRole("switch", { name: "Background workspaces apart", exact: true }).waitFor();
       assert.equal(await panel.getByRole("switch", { name: "Show the sidebar on hover", exact: true }).count(), width === 390 ? 0 : 1, `${width}px: the hover peek is offered only with a pointer`);
-      // Memory waits behind its Experimental switch, and a phone has no keyboard for Shortcuts
-      assert.equal(await dialog.getByRole("tab", { name: "Memory", exact: true }).count(), 0, `${width}px: no Memory page`);
+      // a phone has no keyboard for Shortcuts
       assert.equal(await dialog.getByRole("tab", { name: "Shortcuts", exact: true }).count(), width === 390 ? 0 : 1, `${width}px: Shortcuts only beside a keyboard`);
 
       await closeSettings(page);
@@ -326,11 +338,15 @@ async function foldedGroups(browser: import("playwright-core").Browser, url: str
       await dialog.getByRole("searchbox", { name: "Search settings", exact: true }).fill("background workspaces");
       await dialog.getByRole("region", { name: "Search results", exact: true }).getByRole("switch", { name: "Background workspaces apart", exact: true }).waitFor();
       await dialog.getByRole("searchbox", { name: "Search settings", exact: true }).fill("sandbox");
-      await dialog.getByRole("region", { name: "Search results", exact: true }).getByLabel("Sandbox and approvals", { exact: true }).waitFor();
+      // Codex's sandbox and approvals is its row on Permissions, named by the agent
+      await dialog.getByRole("region", { name: "Search results", exact: true }).locator("#settings-codex-launch-mode").waitFor();
       await dialog.getByRole("searchbox", { name: "Search settings", exact: true }).fill("effort");
       const found = dialog.getByRole("region", { name: "Search results", exact: true });
-      await found.locator("[data-section='agent-codex']").waitFor();
-      assert.deepEqual(await found.locator("[data-section='agent-claude'] > h3, [data-section='agent-codex'] > h3").allTextContents(), ["Claude Code", "Codex"], `${width}px: a found agent's rows sit under its name`);
+      await found.locator("[data-section='agent-models'] #settings-codex-launch-model").waitFor();
+      // Models lists, after Claude Code and Codex, every catalog agent whose launch takes a model; "effort" finds those
+      // with an effort select (agentLaunchMode.ts CAPABILITIES), in the catalog's order
+      assert.deepEqual(await found.locator("[data-section='agent-models'] .settings-row .settings-label").allTextContents(),
+        ["Claude Code", "Codex", "GitHub Copilot", "Antigravity", "Command Code", "Hermes"], `${width}px: a found agent's model and effort sit on its own row, under its name`);
       await closeSettings(page);
 
       await page.goto(`${url}?settings=chat&section=chat-more`);
@@ -358,27 +374,32 @@ async function runtimeInUse(browser: import("playwright-core").Browser, url: str
       const page = await context.newPage();
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`${url}?settings=about`);
-      const panel = dialogOf(page).getByRole("tabpanel", { name: "About", exact: true });
-      const row = panel.locator(".settings-row").filter({ hasText: "In use" });
-      await row.getByText("herdr 0.9.0", { exact: true }).waitFor();
-      assert.equal(await row.getByRole("group", { name: "In use" }).count(), 0, `${width}px: one runtime installed, no switch`);
-      await page.goto(`${url}?demo_runtime=both&settings=about`);
-      const choice = row.getByRole("group", { name: "In use" });
-      await choice.getByRole("button", { name: "herdr-core 0.1.17", exact: true }).waitFor();
-      assert.equal(await choice.getByRole("button", { name: "herdr 0.9.0", exact: true }).getAttribute("aria-pressed"), "true", `${width}px: the runtime served is the one pressed`);
-      await choice.getByRole("button", { name: "herdr-core 0.1.17", exact: true }).click();
+      // this PC's runtimes are Runtime's: one row each, herdr-core (the default) first, the one served saying In use
+      await page.goto(`${url}?settings=runtime`);
+      const panel = dialogOf(page).getByRole("tabpanel", { name: "Runtime", exact: true });
+      const rowOf = (name: string) => panel.locator(".settings-row").filter({ has: page.locator(".settings-label").getByText(name, { exact: true }) });
+      const core = rowOf("herdr-core"), tui = rowOf("herdr TUI");
+      await tui.locator(".settings-fact").filter({ hasText: /^In use · 0\.9\.0$/ }).waitFor();
+      assert.equal((await core.locator(".settings-fact").innerText()).trim(), "Default", `${width}px: herdr-core is the default, not installed here`);
+      assert.equal(await panel.getByRole("button", { name: "Use this", exact: true }).count(), 0, `${width}px: one runtime installed, no switch`);
+      await page.goto(`${url}?demo_runtime=both&settings=runtime`);
+      const use = core.getByRole("button", { name: "Use this", exact: true });
+      await use.waitFor();
+      assert.equal((await core.locator(".settings-fact").innerText()).trim(), "Default · 0.1.17", `${width}px: herdr-core installed, its version beside Use this`);
+      assert.equal((await tui.locator(".settings-fact").innerText()).trim(), "In use · 0.9.0", `${width}px: the runtime served is the one in use`);
+      assert.equal(await tui.getByRole("button", { name: "Use this", exact: true }).count(), 0, `${width}px: the runtime in use offers no switch to itself`);
+      await use.click();
       const confirm = page.getByRole("alertdialog", { name: "Show the Herdr app's terminals?" });
       await confirm.waitFor();
       await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
       await confirm.waitFor({ state: "detached" });
-      assert.equal(await choice.getByRole("button", { name: "herdr 0.9.0", exact: true }).getAttribute("aria-pressed"), "true", `${width}px: cancelled, nothing switched`);
+      assert.equal((await tui.locator(".settings-fact").innerText()).trim(), "In use · 0.9.0", `${width}px: cancelled, nothing switched`);
       assert.deepEqual(errors, []);
     } finally {
       await context.close();
     }
   }
-  console.log("PASS About names the runtime in use, and offers the switch only with two installed, asking first");
+  console.log("PASS Runtime lists herdr-core and herdr TUI, names the one in use, and offers Use this only with two installed, asking first");
 }
 
 async function installedNotes(browser: import("playwright-core").Browser, url: string): Promise<void> {
@@ -391,11 +412,11 @@ async function installedNotes(browser: import("playwright-core").Browser, url: s
         "/api/updates/installed": { revision, version: "99.0.0", previous_version: "98.0.0", installed_at: "2099-01-01T00:00:00Z", omitted: 0, releases: [{ version: "99.0.0", date: "2099-01-01", notes: "- A fixture release note." }] },
       };
       let inner = window.fetch;
-      const outer: typeof window.fetch = (input, init) => {
+      const outer = ((input: RequestInfo | URL, init?: RequestInit) => {
         const path = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname;
         const answer = Object.keys(answers).find((key) => path.endsWith(key));
         return answer !== undefined ? Promise.resolve(new Response(JSON.stringify(answers[answer]), { headers: { "content-type": "application/json" } })) : inner(input, init);
-      };
+      }) as typeof window.fetch;
       Object.defineProperty(window, "fetch", { configurable: true, get: () => outer, set: (next: typeof window.fetch) => {
         inner = next;
         Object.defineProperty(window, "fetch", { configurable: true, writable: true, value: outer });
@@ -453,7 +474,7 @@ async function accountPcList(browser: import("playwright-core").Browser, url: st
     const removed: string[] = [];
     try {
       await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify({ ...SETTINGS, theme }));
-      // the PC's server names the account service its page signs in with (server/static.ts)
+      // the PC's server names the account service its page signs in with (apps/host/routes/static.ts)
       await context.route((address) => address.href.startsWith(url) && (address.pathname.endsWith("/") || address.pathname.endsWith("/index.html")), async (route) => {
         const response = await route.fetch();
         await route.fulfill({ response, body: (await response.text()).replace("</head>", `<meta name="ovis-pc-account-service" content="${service}" />\n</head>`) });
@@ -489,7 +510,7 @@ async function accountPcList(browser: import("playwright-core").Browser, url: st
         };
       }), service);
       await openSettings(page);
-      await openSettingsPage(page, "Devices and PCs");
+      await openSettingsPage(page, "PCs & devices");
       const list = page.locator("[data-section='devices'] .my-pcs");
       const accountRows = list.locator(".devices-row").filter({ hasText: /home-server|office-mac/ });
       await accountRows.nth(1).waitFor();
@@ -603,7 +624,7 @@ async function accountGoogle(browser: import("playwright-core").Browser, url: st
             }), service);
           }
           await openSettings(page);
-          await openSettingsPage(page, "Devices and PCs");
+          await openSettingsPage(page, "PCs & devices");
           let account = page.locator("[data-section='account']");
           const shot = async (name: string) => {
             if (!process.env.UI_EVIDENCE_DIR) return;
@@ -614,7 +635,7 @@ async function accountGoogle(browser: import("playwright-core").Browser, url: st
             // signed out, the page draws no account card: Add a connection's relay tab is where this page signs in
             const add = page.locator("[data-section='devices']").getByRole("button", { name: "Add a connection", exact: true });
             await add.waitFor();
-            assert.equal(await account.count(), 0, `signed out, Devices and PCs has no account card (${width}px)`);
+            assert.equal(await account.count(), 0, `signed out, PCs & devices has no account card (${width}px)`);
             await add.click();
             const sheet = page.getByRole("dialog", { name: "Add a connection", exact: true });
             await sheet.locator('.connect-tabs [data-tab="relay"]').click();
@@ -752,7 +773,9 @@ async function rowSentences(browser: import("playwright-core").Browser, url: str
     await page.locator(".theme-cards:has([data-theme-card])").waitFor();
   };
 
-  const desktop = await appContext(browser, { viewport: { width: 1440, height: 900 }, locale: "en" });
+  // Settings is a page of its own beside a phone's width, its rows the content width at 1440: at 900 the page's column
+  // is as narrow as the dialog's was, where a row's sentence can lie on another row's control
+  const desktop = await appContext(browser, { viewport: { width: 900, height: 900 }, locale: "en" });
   try {
     await desktop.addInitScript((settings) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings); }, JSON.stringify(SETTINGS));
     const page = await desktop.newPage();
@@ -860,7 +883,7 @@ async function rowSentences(browser: import("playwright-core").Browser, url: str
       return tip !== null && copy !== null && tip.scrollTop > 0 && copy.scrollTop === tip.scrollTop;
     });
     assert.equal(await sentence.textContent(), lying, "the wheel over it scrolls it and keeps it, and the copy under it follows");
-    await cut.evaluate((node) => node.remove());
+    await cut.evaluate((node) => (node as Element).remove());
     await page.mouse.move(2, 2);
     await sentence.waitFor({ state: "detached" });
 
@@ -1119,13 +1142,18 @@ async function mergedRows(browser: import("playwright-core").Browser, url: strin
 }
 
 try {
-  await buildDemoApp(app);
-  await buildDevelopmentDemoApp(devApp);
-  writeFileSync(join(devApp, "hold-voice.js"), HOLD_VOICE);
-  for (const [dir, extra] of [[app, ""], [devApp, `<script src="./hold-voice.js"></script>`]] as const) {
+  const withTransport = (dir: string, extra: string): void => {
     const index = join(dir, "index.html");
     writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${extra}${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`));
-  }
+  };
+  await buildDemoApp(app);
+  withTransport(app, "");
+  // built by the one check that loads it, so a part of the script without that check builds no second client
+  const developmentBuild = async (): Promise<void> => {
+    await buildDevelopmentDemoApp(devApp);
+    writeFileSync(join(devApp, "hold-voice.js"), HOLD_VOICE);
+    withTransport(devApp, `<script src="./hold-voice.js"></script>`);
+  };
   const roots = { "/herdr-web-ui/demo/app/": app, "/herdr-web-ui/demo/dev/": devApp };
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const path = new URL(request.url).pathname;
@@ -1145,24 +1173,28 @@ try {
     checkChromeTmpdir();
     const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox"] });
     try {
-      await dialogSearch(browser, url);
-      await foldedGroups(browser, url);
-      await mergedRows(browser, url);
-      await rowSentences(browser, url);
-      await rowResets(browser, url);
-      await accountPcList(browser, url);
-      await accountGoogle(browser, url);
-      await runtimeInUse(browser, url);
-      await alertChipsReset(browser, url);
-      await installedNotes(browser, url);
-      await focusAndLandings(browser, url);
-      await heldGroupLanding(browser, devUrl);
+      const part = partUnits();
+      if (part.next()) await dialogSearch(browser, url);
+      if (part.next()) await foldedGroups(browser, url);
+      if (part.next()) await mergedRows(browser, url);
+      if (part.next()) await rowSentences(browser, url);
+      if (part.next()) await rowResets(browser, url);
+      if (part.next()) await accountPcList(browser, url);
+      if (part.next()) await accountGoogle(browser, url);
+      if (part.next()) await runtimeInUse(browser, url);
+      if (part.next()) await alertChipsReset(browser, url);
+      if (part.next()) await installedNotes(browser, url);
+      if (part.next()) await focusAndLandings(browser, url);
+      if (part.next()) {
+        await developmentBuild();
+        await heldGroupLanding(browser, devUrl);
+      }
     } finally {
       await browser.close();
       console.log("CLEANUP browser closed");
     }
   } finally {
-    server.stop(true);
+    await server.stop(true);
     console.log("CLEANUP loopback demo server stopped");
   }
 } finally {

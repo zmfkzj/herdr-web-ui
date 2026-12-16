@@ -1,15 +1,17 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pagePolicy } from "../server/file-view.ts";
-import { CONTENT_SECURITY_POLICY, IMMUTABLE_CACHE, REVALIDATE, shellContentSecurityPolicy } from "../server/static.ts";
-import { REGIONAL_APPS } from "../shared/relay-regions.ts";
+import { pagePolicy } from "../apps/host/services/files/file-view.ts";
+import { CONTENT_SECURITY_POLICY, IMMUTABLE_CACHE, REVALIDATE, shellContentSecurityPolicy } from "../apps/host/routes/static.ts";
+import { REGIONAL_APPS } from "../packages/protocol/relay-regions.ts";
+import { RENDER_PATH } from "../packages/protocol/render-host.ts";
+import { SHELL_POLICY_FILES } from "../packages/protocol/web-policy.ts";
 import { injectBootstrap } from "./theme-bootstrap-build.ts";
-import { ANDROID_APP_FINGERPRINTS, APP_ID, IOS_APP_ID, MISSING_ASSET_PAGE, RENDER_DOCUMENT, RENDER_PATH, SHELL_FILE_NAMES, SHELL_META, shellBuild, shellCaddyfile, shellFiles, shellHeaders, shellIndexHtml, shellManifest, shellRedirects } from "./shell-build.ts";
+import { ANDROID_APP_FINGERPRINTS, APP_ID, IOS_APP_ID, MISSING_ASSET_PAGE, RENDER_DOCUMENT, SHELL_FILE_NAMES, SHELL_META, shellBuild, shellCaddyfile, shellFiles, shellHeaders, shellIndexHtml, shellManifest, shellRedirects } from "./shell-build.ts";
 
 const root = join(import.meta.dir, "..");
-const indexHtml = readFileSync(join(root, "index.html"), "utf8");
-const manifest = readFileSync(join(root, "public", "manifest.webmanifest"), "utf8");
+const indexHtml = readFileSync(join(root, "apps", "web", "index.html"), "utf8");
+const manifest = readFileSync(join(root, "apps", "web", "public", "manifest.webmanifest"), "utf8");
 
 function headerBlocks(text: string): Map<string, string[]> {
   const blocks = new Map<string, string[]>();
@@ -124,7 +126,7 @@ describe("the shell's app links", () => {
       relation: ["delegate_permission/common.handle_all_urls"],
       target: { namespace: "android_app", package_name: APP_ID, sha256_cert_fingerprints: ANDROID_APP_FINGERPRINTS },
     }]);
-    expect(APP_ID).toBe(JSON.parse(readFileSync(join(root, "app", "capacitor.config.json"), "utf8")).appId);
+    expect(APP_ID).toBe(JSON.parse(readFileSync(join(root, "apps", "mobile", "capacitor.config.json"), "utf8")).appId);
     for (const fingerprint of ANDROID_APP_FINGERPRINTS) expect(fingerprint).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
   });
 
@@ -140,7 +142,7 @@ describe("the shell's app links", () => {
   });
 
   it("match the Android app's verified link", () => {
-    const androidManifest = readFileSync(join(root, "app", "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
+    const androidManifest = readFileSync(join(root, "apps", "mobile", "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
     expect(androidManifest).toMatch(/<intent-filter android:autoVerify="true">[^]*?<data android:scheme="https" android:host="app\.ovis\.sh" android:pathPrefix="\/s\/" \/>[^]*?<\/intent-filter>/);
   });
 });
@@ -208,17 +210,23 @@ describe("the shell's hashed files", () => {
 });
 
 describe("the shell's Caddy site", () => {
-  it("sends the policies and caching the Pages headers send", () => {
+  it("sends the policies of the copy it serves, which change with it, and the caching the Pages headers send", () => {
     const site = shellCaddyfile("app-ap.ovis.sh");
-    expect(site).toContain(`header @notrender Content-Security-Policy "${shellContentSecurityPolicy(Object.values(REGIONAL_APPS))}"`);
-    expect(site).toContain(`header @render Content-Security-Policy "${pagePolicy(null)}"`);
+    expect(site).toContain(`header @notrender Content-Security-Policy "{file./opt/ovis-shell/current/${SHELL_POLICY_FILES.page}}"`);
+    expect(site).toContain(`header @render Content-Security-Policy "{file./opt/ovis-shell/current/${SHELL_POLICY_FILES.render}}"`);
+    // a policy written into the site stays when a release changes it: #5174 lost WebAssembly, so every terminal
+    for (const value of [shellContentSecurityPolicy(Object.values(REGIONAL_APPS)), pagePolicy(null)]) expect(site).not.toContain(value);
+    expect(site).toContain(`@hidden path /_headers /_redirects /${SHELL_POLICY_FILES.page} /${SHELL_POLICY_FILES.render}`);
+    // a file missing, unreadable or empty would be an empty policy: such a copy is not served
+    const files = `"file./opt/ovis-shell/current/${SHELL_POLICY_FILES.page}", "file./opt/ovis-shell/current/${SHELL_POLICY_FILES.render}"`;
+    expect(site).toContain(`@nopolicy expression \`[${files}].exists(p, ph(req, p) in [null, ""])\``);
+    expect(site).toContain("respond @nopolicy 503");
     expect(site).toContain(`@asset {\n\t\tpath /assets/*\n\t\tfile\n\t}`);
     expect(site).toContain(`header @asset Cache-Control "${IMMUTABLE_CACHE}"`);
     expect(site).toContain(`@missingasset {\n\t\tpath /assets/*\n\t\tnot file\n\t}`);
     expect(site).toContain(`header @missingasset Cache-Control "no-store"`);
     expect(site).not.toContain("header /assets/*");
     expect(site).toContain(`Cache-Control "${REVALIDATE}"`);
-    for (const value of [shellContentSecurityPolicy(Object.values(REGIONAL_APPS)), pagePolicy(null)]) expect(value).not.toContain('"');
   });
 
   it("refuses a site or folder that would break out of the file", () => {

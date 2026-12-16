@@ -183,7 +183,7 @@ guacd/RDP option can be supplied by the browser.
 
 **Observe only is the default.** Every connection starts view-only unless Observe only was
 unchecked before connecting, and a `/gui view` desktop always opens view-only. To type or click,
-stop assigning work to that worker, then press **Switch input** (입력 전환) in the open viewer: the
+stop assigning work to that worker, then press **Switch input** in the open viewer: the
 badge beside it changes from "View only: input is blocked" to "Input on: mouse and keyboard reach
 the desktop" once the PC confirms it. Press it again to hand control back. The switch keeps the
 same connection, so it needs no password and no reconnect. This is not a mutual exclusion lock:
@@ -191,8 +191,8 @@ do not let the worker and yourself operate simultaneously.
 Shift+Escape moves keyboard focus from the remote screen back to the controls.
 
 - **How the switch works.** The browser sends `pi-input,<observe|interact>,<id>` on its own
-  desktop socket (`shared/pi-visual.ts` `PI_INPUT_OPCODE`). The PC's `DesktopTunnel`
-  (`server/pi-visual/guacamole.ts`) answers with the mode now in force and never passes it to
+  desktop socket (`packages/protocol/pi-visual.ts` `PI_INPUT_OPCODE`). The PC's `DesktopTunnel`
+  (`apps/host/services/pi-visual/guacamole.ts`) answers with the mode now in force and never passes it to
   guacd; the browser passes keys and pointer only after an `interact` answer. guacd's RDP
   connection is opened with `read-only` false, so the tunnel's filter is what enforces view-only:
   in view-only only `sync`, `nop`, `ack` and pings pass, never key, mouse, size, clipboard,
@@ -239,7 +239,7 @@ observe-only by default, without asking for the password pi-gui printed.
   It counts only when the server is bound to tailnet addresses only (a name: every address it
   resolved to at startup), the connecting peer is a tailnet address (Tailscale's own firewall rules drop such
   sources arriving on other interfaces) and no proxy header (`X-Forwarded-*`, `Forwarded`, `Via`,
-  `X-Real-IP`, `Tailscale-User-Login`) says it was relayed (`server/access.ts`
+  `X-Real-IP`, `Tailscale-User-Login`) says it was relayed (`apps/host/services/access/access.ts`
   `directTailnetRequest`). A wildcard (`0.0.0.0`) or LAN bind, a LAN address and plain HTTP through
   a proxy are still refused with "Use HTTPS, localhost or this PC's Tailscale address". The same
   rule applies to another PC's desktop relayed through this server. SSH passwords and key
@@ -263,10 +263,10 @@ observe-only by default, without asking for the password pi-gui printed.
   watches that pane's Pi processes' `gui.log` for up to 10 s for the line pi-gui writes for every
   `/gui view` it answers (`view W1: client not opened (…)`, `opened …`, `could not open a client`),
   and the desktop it names opens in the browser whose Enter came last before it
-  (`server/pi-visual/runs.ts`, the `gui-view` frame). Output on the screen and text such as
+  (`apps/host/services/pi-visual/runs.ts`, the `gui-view` frame). Output on the screen and text such as
   `echo /gui view W1` never count, and a `gui.log` line counts only after this browser's own Enter.
 - **Who may open it.** Only the browser that ran the command, on that PC's pane and through the same
-  bridge connection, once, within 2 minutes (`server/pi-visual/grants.ts`). Typing the pane did not
+  bridge connection, once, within 2 minutes (`apps/host/services/pi-visual/grants.ts`). Typing the pane did not
   take (observe mode, a held or unready terminal, a refused submit) grants nothing, and a revoked
   device's grants go with it. Watch devices cannot open desktops at all. Every other open (another
   browser, the panel's buttons, a second open) asks for the one-time password.
@@ -371,7 +371,7 @@ No claims are made that arbitrary future private extension formats are stable.
 ```sh
 bun run typecheck
 bun run build
-bun test shared/pi-visual.test.ts server/pi-visual/ server/machine-pi-visual-update.test.ts src/lib/pi-visual/visual.test.ts
+bun test packages/protocol/pi-visual.test.ts apps/host/services/pi-visual/ apps/host/services/machines/machine-pi-visual-update.test.ts apps/web/src/lib/pi-visual/visual.test.ts
 CHROME_PATH=/path/to/chrome bun scripts/pi-visual-browser-qa.ts
 CHROME_PATH=/path/to/chrome bun run check run bun scripts/pi-visual-gui-view-qa.ts
 ```

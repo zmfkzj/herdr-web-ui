@@ -4,14 +4,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { FLING_STOPPED_MS } from "../src/lib/touchFling.ts";
-import { TOUCH_WHEEL_REPORTS_PER_FRAME } from "../src/lib/touchWheelPacer.ts";
-import { workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
-import { UsageService } from "../server/usage.ts";
+import { createServer } from "../apps/host/index.ts";
+import { FLING_STOPPED_MS } from "../apps/web/src/lib/touchFling.ts";
+import { TOUCH_WHEEL_REPORTS_PER_FRAME } from "../apps/web/src/lib/touchWheelPacer.ts";
+import { workspaceCreate, workspaceClose } from "../apps/host/herdr/client.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRows } from "./shown-rows.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 async function until(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
   const deadline = Date.now() + 10_000;
@@ -26,7 +27,7 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
   await context.addInitScript(({ paneId }) => {
     if (!localStorage.getItem("ovis:settings")) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
     localStorage.setItem(`ovis:view:${paneId}`, "terminal");
-    const touchWindow = window as Window & { wheels_: number; wheelModes_: number[]; remaining_: number[]; touchEnds_: number };
+    const touchWindow = window as unknown as Window & { wheels_: number; wheelModes_: number[]; remaining_: number[]; touchEnds_: number };
     touchWindow.wheels_ = 0;
     touchWindow.wheelModes_ = [];
     touchWindow.remaining_ = [];
@@ -68,12 +69,12 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
       saved: JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize as number | undefined,
       transform: (document.querySelector(".pane-terminal .xterm") as HTMLElement).style.transform,
       computedTransform: getComputedStyle(document.querySelector(".pane-terminal .xterm")!).transform,
-      wheels: (window as Window & { wheels_: number }).wheels_,
-      wheelModes: (window as Window & { wheelModes_: number[] }).wheelModes_.slice(),
+      wheels: (window as unknown as Window & { wheels_: number }).wheels_,
+      wheelModes: (window as unknown as Window & { wheelModes_: number[] }).wheelModes_.slice(),
       cell: document.querySelector(".pane-terminal .xterm-screen")!.getBoundingClientRect().height
         / document.querySelectorAll(".pane-terminal .ghostty-row").length,
-      remaining: (window as Window & { remaining_: number[] }).remaining_,
-      touchEnds: (window as Window & { touchEnds_: number }).touchEnds_,
+      remaining: (window as unknown as Window & { remaining_: number[] }).remaining_,
+      touchEnds: (window as unknown as Window & { touchEnds_: number }).touchEnds_,
       scale: visualViewport!.scale,
       focused: document.hasFocus(),
     }));
@@ -105,7 +106,7 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
       for (let step = 1; step <= 5; step++) {
         await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: cx, y: cy - 150 + 150 * step / 5, id: 1 }] });
       }
-      await page.waitForFunction((count) => (window as Window & { wheels_: number }).wheels_ > count, before, { timeout: 10_000 });
+      await page.waitForFunction((count) => (window as unknown as Window & { wheels_: number }).wheels_ > count, before, { timeout: 10_000 });
     };
 
     const swipe = async (distance: number, moves: number): Promise<number> => {
@@ -124,7 +125,7 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
         });
       }
       await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp: lift });
-      await page.waitForFunction((count) => (window as Window & { touchEnds_: number }).touchEnds_ > count
+      await page.waitForFunction((count) => (window as unknown as Window & { touchEnds_: number }).touchEnds_ > count
         && !document.querySelector("[data-touch-fling]"), before.touchEnds, { timeout: 10_000 });
       // Lift can enqueue the partial wheel. Bound the drain by the number of
       // frames the pacer needs for this distance, plus the frame we joined.
@@ -191,7 +192,7 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     const reduced = await probe();
     assert.equal(reduced.saved, 13, "pinch in saves 13 px after settling");
     assert.equal(resizes - rBack, reduced.focused ? 1 : 0, "pinch in release resizes exactly once only when the terminal is in use");
-    for (const [from, to, size] of [[100, 240, 22], [240, 60, 10], [100, 130, 13]] as const) {
+    for (const [from, to, size] of [[100, 240, 22], [240, 60, 9], [100, 144, 13]] as const) {
       const rClamp = resizes;
       await spreadTo(from, to);
       await until(async () => (await probe()).fontPx === size, `pinch ${from} to ${to} renders ${size} px before release`);
@@ -287,24 +288,25 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     await until(() => ready, "reloaded terminal must accept input");
     await until(async () => (await probe()).fontPx === 20, "saved font survives reload");
     assert.deepEqual(errors, [], "pinch regression has no page errors");
-    console.log("PASS terminal pinch: live font and badge while pinching, no resize until release, exactly one on release, clamps 10–22, cancel restores, no scroll during or after a pinch, kept after reload");
+    console.log("PASS terminal pinch: live font and badge while pinching, no resize until release, exactly one on release, clamps 9–22, cancel restores, no scroll during or after a pinch, kept after reload");
   } finally { await context.close(); }
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("terminal-pinch-regression");
   // Importing the reusable check must not start herdr; bootstrap only the standalone fixture.
   await import("./test-herdr.ts");
   const root = mkdtempSync(join(tmpdir(), "herdr-terminal-pinch-qa-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "", usage: new UsageService(undefined, []) });
+  const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", stateDir: root, token: "", usage: new UsageService(undefined, []) });
   let browser: Browser | undefined;
   let workspace: string | undefined;
   try {
-    const made = await workspaceCreate({ cwd: root, label: "ovis-test-terminal-pinch", focus: false });
+    const made = await workspaceCreate({ cwd: root, label: "ovis-test-terminal-pinch" });
     workspace = made.workspace.workspace_id;
     browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
     await checkTerminalPinch(browser, `http://127.0.0.1:${server.port}`, made.root_pane.pane_id);
   } finally {
-    await browser?.close(); server.stop();
+    await browser?.close(); await server.stop();
     if (workspace) await workspaceClose(workspace);
     rmSync(root, { recursive: true, force: true });
   }

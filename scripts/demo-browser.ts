@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext, type BrowserContextOptions } from "playwright-core";
+import type { Browser, BrowserContext, BrowserContextOptions } from "playwright-core";
 import { appContext } from "./app-context.ts";
+import { ensureEvidenceDir, withBrowser, withBrowserPage, type BrowserPageOptions, type BrowserPageSession } from "./browser-page.ts";
 import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
 import { DEMO_PREFIX, serveDemo } from "./demo-server.ts";
 
 export interface DemoBrowserOptions {
@@ -37,6 +37,12 @@ export interface DemoBrowserSession {
   readonly baseUrl: string;
   readonly port: number;
   readonly evidence: string | null;
+  openPage<T>(options: BrowserPageOptions, run: (session: BrowserPageSession) => Promise<T>): Promise<T>;
+}
+
+export function demoIndexWithTransport(html: string, { beforeTransport = "", afterTransport = "" }: Pick<DemoBrowserOptions, "beforeTransport" | "afterTransport">): string {
+  assert.match(html, /<script type="module"/);
+  return html.replace(/<script type="module"/, () => `${beforeTransport}<script src="./demo-transport.js"></script>${afterTransport}\n    <script type="module"`);
 }
 
 /**
@@ -49,28 +55,27 @@ export async function withDemoBrowser<T>(
   options: DemoBrowserOptions,
   run: (session: DemoBrowserSession) => Promise<T>,
 ): Promise<T> {
-  const { tempPrefix, prefix = DEMO_PREFIX, beforeTransport = "", afterTransport = "", args = ["--no-sandbox"], ignoreDefaultArgs = [], serve = (dir: string) => serveDemo(dir, { prefix }) } = options;
+  const { tempPrefix, prefix = DEMO_PREFIX, beforeTransport = "", afterTransport = "", args, ignoreDefaultArgs, serve = (dir: string) => serveDemo(dir, { prefix }) } = options;
   const app = mkdtempSync(join(tmpdir(), tempPrefix));
-  const evidence = process.env["UI_EVIDENCE_DIR"] || null;
   try {
     await buildDemoApp(app);
     const index = join(app, "index.html");
-    const html = readFileSync(index, "utf8");
-    assert.match(html, /<script type="module"/);
-    writeFileSync(index, html.replace(/<script type="module"/, () => `${beforeTransport}<script src="./demo-transport.js"></script>${afterTransport}\n    <script type="module"`));
+    writeFileSync(index, demoIndexWithTransport(readFileSync(index, "utf8"), { beforeTransport, afterTransport }));
     const server = serve(app);
     try {
-      if (evidence !== null) mkdirSync(evidence, { recursive: true });
-      const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args, ignoreDefaultArgs });
-      try {
-        const port = server.port!;
+      const evidence = ensureEvidenceDir();
+      const port = server.port;
+      assert.ok(port, "the demo must listen on a TCP port");
+      return await withBrowser(args, (browser) => {
         const origin = `http://127.0.0.1:${port}`;
-        return await run({ app, browser, newContext: (overrides) => appContext(browser, overrides), origin, baseUrl: `${origin}${prefix}`, port, evidence });
-      } finally {
-        await browser.close();
-      }
+        const baseUrl = `${origin}${prefix}`;
+        return run({
+          app, browser, newContext: (overrides) => appContext(browser, overrides), origin, baseUrl, port, evidence,
+          openPage: (pageOptions, fn) => withBrowserPage(browser, { url: baseUrl, ...pageOptions }, fn),
+        });
+      }, ignoreDefaultArgs);
     } finally {
-      server.stop(true);
+      await server.stop(true);
     }
   } finally {
     rmSync(app, { recursive: true, force: true });
