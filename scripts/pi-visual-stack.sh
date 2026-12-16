@@ -4,6 +4,9 @@
 #
 #   scripts/pi-visual-stack.sh [start|status|stop|restart|logs]   (default: start)
 #
+# HERDR_STACK_GUACD=off runs the server alone, with the desktop gateway off and no guacd: what macOS
+# does by default (see "guacd" below).
+#
 # Each process runs in a session of its own (setsid) with its output in a log file, so both keep
 # running after the shell that started them exits. The launcher remembers what it started as a
 # pid plus the kernel's start time of that pid, and stop signals only those sessions: a guacd or
@@ -13,6 +16,8 @@ set -u -o pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 GUACD_BIN=${HERDR_STACK_GUACD_BIN:-/opt/herdr-guacd/sbin/guacd}
+GUACD_BIN_NAMED=${HERDR_STACK_GUACD_BIN:+1}
+GUACD_SETTING=${HERDR_STACK_GUACD:-auto}
 # The server's desktop gateway always dials 127.0.0.1:4822 (apps/host/services/pi-visual/service.ts), so
 # guacd binds loopback only; the port override exists for isolated tests.
 GUACD_HOST=127.0.0.1
@@ -44,6 +49,22 @@ valid_seconds() { [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 1 )); }
 # macOS variant on Linux.
 PLATFORM=${HERDR_STACK_PLATFORM:-$(uname -s 2>/dev/null)}
 if [[ $PLATFORM == Darwin ]]; then GROUP_KIND="process group"; else GROUP_KIND=session; fi
+
+# --- guacd ------------------------------------------------------------------------------------
+
+# Whether this run starts guacd and the server's desktop gateway (HERDR_STACK_GUACD: on, off or
+# auto). auto is on for Linux. On macOS it is on only for a guacd named with HERDR_STACK_GUACD_BIN:
+# this repository installs none for macOS (nothing puts one in /opt/herdr-guacd), and pi-gui's
+# private desktops, the only ones a local guacd serves, need Linux. Off, the server starts with
+# HERDR_PI_GUACD_ENABLED=0, so no desktop opens through it, not even a remote PC's; the worker
+# panel, image review, terminal images and everything else work as before.
+guacd_wanted() {
+  case $GUACD_SETTING in
+    on) return 0 ;;
+    off) return 1 ;;
+  esac
+  [[ $PLATFORM != Darwin || -n $GUACD_BIN_NAMED ]]
+}
 
 # --- process identity -------------------------------------------------------------------------
 
@@ -324,7 +345,9 @@ start_guacd() {
 # The repository's documented entrypoint (docs/pi-visual-tools.md); `bun run start` would add the
 # self-updating supervisor, which this branch must not run.
 start_web() {
-  start_component web-ui "web UI" "$WEB_HOST" "$WEB_PORT" env HERDR_PI_GUACD_ENABLED=1 HOST="$WEB_HOST" PORT="$WEB_PORT" bun run server
+  local gateway=0
+  guacd_wanted && gateway=1
+  start_component web-ui "web UI" "$WEB_HOST" "$WEB_PORT" env HERDR_PI_GUACD_ENABLED=$gateway HOST="$WEB_HOST" PORT="$WEB_PORT" bun run server
 }
 
 # Missing programs or files are named with what to do, before anything starts.
@@ -342,6 +365,10 @@ preflight() {
       ;;
     *) die "runs on Linux and macOS only, not on '${PLATFORM:-unknown}' (uname -s)." ;;
   esac
+  case $GUACD_SETTING in
+    on|off|auto) ;;
+    *) die "HERDR_STACK_GUACD must be on, off or auto, got '$GUACD_SETTING'" ;;
+  esac
   valid_port "$GUACD_PORT" || die "HERDR_STACK_GUACD_PORT must be a port number, got '$GUACD_PORT'"
   valid_port "$WEB_PORT" || die "PORT must be a port number, got '$WEB_PORT'"
   valid_seconds "$START_TIMEOUT" || die "HERDR_STACK_START_TIMEOUT must be whole seconds, got '$START_TIMEOUT'"
@@ -349,11 +376,20 @@ preflight() {
 }
 
 preflight_start() {
+  guacd_wanted && preflight_guacd
+  # shellcheck source=bun-path.sh
+  . "$ROOT/scripts/bun-path.sh"
+  command -v bun >/dev/null 2>&1 || die "bun not found on PATH or in ~/.bun/bin; install it: curl -fsSL https://bun.sh/install | bash"
+  [[ -d $ROOT/node_modules ]] || die "dependencies are not installed: run 'bun install' in $ROOT"
+  [[ -f $ROOT/dist/index.html ]] || die "the web client is not built: run 'bun run build' in $ROOT"
+}
+
+preflight_guacd() {
   if [[ ! -e $GUACD_BIN ]]; then
     if [[ $PLATFORM == Darwin ]]; then
-      die "guacd not found at $GUACD_BIN. This repository has no guacd installer for macOS (install-guacd-h264-ubuntu26.04-v3.sh is for Ubuntu): build Apache guacd 1.6+ with FreeRDP 3 H.264 (AVC420) decoding, then set HERDR_STACK_GUACD_BIN to it. A local guacd serves only desktops of this Mac; desktops of remote PCs go through their own guacd, so for those alone run HERDR_PI_GUACD_ENABLED=1 PORT=$WEB_PORT bun run server instead."
+      die "guacd not found at $GUACD_BIN. This repository has no guacd installer for macOS (install-guacd-h264-ubuntu26.04-v3.sh is for Ubuntu): build Apache guacd 1.6+ with FreeRDP 3 H.264 (AVC420) decoding, then set HERDR_STACK_GUACD_BIN to it, or run without guacd: HERDR_STACK_GUACD=off $SELF start. A local guacd serves only desktops of this Mac; desktops of remote PCs go through their own guacd, so for those alone run HERDR_PI_GUACD_ENABLED=1 PORT=$WEB_PORT bun run server instead."
     fi
-    die "guacd not found at $GUACD_BIN. Build and install it first (bash install-guacd-h264-ubuntu26.04-v3.sh --resume), or set HERDR_STACK_GUACD_BIN to its path."
+    die "guacd not found at $GUACD_BIN. Build and install it first (bash install-guacd-h264-ubuntu26.04-v3.sh --resume), set HERDR_STACK_GUACD_BIN to its path, or run without guacd: HERDR_STACK_GUACD=off $SELF start."
   fi
   [[ -x $GUACD_BIN ]] || die "$GUACD_BIN is not executable."
   local version libraries="ldd $GUACD_BIN"
@@ -361,11 +397,6 @@ preflight_start() {
   if ! version=$("$GUACD_BIN" -v 2>&1); then
     die "$GUACD_BIN -v failed (missing libraries? check: $libraries): $(printf '%s' "$version" | tail -n 3)"
   fi
-  # shellcheck source=bun-path.sh
-  . "$ROOT/scripts/bun-path.sh"
-  command -v bun >/dev/null 2>&1 || die "bun not found on PATH or in ~/.bun/bin; install it: curl -fsSL https://bun.sh/install | bash"
-  [[ -d $ROOT/node_modules ]] || die "dependencies are not installed: run 'bun install' in $ROOT"
-  [[ -f $ROOT/dist/index.html ]] || die "the web client is not built: run 'bun run build' in $ROOT"
 }
 
 # Takes the launcher lock so two commands never start or stop the pair at once.
@@ -389,13 +420,21 @@ cmd_start() {
   preflight_start
   lock
   trap 'fail_start "interrupted during start"' INT TERM HUP
-  start_guacd
-  start_web
-  trap - INT TERM HUP
-  say ""
-  say "web UI:  http://$WEB_HOST:$WEB_PORT  (desktop gateway enabled, guacd at $GUACD_HOST:$GUACD_PORT)"
-  say "logs:    $(log_file guacd)"
-  say "         $(log_file web-ui)"
+  if guacd_wanted; then
+    start_guacd
+    start_web
+    trap - INT TERM HUP
+    say ""
+    say "web UI:  http://$WEB_HOST:$WEB_PORT  (desktop gateway enabled, guacd at $GUACD_HOST:$GUACD_PORT)"
+    say "logs:    $(log_file guacd)"
+    say "         $(log_file web-ui)"
+  else
+    start_web
+    trap - INT TERM HUP
+    say ""
+    say "web UI:  http://$WEB_HOST:$WEB_PORT  (without guacd: desktop gateway off)"
+    say "logs:    $(log_file web-ui)"
+  fi
   say "status:  $ROOT/$SELF status    stop: $ROOT/$SELF stop"
 }
 
@@ -421,9 +460,17 @@ status_component() {
 
 cmd_status() {
   local ok=0
-  status_component guacd guacd "$GUACD_PORT" || ok=3
+  if guacd_wanted; then
+    status_component guacd guacd "$GUACD_PORT" || ok=3
+    status_component web-ui "web UI" "$WEB_PORT" || ok=3
+    say "logs: $(log_file guacd), $(log_file web-ui)"
+    return $ok
+  fi
   status_component web-ui "web UI" "$WEB_PORT" || ok=3
-  say "logs: $(log_file guacd), $(log_file web-ui)"
+  # a guacd an earlier run started with guacd on: shown, never required
+  [[ -f $(record_file guacd) ]] && { status_component guacd guacd "$GUACD_PORT" || true; }
+  say "guacd: not used (HERDR_STACK_GUACD=$GUACD_SETTING on $PLATFORM)"
+  say "logs: $(log_file web-ui)"
   return $ok
 }
 
@@ -440,6 +487,7 @@ cmd_stop() {
 cmd_logs() {
   local name
   for name in guacd web-ui; do
+    [[ $name == guacd ]] && ! guacd_wanted && [[ ! -f $(log_file guacd) ]] && continue
     say "== $(log_file "$name")"
     tail -n "${LINES_SHOWN:-40}" "$(log_file "$name")" 2>/dev/null || say "(no log yet)"
   done
@@ -451,17 +499,20 @@ Usage: $SELF [start|status|stop|restart|logs]
 
   start    start guacd ($GUACD_HOST:$GUACD_PORT) and the web UI server with the desktop gateway
            (HERDR_PI_GUACD_ENABLED=1, http://$WEB_HOST:$WEB_PORT) in the background (default)
-  status   show whether both run; exit 0 only when both run and listen
+           (with guacd off: the server alone, HERDR_PI_GUACD_ENABLED=0)
+  status   show whether both run; exit 0 only when both run and listen (guacd off: the server)
   stop     stop only the processes this launcher started
   restart  stop, then start
   logs     print the end of both logs
 
 Environment: PORT (web UI port, default 7318), HOST (bind address, default 127.0.0.1),
+HERDR_STACK_GUACD (on, off or auto: on for Linux, on macOS only with HERDR_STACK_GUACD_BIN),
 HERDR_STACK_GUACD_BIN (default /opt/herdr-guacd/sbin/guacd), HERDR_STACK_DIR (logs and records,
 default \${OVIS_STATE_DIR:-~/.config/herdr-web-ui}/pi-visual-stack),
 HERDR_STACK_START_TIMEOUT / HERDR_STACK_STOP_TIMEOUT (seconds, default 30 / 15).
 Other server variables (HERDR_SOCKET, OVIS_TOKEN, ...) pass through unchanged.
-Runs on Linux and macOS; on macOS guacd is not installed for you (set HERDR_STACK_GUACD_BIN).
+Runs on Linux and macOS. On macOS guacd is not installed for you: without one the server starts
+alone with the desktop gateway off (HERDR_STACK_GUACD_BIN names a guacd you built).
 EOF
 }
 

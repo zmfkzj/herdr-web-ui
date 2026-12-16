@@ -145,6 +145,13 @@ each listens, and prints the address. Before starting anything it checks that gu
 runs (`guacd -v`), that Bun is found, and that `bun install` and `bun run build` have been run;
 it names what is missing instead of installing or building it. It refuses to run as root.
 
+- **Without guacd:** `HERDR_STACK_GUACD=off` starts the server alone with
+  `HERDR_PI_GUACD_ENABLED=0`: no guacd is checked, started or required, and no desktop opens
+  through this server, a remote PC's included. The worker panel, image review and terminal images
+  work as before. `on` always starts guacd; `auto` (the default) is `on` on Linux and, on macOS,
+  `on` only when `HERDR_STACK_GUACD_BIN` names a guacd. `status` then checks only the server, and
+  `stop` still stops a guacd an earlier run started. A running server keeps the setting it was
+  started with: use `restart` after changing it.
 - **Settings:** `PORT` and `HOST` for the server (other server variables such as `HERDR_SOCKET`
   or `OVIS_TOKEN` pass through), `HERDR_STACK_GUACD_BIN` for another guacd binary,
   `HERDR_STACK_START_TIMEOUT` / `HERDR_STACK_STOP_TIMEOUT` in seconds (30 / 15). guacd always
@@ -169,11 +176,13 @@ it names what is missing instead of installing or building it. It refuses to run
   `ps` shows no session ids, so there the launcher tracks each launched process's process group
   (setsid makes the process its leader; its children inherit it) instead of its session: a child
   that moves itself into another process group is not stopped with it. Start times come from `ps`
-  lstart, to the second. No guacd installer exists for macOS: build Apache guacd 1.6+ with FreeRDP 3
-  H.264 decoding and point `HERDR_STACK_GUACD_BIN` at it. A local guacd serves only desktops on
-  this Mac, and pi-gui's private desktops need Linux (above); desktops of remote PCs go through
-  each PC's own guacd, so for those alone `HERDR_PI_GUACD_ENABLED=1 PORT=7318 bun run server` is
-  enough.
+  lstart, to the second. No guacd installer exists for macOS, so there the launcher starts the
+  server without guacd unless `HERDR_STACK_GUACD_BIN` names one: `bun install`, `bun run build`
+  and `scripts/pi-visual-stack.sh` are the whole installation. A local guacd serves only desktops
+  on this Mac, and pi-gui's private desktops need Linux (above). For those, build Apache guacd 1.6+
+  with FreeRDP 3 H.264 decoding and point `HERDR_STACK_GUACD_BIN` at it. Desktops of remote PCs go
+  through each PC's own guacd, so for those alone `HERDR_PI_GUACD_ENABLED=1 PORT=7318 bun run
+  server` is enough.
 
 In Pi, run `/gui view W1` (or `/gui view main`) in the pane this web UI shows: the desktop opens
 here at once (next section). The **Open private desktop** form in the worker panel stays for a

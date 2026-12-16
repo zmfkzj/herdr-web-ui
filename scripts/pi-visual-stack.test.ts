@@ -332,6 +332,7 @@ for (const backend of backends) describe.skipIf(!backend.available)(`pi-visual-s
     } else {
       expect(missing.err).toContain("install-guacd-h264-ubuntu26.04-v3.sh --resume");
     }
+    expect(missing.err).toContain("HERDR_STACK_GUACD=off");
 
     const broken = await launch("start", { MOCK_GUACD_VERSION_FAIL: "1" });
     expect(broken.code).toBe(1);
@@ -358,6 +359,49 @@ for (const backend of backends) describe.skipIf(!backend.available)(`pi-visual-s
     expect(existsSync(join(stack, "guacd.pid"))).toBe(false);
     expect(existsSync(join(stack, "guacd.log"))).toBe(false);
   }, 30_000);
+
+  it("runs the server alone, with the desktop gateway off, when guacd is off", async () => {
+    // no guacd anywhere: off needs none
+    const off = { HERDR_STACK_GUACD: "off", HERDR_STACK_GUACD_BIN: join(base, "nowhere", "guacd") };
+    const started = await launch("start", off);
+    expect(started.err).toBe("");
+    expect(started.code).toBe(0);
+    expect(started.out).toContain(`http://127.0.0.1:${env["PORT"]}  (without guacd: desktop gateway off)`);
+    expect(started.out).not.toContain("guacd.log");
+    const [web] = record("web-ui");
+    expect(running(web!)).toBe(true);
+    expect(await reachable(Number(env["PORT"]))).toBe(true);
+    expect(await reachable(Number(env["HERDR_STACK_GUACD_PORT"]))).toBe(false);
+    expect(readFileSync(join(stack, "web-ui.log"), "utf8")).toContain("web-ui mock:  gateway=0");
+    expect(existsSync(join(stack, "guacd.pid"))).toBe(false);
+    expect(existsSync(join(stack, "guacd.log"))).toBe(false);
+
+    const status = await launch("status", off);
+    expect(status.code).toBe(0);
+    expect(status.out).toContain(`web UI: running (pid ${web}`);
+    expect(status.out).toContain("guacd: not used (HERDR_STACK_GUACD=off");
+    expect((await launch("logs", off)).out).not.toContain("guacd.log");
+
+    const stopped = await launch("stop", off);
+    expect(stopped.code).toBe(0);
+    expect(await gone(web!)).toBe(true);
+
+    const wrong = await launch("start", { HERDR_STACK_GUACD: "maybe" });
+    expect(wrong.code).toBe(1);
+    expect(wrong.err).toContain("HERDR_STACK_GUACD must be on, off or auto, got 'maybe'");
+  }, 60_000);
+
+  it.skipIf(!backend.mac)("starts without guacd on macOS unless HERDR_STACK_GUACD_BIN names one", async () => {
+    // HERDR_STACK_GUACD_BIN empty is as unset; the default path is never looked at on macOS
+    const started = await launch("start", { HERDR_STACK_GUACD_BIN: "" });
+    expect(started.err).toBe("");
+    expect(started.code).toBe(0);
+    expect(started.out).toContain("(without guacd: desktop gateway off)");
+    expect(readFileSync(join(stack, "web-ui.log"), "utf8")).toContain("gateway=0");
+    expect(existsSync(join(stack, "guacd.pid"))).toBe(false);
+    expect((await launch("status", { HERDR_STACK_GUACD_BIN: "" })).out).toContain("guacd: not used (HERDR_STACK_GUACD=auto on Darwin)");
+    expect((await launch("stop", { HERDR_STACK_GUACD_BIN: "" })).code).toBe(0);
+  }, 60_000);
 
   it("refuses a port someone else listens on and leaves that listener alone", async () => {
     await hold(Number(env["HERDR_STACK_GUACD_PORT"]));
