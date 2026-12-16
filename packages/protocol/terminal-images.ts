@@ -58,10 +58,16 @@ export const PI_FILE_REF_PATH_MAX = 1024;
  * Windows drive `C:\…`), at most 1024 characters, no control character and no `.`/`..` segment.
  * Served only for a terminal marker's session-and-digest-bound read, never by ref alone.
  */
+/** A C0 control character or DEL anywhere in `text` (each is one UTF-16 unit). */
+function hasControl(text: string): boolean {
+  for (let index = 0; index < text.length; index++) { const code = text.charCodeAt(index); if (code < 0x20 || code === 0x7f) return true; }
+  return false;
+}
+
 export function parsePiFileRef(ref: string): { path: string } | null {
   if (!ref.startsWith("file:")) return null;
   const path = ref.slice(5);
-  if (path.length < 2 || path.length > PI_FILE_REF_PATH_MAX || /[\u0000-\u001f\u007f]/.test(path)) return null;
+  if (path.length < 2 || path.length > PI_FILE_REF_PATH_MAX || hasControl(path)) return null;
   if (!path.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(path)) return null;
   if (path.split(/[\\/]/).some((segment) => segment === "." || segment === "..")) return null;
   return { path };

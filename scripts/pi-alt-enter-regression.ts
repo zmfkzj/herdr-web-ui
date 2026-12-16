@@ -121,7 +121,8 @@ function heldModel() {
 let workspaceId: string | undefined;
 let failurePage: Page | undefined;
 const stops: (() => void)[] = [];
-const real = { start: SshConnection.prototype.start, run: SshConnection.prototype.run, close: SshConnection.prototype.close, forward: SshConnection.prototype.forward };
+// the prototype's own methods, put back as they were (never called off it)
+const real = Object.getOwnPropertyDescriptors(SshConnection.prototype);
 const result: Record<string, unknown> = {
   actual: "pi with its default keybindings, its Kitty keyboard negotiation with herdr, herdr, this build, Chromium, this server and a bridge server",
   simulated: "the model (loopback Responses server, dummy key), the SSH forward (loopback), macOS (Chromium with navigator.platform MacIntel)",
@@ -129,7 +130,7 @@ const result: Record<string, unknown> = {
 
 try {
   const model = heldModel();
-  stops.push(() => model.stop());
+  stops.push(() => { void model.stop(); });
   writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { "fixture-responses": { baseUrl: model.url, api: "openai-responses", apiKey: KEY, models: [{ id: "fixture-alt-enter", name: "Fixture Alt+Enter", input: ["text"], contextWindow: 200_000, maxTokens: 8192 }] } } }));
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({}));
   const launcher = join(root, "pi.sh");
@@ -144,9 +145,9 @@ try {
   // this PC and a remote PC's bridge, as in scripts/terminal-image-provider-regression.ts; both serve the test herdr
   const bridgeToken = "e".repeat(64);
   const bridge = createServer({ port: 0, hostname: "127.0.0.1", token: bridgeToken, machines: false, stateDir: join(root, "bridge"), tailscaleOwner: null });
-  stops.push(() => bridge.stop());
+  stops.push(() => { void bridge.stop(); });
   const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "local"), tailscaleOwner: null });
-  stops.push(() => server.stop());
+  stops.push(() => { void server.stop(); });
   const descriptor = { pid: process.pid, port: bridge.port, token: bridgeToken, socket_path: socketPath(), managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION };
   const proxies: Server[] = [];
   stops.push(() => { for (const proxy of proxies) proxy.close(); });
@@ -167,7 +168,7 @@ try {
     return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
-  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
+  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...Object.fromEntries(new Headers(init.headers).entries()) } });
   const job = await (await api("/api/machines/setup", { method: "POST", body: JSON.stringify({ destination: "fixture-remote-pc", name: "Fixture remote PC" }) })).json() as { machine_id: string };
   const remoteId = job.machine_id;
   await until(async () => ((await (await api("/api/machines")).json()) as { machines: Machine[] }).machines.find((machine) => machine.id === remoteId)?.state === "connected", "the remote PC connects through the fake SSH");
@@ -316,7 +317,7 @@ try {
   throw error;
 } finally {
   for (const stop of stops) { try { stop(); } catch { /* already gone */ } }
-  Object.assign(SshConnection.prototype, real);
+  Object.defineProperties(SshConnection.prototype, { start: real.start!, run: real.run!, close: real.close!, forward: real.forward! });
   if (workspaceId) await workspaceClose(workspaceId).catch(() => {});
   // the agent directory and project go; screenshots and result.json stay only in PI_ALT_ENTER_EVIDENCE_DIR
   rmSync(root, { recursive: true, force: true });

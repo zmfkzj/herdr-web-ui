@@ -89,9 +89,12 @@ function sessionFile(id: string, pictures: { call: string; type: string; data: s
 let workspaceId: string | undefined;
 let failurePage: Page | undefined;
 const stops: (() => void)[] = [];
-const real = { start: SshConnection.prototype.start, run: SshConnection.prototype.run, close: SshConnection.prototype.close, forward: SshConnection.prototype.forward };
+// the prototype's own methods, put back as they were (never called off it)
+const real = Object.getOwnPropertyDescriptors(SshConnection.prototype);
 const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
 const result: Record<string, unknown> = { mode, extension, integration };
+// built from ESC: a regex literal may not hold control characters
+const ESC = "\x1b";
 
 try {
   const browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
@@ -140,9 +143,9 @@ try {
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
   const bridgeToken = "d".repeat(64);
   const bridge = createServer({ port: 0, hostname: "127.0.0.1", token: bridgeToken, machines: false, stateDir: join(root, "bridge"), tailscaleOwner: null });
-  stops.push(() => bridge.stop());
+  stops.push(() => { void bridge.stop(); });
   const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "local"), tailscaleOwner: null });
-  stops.push(() => server.stop());
+  stops.push(() => { void server.stop(); });
   const descriptor = { pid: process.pid, port: bridge.port, token: bridgeToken, socket_path: socketPath(), managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION };
   const proxies: Server[] = [];
   stops.push(() => { for (const proxy of proxies) proxy.close(); });
@@ -163,7 +166,7 @@ try {
     return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
-  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
+  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...Object.fromEntries(new Headers(init.headers).entries()) } });
   const job = await (await api("/api/machines/setup", { method: "POST", body: JSON.stringify({ destination: "fixture-remote-pc", name: "Fixture remote PC" }) })).json() as { machine_id: string };
   const remoteId = job.machine_id;
   await until(async () => ((await (await api("/api/machines")).json()) as { machines: Machine[] }).machines.find((machine) => machine.id === remoteId)?.state === "connected", "the remote PC connects through the fake SSH");
@@ -213,7 +216,7 @@ try {
           ptyFrames++;
           if (socket === liveSocket) liveFrames++;
           // a line feed, index, reverse index, scroll, inserted/deleted lines or characters, a scroll region
-          for (const match of frame.data.matchAll(/\n|\x1b[DEM]|\x1b\[\d*[STLM@P]|\x1b\[\d*;?\d*r/g)) moves[JSON.stringify(match[0])] = (moves[JSON.stringify(match[0])] ?? 0) + 1;
+          for (const match of frame.data.matchAll(new RegExp(`\\n|${ESC}[DEM]|${ESC}\\[\\d*[STLM@P]|${ESC}\\[\\d*;?\\d*r`, "g"))) moves[JSON.stringify(match[0])] = (moves[JSON.stringify(match[0])] ?? 0) + 1;
         }
       }
       socket.send(message);
@@ -222,7 +225,7 @@ try {
     liveFrames = 0;
   });
   /** the terminal's text rows, as the browser shows them */
-  const screenRows = () => page.evaluate((selector) => [...document.querySelectorAll(selector)].map((row) => [...(row.textContent ?? "")]), shownRow());
+  const screenRows = () => page.evaluate((selector) => [...document.querySelectorAll(selector)].map((row) => Array.from(row.textContent ?? "")), shownRow());
 
   /** what the image layer draws, read against the terminal's own text rows */
   const drawn = () => page.evaluate((selector) => {
@@ -235,7 +238,7 @@ try {
       const rect = img.getBoundingClientRect();
       const boxRect = box.getBoundingClientRect();
       const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-      const chars = (row: number) => [...(rows[row] ?? "")];
+      const chars = (row: number) => Array.from(rows[row] ?? "");
       return {
         ref: box.dataset["ref"]!, left, top, cols, rows: height, firstRow, lastRow,
         loaded: img.complete && img.naturalWidth > 0,
@@ -527,7 +530,7 @@ try {
   const visibleTop = Math.max(target.box.y, target.picture.y), visibleBottom = Math.min(target.box.y + target.box.height, target.picture.y + target.picture.height);
   const centre = { x: target.picture.x + target.picture.width * (target.ref === "pi:call_e2e_b:0" ? 0.5 : 0.25), y: (visibleTop + visibleBottom) / 2 };
   const leftover = await colourAt(centre.x, centre.y);
-  assert.ok(!near(leftover, COLORS.red, 60) && !near(leftover, COLORS.yellow, 60) && !near(leftover, COLORS.green, 60), `no picture pixels where it was (${leftover})`);
+  assert.ok(!near(leftover, COLORS.red, 60) && !near(leftover, COLORS.yellow, 60) && !near(leftover, COLORS.green, 60), `no picture pixels where it was (${JSON.stringify(leftover)})`);
   record("overwritten", images);
   await page.screenshot({ path: join(evidence, "5a-marker-overwritten.png") });
   writeFileSync(join(root, "go-middle"), "");
@@ -763,7 +766,7 @@ try {
   throw error;
 } finally {
   for (const stop of stops) { try { stop(); } catch { /* already gone */ } }
-  Object.assign(SshConnection.prototype, real);
+  Object.defineProperties(SshConnection.prototype, { start: real.start!, run: real.run!, close: real.close!, forward: real.forward! });
   if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"]; else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
   if (workspaceId) await workspaceClose(workspaceId).catch(() => {});
 }

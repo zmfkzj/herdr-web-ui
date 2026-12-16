@@ -18,7 +18,7 @@ function manager(): MachineManager {
   const dir = mkdtempSync(join(tmpdir(), "ovis-pi-visual-owner-"));
   const reconnect = spyOn(MachineManager.prototype as unknown as { reconnect(): Promise<void> }, "reconnect").mockImplementation(async () => {});
   const made = new MachineManager(dir, {} as PushService, {} as CompletionTracker, async () => { throw new Error("isolated local offline"); });
-  cleanups.push(() => { made.stop(); reconnect.mockRestore(); rmSync(dir, { recursive: true, force: true }); });
+  cleanups.push(() => { void made.stop(); reconnect.mockRestore(); rmSync(dir, { recursive: true, force: true }); });
   return made;
 }
 const ask = (pcs: MachineManager, path: string, owner: boolean, body: unknown, headers: Record<string, string> = { "x-herdr-update": "1" }) =>

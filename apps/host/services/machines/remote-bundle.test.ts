@@ -129,7 +129,7 @@ describe("remote bundle sources", () => {
     const original = globalThis.fetch;
     const fetched: string[] = [];
     globalThis.fetch = (async (input: string | URL | Request) => {
-      fetched.push(String(input));
+      fetched.push(input instanceof Request ? input.url : input.toString());
       return Response.json({ version: "0", assets: { "linux-x64": { url: "https://bundles.invalid/bundle.tgz", sha256: local.sha256 } } });
     }) as typeof fetch;
     try {

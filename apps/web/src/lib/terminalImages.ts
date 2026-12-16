@@ -55,7 +55,7 @@ export type MarkerRows = Pick<ScreenRows, "viewportY" | "getLine">;
 /** The marker cells in view, by view coordinates, and whether a cell in view shows U+2800 without being one. */
 export interface ScreenMarkers {
   cells: MarkerCell[];
-  bare(x: number, y: number): boolean;
+  bare: (x: number, y: number) => boolean;
 }
 
 /**
@@ -124,7 +124,7 @@ export function imageDimensions(bytes: Uint8Array, type: string): { width: numbe
   const u16 = (at: number) => (bytes[at]! << 8) | bytes[at + 1]!;
   const le16 = (at: number) => bytes[at]! | (bytes[at + 1]! << 8);
   const le24 = (at: number) => bytes[at]! | (bytes[at + 1]! << 8) | (bytes[at + 2]! << 16);
-  const ascii = (at: number, text: string) => [...text].every((char, index) => bytes[at + index] === char.charCodeAt(0));
+  const ascii = (at: number, text: string) => Array.from({ length: text.length }, (_, index) => text.charCodeAt(index)).every((code, index) => bytes[at + index] === code);
   if (type === "image/png") {
     if (bytes.length < 24 || u32(0) !== 0x89504e47 || u32(4) !== 0x0d0a1a0a || !ascii(12, "IHDR")) return null;
     return { width: u32(16), height: u32(20) };

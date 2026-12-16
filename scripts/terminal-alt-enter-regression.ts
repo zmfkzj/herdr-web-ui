@@ -291,7 +291,7 @@ if (import.meta.main) {
     browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
     await checkAltEnter(browser, `http://127.0.0.1:${server.port}`, made.root_pane.pane_id);
   } finally {
-    await browser?.close(); server.stop();
+    await browser?.close(); void server.stop();
     if (workspace) await workspaceClose(workspace);
     rmSync(root, { recursive: true, force: true });
   }

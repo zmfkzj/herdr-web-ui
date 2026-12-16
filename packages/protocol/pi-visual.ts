@@ -210,7 +210,8 @@ export class TypedLine {
         else if (sequence === PASTE_START) this.pasting = "";
         // a click or a focus change (the terminal reports them when asked to): Pi's editor takes no
         // text from them; an X10 report carries three raw bytes after its head
-        else if (/^\x1b\[<[\d;]*[Mm]$|^\x1b\[[IO]$/.test(sequence)) continue;
+        // (`sequence` starts with the ESC just read)
+        else if (/^.\[<[\d;]*[Mm]$|^.\[[IO]$/.test(sequence)) continue;
         else if (sequence === "\x1b[M") at += 3;
         else if (MOVES[sequence]) this.move(MOVES[sequence]);
         else this.lose();

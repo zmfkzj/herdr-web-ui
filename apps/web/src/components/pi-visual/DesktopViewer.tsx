@@ -1,4 +1,5 @@
-/// <reference path="../../lib/pi-visual/guacamole.d.ts" />
+// the pinned client ships no types: its declarations, for every project that checks this file (the tools typecheck reaches it through scripts/fixtures/pi-visual.tsx)
+/// <reference types="../../lib/pi-visual/guacamole.d.ts" />
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";

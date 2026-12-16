@@ -123,8 +123,8 @@ beforeAll(async () => {
   });
 });
 afterAll(() => {
-  desktops.close(); local?.stop(true); upstream?.stop(true);
-  for (const pcx of [a, b]) { pcx?.bridge.stop(true); pcx?.service.close(); for (const socket of pcx?.sockets ?? []) socket.destroy(); pcx?.guacd.close(); }
+  desktops.close(); void local?.stop(true); void upstream?.stop(true);
+  for (const pcx of [a, b]) { void pcx?.bridge.stop(true); pcx?.service.close(); for (const socket of pcx?.sockets ?? []) socket.destroy(); pcx?.guacd.close(); }
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   if (previousSwitch === undefined) delete process.env["HERDR_PI_GUACD_ENABLED"]; else process.env["HERDR_PI_GUACD_ENABLED"] = previousSwitch;
 });

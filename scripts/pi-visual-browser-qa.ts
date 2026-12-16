@@ -40,7 +40,7 @@ try {
   }
   const png=Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk("IHDR",header),chunk("IDAT",deflateSync(rows)),chunk("IEND",Buffer.alloc(0))]);
   service=new PiVisualService(root,{guacdPort:port,identity:async(_pane,expected)=>{assert.ok(!expected||expected===pane.session);return pane;},workers:()=>({...pane,observedAt:Date.now(),truncated:false,source:"original-pi-orche-records",workers:[{job:"J1",worker:"W1",role:"implement",state:"running",request:"Review the visual interface",summary:"",started:Date.now(),model:"fixture/model",children:[]}]}),image:async()=>({mediaType:"image/png",bytes:png})});
-  const build=await Bun.build({entrypoints:["scripts/fixtures/pi-visual.tsx"],outdir:root,target:"browser",define:{"process.env.NODE_ENV":'"development"'}});assert.ok(build.success,String(build.logs));
+  const build=await Bun.build({entrypoints:["scripts/fixtures/pi-visual.tsx"],outdir:root,target:"browser",define:{"process.env.NODE_ENV":'"development"'}});assert.ok(build.success,build.logs.map((log)=>log.message).join("\n"));
   let uploads=0,desktopTickets=0,dropSwitch=false;
   server=Bun.serve<{desktop:DesktopTunnel}>({port:0,hostname:"127.0.0.1",async fetch(request,srv){
     const url=new URL(request.url);
@@ -163,4 +163,4 @@ try {
     assert.deepEqual(failures,[]);await context.close();console.log(`PASS ${name}: image comments, persistence, feedback draft${name==="desktop"?", desktop handshake/render":""}`);
   }
   assert.equal(uploads,2);
-} finally {await browser?.close();server?.stop(true);service?.close();for(const socket of sockets)socket.destroy();guacd.close();rmSync(root,{recursive:true,force:true});}
+} finally {await browser?.close();void server?.stop(true);service?.close();for(const socket of sockets)socket.destroy();guacd.close();rmSync(root,{recursive:true,force:true});}

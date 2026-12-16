@@ -98,7 +98,8 @@ const PICTURES: Record<string, (fx: number, fy: number) => readonly number[]> = 
 let workspaceId: string | undefined;
 let failurePage: Page | undefined;
 const stops: (() => void)[] = [];
-const real = { start: SshConnection.prototype.start, run: SshConnection.prototype.run, close: SshConnection.prototype.close, forward: SshConnection.prototype.forward };
+// the prototype's own methods, put back as they were (never called off it)
+const real = Object.getOwnPropertyDescriptors(SshConnection.prototype);
 const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
 const result: Record<string, unknown> = { mode, package: pkg, umbrella, integration, punctuation, actual: "pi, its Responses client and read/bash tools, the images extension as a package and after /reload, herdr's integration, herdr, this build, Chromium", simulated: "the model (loopback Responses server, dummy key) and the SSH forward (loopback)" };
 
@@ -132,7 +133,7 @@ try {
     [ROUND_ONE.prompt]: { calls: [CALLS.png, CALLS.jpeg, CALLS.punctuated, CALLS.bash], done: ROUND_ONE.done },
     [ROUND_TWO.prompt]: { calls: [CALLS.later], done: ROUND_TWO.done },
   }, KEY);
-  stops.push(() => model.stop());
+  stops.push(() => { void model.stop(); });
   writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { "fixture-responses": { baseUrl: model.url, api: "openai-responses", apiKey: KEY, models: [{ id: "fixture-vision", name: "Fixture vision", input: ["text", "image"], contextWindow: 200_000, maxTokens: 8192 }] } } }));
   const imagesPackage = umbrella ? { source: pkg, extensions: ["images/src/index.ts"], skills: [], prompts: [], themes: [] } : pkg;
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [imagesPackage], terminal: { showImages: true } }));
@@ -149,9 +150,9 @@ try {
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
   const bridgeToken = "d".repeat(64);
   const bridge = createServer({ port: 0, hostname: "127.0.0.1", token: bridgeToken, machines: false, stateDir: join(root, "bridge"), tailscaleOwner: null });
-  stops.push(() => bridge.stop());
+  stops.push(() => { void bridge.stop(); });
   const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "local"), tailscaleOwner: null });
-  stops.push(() => server.stop());
+  stops.push(() => { void server.stop(); });
   const descriptor = { pid: process.pid, port: bridge.port, token: bridgeToken, socket_path: socketPath(), managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION };
   const proxies: Server[] = [];
   stops.push(() => { for (const proxy of proxies) proxy.close(); });
@@ -172,7 +173,7 @@ try {
     return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
-  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
+  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...Object.fromEntries(new Headers(init.headers).entries()) } });
   const job = await (await api("/api/machines/setup", { method: "POST", body: JSON.stringify({ destination: "fixture-remote-pc", name: "Fixture remote PC" }) })).json() as { machine_id: string };
   const remoteId = job.machine_id;
   await until(async () => ((await (await api("/api/machines")).json()) as { machines: Machine[] }).machines.find((machine) => machine.id === remoteId)?.state === "connected", "the remote PC connects through the fake SSH");
@@ -198,7 +199,7 @@ try {
   /** what the image layer draws, read against the terminal's own text rows */
   const drawn = () => page.evaluate((selector) => {
     // the rows the pane shows: libghostty's while it draws the pane, where xterm's are hidden and left blank
-    const rows = [...document.querySelectorAll(selector)].map((row) => [...(row.textContent ?? "")]);
+    const rows = [...document.querySelectorAll(selector)].map((row) => Array.from(row.textContent ?? ""));
     return [...document.querySelectorAll<HTMLElement>(".pane-terminal .terminal-image")].map((box) => {
       const [left, top, cols, height, firstRow, lastRow] = box.dataset["cells"]!.split(",").map(Number) as [number, number, number, number, number, number];
       const img = box.querySelector("img")!;
@@ -393,7 +394,7 @@ try {
   throw error;
 } finally {
   for (const stop of stops) { try { stop(); } catch { /* already gone */ } }
-  Object.assign(SshConnection.prototype, real);
+  Object.defineProperties(SshConnection.prototype, { start: real.start!, run: real.run!, close: real.close!, forward: real.forward! });
   if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"]; else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
   if (workspaceId) await workspaceClose(workspaceId).catch(() => {});
 }

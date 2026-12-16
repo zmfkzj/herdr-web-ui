@@ -53,6 +53,8 @@ for (const [name, data] of Object.entries(stages)) writeFileSync(join(root, `${n
 let workspace: string | undefined; let server: ReturnType<typeof createServer> | undefined;
 let proxy: ReturnType<typeof Bun.serve<{ relay: MachineRelay }>> | undefined; const sockets: WebSocket[] = []; const relays = new Set<MachineRelay>();
 const result: Record<string, unknown> = {};
+// terminal escapes, built from ESC (a regex literal may not hold control characters)
+const SEQUENCES = () => new RegExp(`${ESC}\\[[0-9;?]*[A-Za-z@\`]|${ESC}[A-Z78=>c]|\\n|\\r`, "g");
 const terms: TestTerminal[] = [];
 const views: Record<string, { bytes: string; chunks: number; term: TestTerminal; layer: TerminalImageLayer; pending: Promise<void> }> = {};
 try {
@@ -111,10 +113,10 @@ try {
     const delta = views["local"]!.bytes.slice(from.local);
     writeFileSync(join(out, `${stage}.local.txt`), delta);
     const seqs: Record<string, number> = {};
-    for (const m of delta.matchAll(/\x1b\[[0-9;?]*[A-Za-z@`]|\x1b[A-Z78=>c]|\n|\r/g)) { const k = m[0].replace(/\d+/g, "n"); seqs[k] = (seqs[k] ?? 0) + 1; }
+    for (const m of delta.matchAll(SEQUENCES())) { const k = m[0].replace(/\d+/g, "n"); seqs[k] = (seqs[k] ?? 0) + 1; }
     result[stage] = {
       // the bytes herdr wrote for the marker column, readable
-      bytes: JSON.stringify(delta.replace(/x-pi-image:[^\x1b]*/g, "URI")).slice(0, 1200),
+      bytes: JSON.stringify(delta.replace(new RegExp(`x-pi-image:[^${ESC}]*`, "g"), "URI")).slice(0, 1200),
       sequences: seqs,
       relayEqualsLocal: views["relay"]!.bytes.slice(from.relay) === delta,
       local: placements("local"), relay: placements("relay"),
@@ -123,7 +125,7 @@ try {
   }
   // a fresh attach after everything: the full first frame
   await attach("reconnect", server.port!); await settle();
-  result["reconnect"] = { local: placements("reconnect"), sequences: [...new Set([...views["reconnect"]!.bytes.matchAll(/\x1b\[[0-9;?]*[A-Za-z@`]|\x1b[A-Z78=>c]|\n|\r/g)].map((m) => m[0].replace(/\d+/g, "n")))] };
+  result["reconnect"] = { local: placements("reconnect"), sequences: [...new Set([...views["reconnect"]!.bytes.matchAll(SEQUENCES())].map((m) => m[0].replace(/\d+/g, "n")))] };
   writeFileSync(join(root, "go-end"), "");
   result["chunks"] = { local: views["local"]!.chunks, relay: views["relay"]!.chunks };
   result["herdr"] = Bun.spawnSync([process.env["OVIS_HERDR_BIN"] || "herdr", "--version"]).stdout.toString().trim();
@@ -131,7 +133,7 @@ try {
   console.log(JSON.stringify(result, null, 2));
   console.log(`terminal image attach probe: ${out}`);
 } finally {
-  for (const ws of sockets) ws.close(); for (const r of relays) r.close(); proxy?.stop(true); server?.stop();
+  for (const ws of sockets) ws.close(); for (const r of relays) r.close(); void proxy?.stop(true); void server?.stop();
   for (const term of terms) term.dispose();
   if (workspace) await herdrRpc("workspace.close", { workspace_id: workspace }).catch(() => {});
 }

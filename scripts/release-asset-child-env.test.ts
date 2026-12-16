@@ -72,6 +72,7 @@ linux("the bundle's archive child does not inherit the job token", () => {
   f.copy("scripts/pty-sidecar.ts");
   f.copy("scripts/remote-bundle-assets.ts");
   f.write("packages/protocol/machines.ts", "export const REMOTE_BUNDLE_VERSION = 1;");
+  f.write("packages/protocol/pi-visual.ts", 'export const PI_VISUAL_BUNDLE_FEATURE = "pi-visual";');
   f.write("dist/index.html", "");
   f.write("package.json", '{"version":"1.0.0"}');
   // No compiler or external download is needed to exercise the real bundle archive spawn.
@@ -94,6 +95,7 @@ linux("the CI bundle rechecks its prefetched herdr before starting the build", (
   f.copy("scripts/pty-sidecar.ts");
   f.copy("scripts/remote-bundle-assets.ts");
   f.write("packages/protocol/machines.ts", "export const REMOTE_BUNDLE_VERSION = 1;");
+  f.write("packages/protocol/pi-visual.ts", 'export const PI_VISUAL_BUNDLE_FEATURE = "pi-visual";');
   f.write("dist/index.html", "");
   f.write("node_modules/.cache/bundle-herdr-0.9.3/herdr-linux-x86_64", "corrupt fixture");
   f.write("scripts/server-artifact.ts", `

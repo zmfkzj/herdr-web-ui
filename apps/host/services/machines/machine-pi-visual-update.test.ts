@@ -21,7 +21,7 @@ interface Options {
   bundleRefuses?: boolean;
   managed?: boolean;
 }
-interface Context { manager: MachineManager; id: string; operations: string[]; starts: string[]; dir: string; until(id: string): Promise<SetupJob>; restart(): MachineManager }
+interface Context { manager: MachineManager; id: string; operations: string[]; starts: string[]; dir: string; until: (id: string) => Promise<SetupJob>; restart: () => MachineManager }
 
 const HOME = "/home/fixture";
 const SOCKET = `${HOME}/.config/herdr/herdr.sock`;
@@ -65,7 +65,8 @@ async function scenario<T>(options: Options, act: (context: Context) => Promise<
     descriptors: async () => registered,
   };
   const detect = spyOn(remoteHost, "detectHost").mockImplementation(async () => ({ host, inspection: inspection() }));
-  const real = { start: SshConnection.prototype.start, run: SshConnection.prototype.run, close: SshConnection.prototype.close, forward: SshConnection.prototype.forward, connected: SshConnection.prototype.connected };
+  // the prototype's own methods, put back as they were (never called off it)
+  const real = Object.getOwnPropertyDescriptors(SshConnection.prototype);
   const create = () => { const manager = new MachineManager(dir, { seed() {} } as unknown as PushService, new CompletionTracker(null), async () => { throw new Error("isolated"); }); managers.push(manager); return manager; };
   const manager = create();
   const until = async (id: string) => {
@@ -121,7 +122,7 @@ async function scenario<T>(options: Options, act: (context: Context) => Promise<
     return await act({ manager, id: first.machine_id, operations, starts, dir, until, restart: create });
   } finally {
     for (const item of managers) await item.stop();
-    Object.assign(SshConnection.prototype, real);
+    Object.defineProperties(SshConnection.prototype, { start: real.start!, run: real.run!, close: real.close!, forward: real.forward!, connected: real.connected! });
     detect.mockRestore();
     for (const item of stand) item.stop();
     rmSync(dir, { recursive: true, force: true });

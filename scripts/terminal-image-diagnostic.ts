@@ -36,8 +36,8 @@ const until = async (test: () => boolean, what: string, ms = 15_000) => {
     await Bun.sleep(25);
   }
 };
-const commands = (text: string) => [...text.matchAll(/\x1b_G([^;\x1b]*)(?:;[^\x1b]*)?\x1b\\/g)].map((match) => match[1]!);
-const imagePayload = (text: string) => /\x1b_G[^\x1b]*;[A-Za-z0-9+/]{8}/.test(text) || /\x1b\]1337;File=/.test(text) || /\x1bP[\d;]*q/.test(text);
+const commands = (text: string) => [...text.matchAll(new RegExp(`${ESC}_G([^;${ESC}]*)(?:;[^${ESC}]*)?${ESC}\\\\`, "g"))].map((match) => match[1]!);
+const imagePayload = (text: string) => new RegExp(`${ESC}_G[^${ESC}]*;[A-Za-z0-9+/]{8}`).test(text) || text.includes(`${ESC}]1337;File=`) || new RegExp(`${ESC}P[\\d;]*q`).test(text);
 
 let workspace: string | undefined;
 let server: ReturnType<typeof createServer> | undefined;
@@ -45,6 +45,8 @@ let native: PtySession | undefined;
 let proxy: ReturnType<typeof Bun.serve<{ relay: MachineRelay }>> | undefined;
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 const sockets: WebSocket[] = [];
+// terminal escapes, built from ESC (a regex literal may not hold control characters)
+const ESC = "\x1b";
 const relays = new Set<MachineRelay>();
 let nativeOutput = "";
 const captured = { local: "", bridge: "" };
@@ -153,8 +155,8 @@ try {
   await browser?.close();
   for (const ws of sockets) ws.close();
   for (const relay of relays) relay.close();
-  proxy?.stop(true);
+  void proxy?.stop(true);
   native?.kill(); await native?.exited;
-  server?.stop();
+  void server?.stop();
   if (workspace) await herdrRpc("workspace.close", { workspace_id: workspace });
 }

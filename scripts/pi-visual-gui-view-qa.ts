@@ -90,7 +90,8 @@ const near = (a: readonly number[] | null, b: readonly number[]) => !!a && a.eve
 let workspaceId: string | undefined;
 let failurePage: Page | undefined;
 const stops: (() => void)[] = [];
-const real = { start: SshConnection.prototype.start, run: SshConnection.prototype.run, close: SshConnection.prototype.close, forward: SshConnection.prototype.forward };
+// the prototype's own methods, put back as they were (never called off it)
+const real = Object.getOwnPropertyDescriptors(SshConnection.prototype);
 const previousSwitch = process.env["HERDR_PI_GUACD_ENABLED"];
 
 try {
@@ -126,11 +127,11 @@ try {
   const bridgeToken = "c".repeat(64);
   const bridge = createServer({ port: 0, hostname: "127.0.0.1", token: bridgeToken, machines: false, stateDir: join(root, "bridge"), tailscaleOwner: null,
     piVisual: visual(remoteGuacd.port, paneId, [viewer("W1", 3391, 5101, "remote-secret")]) });
-  stops.push(() => bridge.stop());
+  stops.push(() => { void bridge.stop(); });
   // this PC: the same pane, session and worker names, its own viewers and guacd
   const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "local"), tailscaleOwner: null,
     piVisual: visual(localGuacd.port, paneId, [viewer("W1", 3391, 4101, "local-secret-w1"), viewer("W2", 3392, 4102, "local-secret-w2")]) });
-  stops.push(() => server.stop());
+  stops.push(() => { void server.stop(); });
 
   // SSH to the remote PC: a fake host whose forward is a TCP proxy to the bridge above
   const descriptor = { pid: process.pid, port: bridge.port, token: bridgeToken, socket_path: socketPath(), managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION };
@@ -153,7 +154,7 @@ try {
     return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
   };
   const base = `http://127.0.0.1:${server.port}`;
-  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...init.headers } });
+  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...Object.fromEntries(new Headers(init.headers).entries()) } });
   const job = await (await api("/api/machines/setup", { method: "POST", body: JSON.stringify({ destination: "fixture-remote-pc", name: "Fixture remote PC" }) })).json() as { machine_id: string };
   const remoteId = job.machine_id;
   let remote: Machine | undefined;
@@ -302,7 +303,7 @@ try {
   throw error;
 } finally {
   for (const stop of stops) { try { stop(); } catch { /* already gone */ } }
-  Object.assign(SshConnection.prototype, real);
+  Object.defineProperties(SshConnection.prototype, { start: real.start!, run: real.run!, close: real.close!, forward: real.forward! });
   if (previousSwitch === undefined) delete process.env["HERDR_PI_GUACD_ENABLED"]; else process.env["HERDR_PI_GUACD_ENABLED"] = previousSwitch;
   if (workspaceId) await workspaceClose(workspaceId).catch(() => {});
   if (!process.env["QA_SHOTS"]) rmSync(root, { recursive: true, force: true });
