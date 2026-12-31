@@ -27,6 +27,7 @@ import { appContext } from "./app-context.ts";
 import { ensureBuiltClient } from "./built-client.ts";
 import { chromePath } from "./chrome-path.ts";
 import { refuseOwnHerdr, runOnOwnHerdr } from "./own-herdr.ts";
+import { checkDesktopTab } from "./pi-visual-tab.ts";
 import { shownRow } from "./shown-rows.ts";
 
 const SESSION = "e".repeat(64);
@@ -224,6 +225,7 @@ async function check(root: string, distDir: string) {
       await click(); await page.keyboard.press("y");
       await until(() => key("121", "1") && key("121", "0") && g.inputs.some((row) => row[0] === "mouse" && row[3] === "1"), "the click and key reach guacd");
       await screenshot(shot);
+      await checkDesktopTab(screen, g.inputs);
       await page.keyboard.down("k");
       await until(() => key("107", "1"), "the desktop holds a key");
       await toggle.click();

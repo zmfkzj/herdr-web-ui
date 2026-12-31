@@ -13,6 +13,7 @@ import { PiVisualService, type PiPane } from "../apps/host/services/pi-visual/se
 import { DesktopTunnel, instruction, InstructionParser } from "../apps/host/services/pi-visual/guacamole.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
+import { checkDesktopTab } from "./pi-visual-tab.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-visual-browser-"));
 const outputs = process.env["QA_SHOTS"] || join(process.cwd(), "evidence", "pi-visual");
@@ -189,6 +190,7 @@ try {
       await screen.click({position:{x:60,y:40}});
       for(let n=0;n<200&&!sent().some(p=>p[0]==="mouse"&&p[3]==="1");n++){await Bun.sleep(10);}
       assert.ok(sent().some(p=>p[0]==="mouse"&&p[3]==="1"),"a click reached the desktop");
+      await checkDesktopTab(screen, received);
       // Shift and the left button held while switching back: both are let go
       await screen.focus();await page.keyboard.down("Shift");await screen.hover({position:{x:70,y:30}});await page.mouse.down();
       for(let n=0;n<200&&!sent().some(p=>p[0]==="key"&&p[1]==="65505"&&p[2]==="1");n++){await Bun.sleep(10);}
@@ -224,7 +226,7 @@ try {
       await page.getByRole("button",{name:"Connect",exact:true}).click();
       await page.getByRole("application",{name:"Private desktop screen"}).waitFor();
       await page.waitForFunction(()=>Array.from(document.querySelectorAll(".pi-desktop-display canvas")).some(c=>(c as HTMLCanvasElement).width===640));
-      await page.getByRole("application",{name:"Private desktop screen"}).focus();
+      await checkDesktopTab(screen, received);
       await page.keyboard.press("a");
       await page.waitForFunction(async()=>{const rows=await (await fetch("/fixture/keys")).json() as string[][];return rows.some(p=>p[0]==="key"&&p[1]==="97"&&p[2]==="0");});
       assert.equal(received.filter(p=>p[0]==="key"&&p[1]==="97"&&p[2]==="1").length,1);
