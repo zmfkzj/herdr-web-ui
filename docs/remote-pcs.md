@@ -4,15 +4,26 @@
 
 ## Build for the other PC
 
-Use this fork's checkout with its locked Bun dependencies installed, a working Bun compiler and `tar`. For a native build, have Rust/Cargo and the dependencies in `crates/pty-sidecar/Cargo.lock` in your local Cargo cache. The PTY build uses `cargo build --offline --locked --release`. Otherwise provide a **local** executable you built for that target using `HERDR_BUNDLE_PTY_SIDECAR`.
+Use this fork's checkout with its locked Bun dependencies installed, a working Bun compiler, Rust/Cargo and `tar`. The PTY is built from this checkout with Cargo's `--offline --locked --release` flags, including when the target differs from this PC. The build never substitutes a released Ovis or PTY binary.
+
+For example, on Linux x64, prepare the build tools **once** for both ARM64 targets:
 
 ```sh
-# From this fork, on the server that will connect over SSH:
-bun run build:remote linux-x64
-
-# Example: building for an ARM Linux PC on a different host
-HERDR_BUNDLE_PTY_SIDECAR=/absolute/path/to/arm64/ovis-pty-sidecar bun run build:remote linux-arm64
+rustup target add aarch64-unknown-linux-musl aarch64-apple-darwin
+cargo fetch --locked --manifest-path crates/pty-sidecar/Cargo.toml
+# Only for macOS from a non-Mac. Skip this if cargo-zigbuild and Zig are already on PATH.
+uv tool run --from cargo-zigbuild==0.25.1 --with ziglang==0.14.1 cargo-zigbuild zigbuild --help
 ```
+
+Then build the desired bundles, one at a time:
+
+```sh
+bun run build:remote linux-x64
+bun run build:remote linux-arm64
+bun run build:remote darwin-arm64
+```
+
+Linux cross-builds use Rust's `rust-lld` with the static musl target. A Mac uses its own linker for both Mac architectures. On Linux the macOS build uses `cargo zigbuild` or the cached `uv` tools above in offline mode. Rust may warn that `xcrun` is missing on Linux; Zig provides the macOS library stubs. An explicit Cargo target linker (for example `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER`) takes precedence. To supply your own local PTY instead, set `HERDR_BUNDLE_PTY_SIDECAR` to its path. The server and PTY are both checked for the destination architecture; only native builds run them on the build host.
 
 On a **Linux x64 build host** targeting `linux-x64`, the optional `ovis-agy-reader` helper pages through large Antigravity histories. It needs a C compiler, `sqlite3.h` and the static `libsqlite3.a`. On Debian/Ubuntu, install `build-essential` and `libsqlite3-dev` **on the build host**, then rebuild. The `sqlite3` command or runtime library alone is not enough. Without these files the bundle still works, but Antigravity uses the snapshot reader with its size limit. The remote PC needs no SQLite development package.
 

@@ -11,8 +11,8 @@ const root = resolve(import.meta.dir, "..");
 const host = `${process.platform}-${process.arch}`;
 const usage = `Usage: bun run build:remote [${FORK_PLATFORMS.join("|")}]`;
 
-async function run(args: string[]): Promise<void> {
-  const child = Bun.spawn(args, { cwd: root, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+async function run(args: string[], extraEnv: Record<string, string> = {}): Promise<void> {
+  const child = Bun.spawn(args, { cwd: root, env: { ...process.env, ...extraEnv }, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
   if (await child.exited !== 0) throw new Error(`${args[0]} failed (exit ${child.exitCode})`);
 }
 
@@ -21,19 +21,50 @@ export function checkArchitecture(binary: string, platform: ForkPlatform): void 
   if (!architectures(binary).includes(expected)) throw new Error(`${binary} has no ${expected} code for ${platform}`);
 }
 
-/** Build locally or take an explicitly named local build. Never call the release-asset installer. */
-export async function localPty(platform: ForkPlatform, target: string, named: string | undefined): Promise<string> {
-  if (!named) {
-    if (host !== platform) throw new Error(`For ${platform}, set HERDR_BUNDLE_PTY_SIDECAR to your local ovis-pty-sidecar built for that target, or build on that platform.`);
-    try {
-      await run(["cargo", "build", "--offline", "--release", "--locked", "--manifest-path", "crates/pty-sidecar/Cargo.toml", "--target-dir", target]);
-    } catch (cause) {
-      throw new Error(`Cannot build the ${platform} PTY offline. Prepare Cargo's locked dependencies or set HERDR_BUNDLE_PTY_SIDECAR to your own local build.`, { cause });
+const rustTargets: Record<ForkPlatform, string> = {
+  "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl",
+  "darwin-x64": "x86_64-apple-darwin", "darwin-arm64": "aarch64-apple-darwin",
+};
+
+/** No rustup installs or release downloads during a build. The target's linker can also be supplied by the caller. */
+export function ptyBuild(platform: ForkPlatform, targetDir: string, buildingOn: string, env: Record<string, string | undefined>, hasZigbuild: boolean) {
+  const triple = buildingOn === platform ? undefined : rustTargets[platform];
+  const linker = triple && `CARGO_TARGET_${triple.toUpperCase().replaceAll("-", "_")}_LINKER`;
+  const extraEnv: Record<string, string> = {};
+  let command = ["cargo", "build"];
+  let hint = triple ? ` Install the Rust target with 'rustup target add ${triple}'.` : "";
+  if (linker && !env[linker]) {
+    if (platform.startsWith("linux-")) {
+      // The Rust musl targets include their own libc; the host's cc would link for the wrong CPU.
+      extraEnv[linker] = "rust-lld";
+    } else if (!buildingOn.startsWith("darwin-")) {
+      // On macOS itself the Apple linker can emit both architectures. Elsewhere Zig supplies the Darwin stubs.
+      command = hasZigbuild ? ["cargo", "zigbuild"]
+        : ["uv", "tool", "run", "--offline", "--from", "cargo-zigbuild==0.25.1", "--with", "ziglang==0.14.1", "cargo-zigbuild", "zigbuild"];
+      hint += " Install cargo-zigbuild and Zig or prepare the uv cache (docs/remote-pcs.md).";
     }
   }
-  const binary = named ? resolve(named) : join(target, "release", "ovis-pty-sidecar");
-  checkArchitecture(binary, platform);
-  return binary;
+  const args = [...command, "--offline", "--release", "--locked", "--manifest-path", "crates/pty-sidecar/Cargo.toml", "--target-dir", targetDir];
+  if (triple) args.push("--target", triple);
+  return { args, extraEnv, hint, binary: join(targetDir, triple ?? "", "release", "ovis-pty-sidecar") };
+}
+
+/** Build locally or take an explicitly named local build. Never call the release-asset installer. */
+export async function localPty(platform: ForkPlatform, targetDir: string, named: string | undefined): Promise<string> {
+  if (named) {
+    const binary = resolve(named);
+    checkArchitecture(binary, platform);
+    return binary;
+  }
+  const plan = ptyBuild(platform, targetDir, host, process.env, !!Bun.which("cargo-zigbuild"));
+  try {
+    if (plan.args.includes("zigbuild")) console.log(`Linking the ${platform} PTY with Zig, not Xcode. Rust's xcrun lookup can be skipped on this host.`);
+    await run(plan.args, plan.extraEnv);
+    checkArchitecture(plan.binary, platform);
+    return plan.binary;
+  } catch (cause) {
+    throw new Error(`Cannot build the ${platform} PTY offline.${plan.hint} Prepare Cargo's locked dependencies or set HERDR_BUNDLE_PTY_SIDECAR to your own local build.`, { cause });
+  }
 }
 
 async function build(args: string[]): Promise<void> {
@@ -57,6 +88,8 @@ async function build(args: string[]): Promise<void> {
       if (!runsHere(pty)) throw new Error(`${pty} does not run as the Rust PTY host`);
       await run([pty, "1", "1", "/bin/sh", "-c", ":"]);
       await run([server, "serve", "--help"]);
+    } else {
+      console.log(`${platform}: verified server and PTY architectures. The installer tests both on the destination before activation.`);
     }
     const file = forkArchive(platform), archive = join(scratch, file), manifest = forkManifest(platform);
     await run(["tar", "-czf", archive, "-C", dir, "."]);
