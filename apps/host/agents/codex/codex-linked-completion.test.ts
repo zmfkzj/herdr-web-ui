@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { footedShortTranscript, footedTailTranscript } from "./codex-footed.ts";
+import { footedAnswerMatches, footedShortTranscript, footedTailTranscript } from "./codex-footed.ts";
 import type { Candidate } from "./codex-screen-match.ts";
 import { tipStripped } from "./tip/codex-tip.ts";
 import { matchCodexTranscript } from "./codex.ts";
@@ -195,6 +195,21 @@ test("keeps an exact reply unbound while a same-prompt conversation answered oth
   }
 });
 
+test("matches a sandbox link with the address Codex prints after its label", () => {
+  const label = "전체 정리 내역과 항목별 보존 사유";
+  const uri = "sandbox:/mnt/data/report.md";
+  const recorded = `[${label}](${uri})`;
+  expect(footedAnswerMatches(recorded, `${label} (${uri})`)).toBe(true);
+  expect(footedAnswerMatches(recorded, `${label} (sandbox:/mnt/data/other.md)`)).toBe(false);
+});
+
+test("keeps a parenthesized sandbox address single after a formatted label", () => {
+  const uri = "sandbox:/mnt/data/report.md";
+  const recorded = `**내역** (${uri})`;
+  expect(footedAnswerMatches(recorded, `내역 (${uri})`)).toBe(true);
+  expect(footedAnswerMatches(recorded, `내역 (${uri} (${uri}))`)).toBe(false);
+});
+
 test("matches an exact or rendered reply when its conversation is the only one asked the prompt shown", () => {
   const elsewhere = candidate("other", "The release notes list three fixes and one new setting for remote access.", "Summarize the release notes.");
   for (const [shown, recorded] of [[shownAs(spaced[0]), spaced[0]], [screen, answer]] as const) {
@@ -213,7 +228,10 @@ test("matches an exact reply while another conversation asked the prompt only be
   const later = { path: "other", text: [...turn("a", prompt, "The build cache was cleared and the dependencies were installed again."),
     ...turn("b", "Summarize the release notes.", notes)].join("\n") };
   for (const [shown, recorded] of [[shownAs(spaced[0]), spaced[0]], [screen, answer]] as const) {
-    expect(matchCodexTranscript(shown, [candidate("own", recorded), later], new Set(), new Map(), false, owners)).toBe("own");
+    const own = candidate("own", recorded);
+    for (const order of [[own, later], [later, own]]) {
+      expect(matchCodexTranscript(shown, order, new Set(), new Map(), false, owners)).toBe("own");
+    }
   }
   const literal = `${text} Read report for details.`;
   for (const said of [notes, `${text} Read [report][ref] for details.\n\n[ref]: https://example.com/a-long-reference-target-not-on-screen`]) {

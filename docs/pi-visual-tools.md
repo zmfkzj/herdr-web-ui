@@ -13,7 +13,7 @@ Keep your current installation available while trying the feature on another por
 ```sh
 git clone https://github.com/zmfkzj/herdr-web-ui.git
 cd herdr-web-ui
-git switch feat/pi-visual-tools
+git switch my-main
 bun install --frozen-lockfile
 bun run build
 PORT=7318 bun run server
@@ -214,8 +214,7 @@ Shift+Escape moves keyboard focus from the remote screen back to the controls.
   (`This device may only watch`) and loses the desktop at the next 3 s recheck, on this PC and
   through a connection server's relay alike. Device revocation still closes it at once.
 - **Lost answers.** A switch to input that is not confirmed within 5 s leaves the viewer view-only
-  with a message (a remote PC whose bridge predates the switch ignores it: install this server's
-  Pi visual bridge there). A switch to view-only that is not confirmed ends that viewer, so input
+  with a message. Check both PCs are on a compatible build. A switch to view-only that is not confirmed ends that viewer, so input
   stops in any case.
 
 Touch keyboard/IME forwarding is not implemented; keyboard/mouse control is
@@ -286,39 +285,30 @@ observe-only by default, without asking for the password pi-gui printed.
   ID with another Pi opens nothing). It then uses krdp's one-time password itself; the password
   never reaches the browser. Viewer discovery needs Linux (`/proc`); elsewhere the password form stays.
 
-## Remote PCs (SSH bridges)
+## Remote PCs (paired by SSH or address)
 
-Worker reads, image reviews and desktops of a remote PC go through this web server and that PC's
-existing SSH forward, with its bridge bearer. Remote guacd and krdp stay on that PC's loopback: the
-browser holds only this server's one-use, 30-second ticket, bound to its device, that PC and the
-current bridge connection; it never sees the bridge's bearer or ticket. A PC disconnect, a bridge
-reconnect, desktop viewing turned off, a device revoke or a normal close ends that PC's desktop
-relays only; terminals and chats of every PC keep working.
+Open the web app served by the connection server. Worker reads, image reviews and desktops
+use its pairing to the PC running Pi, directly or through the SSH forward. Nested PCs and
+watch-only devices cannot open these tools. Remote guacd and krdp stay on that PC's loopback.
+The browser holds only this server's one-use, 30-second ticket, bound to its device, that PC and
+the current connection. It never sees the PC's device credential or desktop ticket. Losing the
+connection, revoking the device or turning off viewing closes the desktop relay.
 
 **On the remote PC** (Linux; pi-gui's KRDP desktops need it): pi-gui with its `/gui doctor`
 prerequisites, and an H.264-capable guacd 1.6+ on `127.0.0.1:4822`, installed by you as for this
 PC (nothing installs or starts it for you). **On this web server:** `HERDR_PI_GUACD_ENABLED=1`, as for
 its own desktops; it also decides for every PC it relays to.
 
-1. **Bridge with the Pi visual routes.** Upstream and older bridges report no `pi_visual` in
-   `/api/bridge`; their panel says so and offers **Install Pi visual bridge** instead of controls
-   that cannot work. Build this branch's bundle on this web server first, for the remote PC's
-   platform: `bun run build:remote linux-x64` (or `linux-arm64`). It writes
-   `remote-bundles/manifest-linux-x64.json` and its archive beside the server, which the server then
-   installs instead of the published upstream release (see [Remote PCs](remote-pcs.md#building-and-distributing-runtimes)).
-   The install refuses a manifest without the `pi-visual` feature before anything is uploaded, and
-   reports a failure when the new bridge still lacks the routes.
-2. **Turn desktop viewing on for that PC.** It is off for every PC until its user turns it on:
-   **Turn on desktop viewing for this PC** in the worker panel or the desktop viewer (an
-   interactive device only). A managed bridge started without it restarts with
-   `HERDR_PI_GUACD_ENABLED=1` (herdr sessions keep running), and the choice is recorded only once
-   the new bridge reports it. It is kept for that PC and SSH target in `pi-desktop.json` in the state
-   directory, survives server restarts, reconnects and bridge updates (every bridge start says
-   `HERDR_PI_GUACD_ENABLED=1` or `=0` explicitly, never inheriting the SSH login's environment), and
-   is dropped when the PC is removed or its SSH target changes. A bridge managed elsewhere is never
-   restarted: start it with `HERDR_PI_GUACD_ENABLED=1` on that PC, then turn it on here.
-   **Turn off desktop viewing for this PC** stops relaying at once; the bridge keeps its startup
-   value until it next restarts.
+1. **Start this fork on both PCs.** The far PC now runs its own Ovis. Prepare the bundle on
+   the connection server with `bun run build:remote linux-x64` (or `linux-arm64`); see
+   [Remote PCs](remote-pcs.md) for the explicit first install and manual updates. Start the far
+   server with `HERDR_PI_GUACD_ENABLED=1` if it should share desktops. A missing capability
+   does not trigger an installer or fall back to a published release.
+2. **Turn desktop viewing on for that PC.** The connection server's owner must choose
+   **Turn on desktop viewing for this PC** in the worker panel or desktop viewer. This choice
+   authorizes that pairing and target in `pi-desktop.json`; it never restarts the far PC or
+   changes its settings. A changed destination, pairing or removal invalidates the choice.
+   **Turn off desktop viewing for this PC** stops relaying at once.
 3. Run `/gui view W1` in that PC's Pi pane, as on this PC.
 
 Protocol references:
@@ -380,14 +370,14 @@ No claims are made that arbitrary future private extension formats are stable.
 ```sh
 bun run typecheck
 bun run build
-bun test packages/protocol/pi-visual.test.ts apps/host/services/pi-visual/ apps/host/services/machines/machine-pi-visual-update.test.ts apps/web/src/lib/pi-visual/visual.test.ts
+bun test packages/protocol/pi-visual.test.ts apps/host/services/pi-visual/ apps/host/services/machines/machine-pi-visual-update.test.ts apps/web/client/pi-visual/visual.test.ts
 CHROME_PATH=/path/to/chrome bun scripts/pi-visual-browser-qa.ts
 CHROME_PATH=/path/to/chrome bun run check run bun scripts/pi-visual-gui-view-qa.ts
 ```
 
 `pi-visual-gui-view-qa.ts` types `/gui view` into a real terminal of an isolated herdr pane and
-checks the painted desktop for this PC and for a remote PC reached through a fake SSH forward to a
-second server; its Pi, krdp and guacd are stand-ins. Real KRDP over a real SSH host, and H.264
+checks the painted desktop for this PC and a second server paired by loopback address;
+its Pi, krdp and guacd are stand-ins. Real KRDP over a real SSH host, and H.264
 decoding by a real guacd, are not covered by these checks.
 
 The tests cover original-Pi record shapes, persisted branches, foreign-session

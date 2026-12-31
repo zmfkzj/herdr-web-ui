@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_PORT } from "../../packages/protocol/protocol.ts";
 import { defaultStateDir } from "../host/platform/update-state.ts";
+import { adoptLegacyEnv } from "../host/platform/legacy-env.ts";
 
 /** Tried in order after the default: far apart, so one reserved range cannot hold them all. */
 export const FALLBACK_PORTS = [17317, 27317, 37317, 47317];
@@ -28,6 +29,16 @@ export function appOrigin(env: Readonly<Record<string, string | undefined>>, hom
   const config = env["XDG_CONFIG_HOME"] || join(home, ".config");
   const host = env["HOST"] ?? "127.0.0.1";
   return originOf(host === "::1" ? "[::1]" : host, settledPort({ ...env, XDG_CONFIG_HOME: config }));
+}
+
+/**
+ * Where the Ovis a command belongs to answers, found as `ovis status` finds it: the address its settings name
+ * (appOrigin), with the caller's old names as the server it started reads them.
+ */
+export function commandServer(caller: Readonly<Record<string, string | undefined>>, settings: () => Readonly<Record<string, string | undefined>>, home: string): string {
+  const named: Record<string, string | undefined> = { ...caller };
+  adoptLegacyEnv(named);
+  return appOrigin({ ...named, ...settings() }, home);
 }
 
 /** A port inside a range Windows reserves (Hyper-V, WSL2, Docker) fails although nothing listens on it. */

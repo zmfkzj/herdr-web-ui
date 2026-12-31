@@ -8,6 +8,7 @@ import { registerCatalogSource } from "../common/catalog-sources.ts";
 import type { CatalogSource } from "../common/catalog-sources.ts";
 import { defaultCodexHome, paneCodexProcess } from "./codex.ts";
 import { processEnviron } from "../../platform/process-env.ts";
+import { tripleAtLeast } from "../../platform/semver.ts";
 import { socketHandler } from "../../platform/socket-handler.ts";
 
 /**
@@ -20,7 +21,7 @@ import { socketHandler } from "../../platform/socket-handler.ts";
  * codex-rs at 83086188ae0614bd882818ff1aa23f3194962012: app-server-transport/src/transport/
  * unix_socket.rs, app-server/src/request_processors/catalog_processor.rs.
  */
-const MIN_VERSION = [0, 157, 0] as const;
+const MIN_VERSION = "0.157.0";
 const REQUEST_TIMEOUT_MS = 5_000;
 const CACHE_MS = 30_000;
 const FAILURE_MS = 10_000;
@@ -30,14 +31,9 @@ type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => value !== null && typeof value === "object" && !Array.isArray(value);
 
 /** The version in a `userAgent` such as `codex_cli_rs/0.163.0 (Linux ...)`. */
-function versionOf(userAgent: unknown): readonly number[] | null {
-  const match = typeof userAgent === "string" ? /\/(\d+)\.(\d+)\.(\d+)/.exec(userAgent) : null;
-  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
-}
-
-function atLeast(version: readonly number[], minimum: readonly number[]): boolean {
-  for (const [index, limit] of minimum.entries()) if (version[index]! !== limit) return version[index]! > limit;
-  return true;
+function versionOf(userAgent: unknown): string | null {
+  const match = typeof userAgent === "string" ? /\/(\d+\.\d+\.\d+)/.exec(userAgent) : null;
+  return match ? match[1]! : null;
 }
 
 const ORIGINS: Record<string, SlashCommand["origin"]> = { user: "user", repo: "project", system: "bundled", admin: "bundled" };
@@ -73,7 +69,7 @@ function skillRows(result: unknown): SlashCommand[] | null {
   return rows;
 }
 
-const CONTROL_SOCKET = "app-server-control.sock";
+export const CONTROL_SOCKET = "app-server-control.sock";
 
 /**
  * Where the control socket may be, as the pinned Codex makes it (unix_socket.rs, daemon_directory.rs):
@@ -81,7 +77,7 @@ const CONTROL_SOCKET = "app-server-control.sock";
  * <real /tmp>/codex-daemon-<euid>/<sha256 of the canonical advertised path>, in a directory that is
  * a user-owned 0700 directory. Anything else is not the daemon's and is never connected to.
  */
-async function controlSocketTarget(home: string, daemonRoot: () => Promise<string>): Promise<string> {
+export async function controlSocketTarget(home: string, daemonRoot?: () => string): Promise<string> {
   const euid = process.geteuid?.();
   if (euid === undefined) throw new Error("no effective user id");
   const control = join(home, "app-server-control");
@@ -95,7 +91,7 @@ async function controlSocketTarget(home: string, daemonRoot: () => Promise<strin
   }
   if (!entry.isSymbolicLink()) throw new Error("the control socket is not a socket");
   const target = resolve(realControl, await readlink(advertised));
-  const root = await daemonRoot();
+  const root = daemonRoot?.() ?? join(await realpath("/tmp"), `codex-daemon-${euid}`);
   if (target !== join(root, createHash("sha256").update(Buffer.from(advertised)).digest("hex"))) throw new Error("the control socket link leads elsewhere");
   const directory = await lstat(root);
   if (!directory.isDirectory() || directory.uid !== euid || (directory.mode & 0o777) !== 0o700) throw new Error("the daemon directory is not a private one");
@@ -284,7 +280,7 @@ export function createCodexDaemonSource(options: CodexDaemonOptions = {}): Codex
     connecting = (async () => {
       stopped(own);
       // never start one: only a socket that is already there, where Codex puts it, is used
-      const path = await controlSocketTarget(home(), async () => options.daemonRoot?.() ?? join(await realpath("/tmp"), `codex-daemon-${process.geteuid?.() ?? 0}`));
+      const path = await controlSocketTarget(home(), options.daemonRoot);
       stopped(own);
       const started = DaemonConnection.start(path, () => cache.clear(), () => { if (connection === started) connection = null; cache.clear(); });
       const terminate = (): void => started.close();
@@ -316,10 +312,10 @@ export function createCodexDaemonSource(options: CodexDaemonOptions = {}): Codex
         failConnection();
         return null;
       }
-      if (version === null || !atLeast(version, MIN_VERSION)) {
+      if (version === null || !tripleAtLeast(version, MIN_VERSION)) {
         disabledFor = opened.userAgent;
         failConnection();
-        once("version", `codex daemon skills are not used: its version (${opened.userAgent || "unknown"}) is not known to be ${MIN_VERSION.join(".")} or newer`);
+        once("version", `codex daemon skills are not used: its version (${opened.userAgent || "unknown"}) is not known to be ${MIN_VERSION} or newer`);
         return null;
       }
       const rows = skillRows(await opened.request("skills/list", { cwds: [cwd] }));

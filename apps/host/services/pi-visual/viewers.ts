@@ -7,6 +7,9 @@ import { paneProcessInfo } from "../../herdr/client.ts";
 import type { PiDesktopState, PiGuiViewer } from "../../../../packages/protocol/pi-visual.ts";
 import { instruction, InstructionParser } from "./guacamole.ts";
 
+/** The loopback RDP account set by pi-gui, independent of this computer's login. */
+const KRDP_USERNAME = "pi";
+
 /**
  * The pi-gui viewers (`/gui view <name>`) one Pi process runs, read on the PC that runs it.
  *
@@ -150,7 +153,7 @@ function verify(system: ViewerSystem, line: { piPid: number; worker: string; krd
   if (krdpStart === undefined || piStart === undefined || krdpStart > line.startedAt + 5_000 || krdpStart < line.startedAt - 120_000 || piStart > krdpStart + 1_000) return undefined;
   const args = system.cmdline(line.krdpPid);
   if (!args) return undefined;
-  if (argument(args, "address") !== "127.0.0.1" || argument(args, "port") !== String(line.port) || argument(args, "username") !== "pi") return undefined;
+  if (argument(args, "address") !== "127.0.0.1" || argument(args, "port") !== String(line.port) || argument(args, "username") !== KRDP_USERNAME) return undefined;
   const password = argument(args, "password"), certificate = argument(args, "certificate");
   if (!password || password.length > 256 || /[\r\n\0]/.test(password) || !certificate || !isAbsolute(certificate)) return undefined;
   const env = system.environ(line.krdpPid);

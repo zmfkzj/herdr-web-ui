@@ -1,6 +1,8 @@
 /** A Codex screen read against rollouts: the parts of it, its footer, and what a conversation said. */
+import { remember } from "../../platform/remember.ts";
 import { parseMarkdown, shownText, type InlineNode } from "../../../../packages/protocol/markdown.ts";
 import type { ConversationPart, ConversationTurn } from "../../../../packages/protocol/protocol.ts";
+import { codexUsageNotice } from "../common/start-screen.ts";
 import { FOOTER, MODEL_ROW } from "./codex-steering.ts";
 import { withoutMemoryCitations, parseCodexTranscript } from "./codex-transcript-parser.ts";
 
@@ -113,6 +115,7 @@ function codexShownText(nodes: InlineNode[], hiddenTargets?: ReadonlySet<string>
       if (label?.trim() && (hiddenTargets === "web"
         ? node.type === "link" && label !== target && /^https?:\/\//i.test(target)
         : node.type === "file" && hiddenTargets?.has(target))) return { type: "text", value: label };
+      if (label === target && node.type === "file" && /^sandbox:/i.test(target)) return node;
       if (label === target) return { type: "text", value: `${label} (${target})` };
     }
     if (node.type === "strong" || node.type === "em" || node.type === "del") return { ...node, children: node.children.map(rendered) };
@@ -124,10 +127,8 @@ function codexShownText(nodes: InlineNode[], hiddenTargets?: ReadonlySet<string>
 export function completedAnswerMatches(answer: string, screen: string, hiddenTargets?: ReadonlySet<string> | "web", clipped = false): boolean {
   if (!clipped && completedRowsMatch(answer, screen)) return true;
   const words: string[] = [];
-  const starts = new Set<number>();
   let table = false;
   for (const block of parseMarkdown(answer)) {
-    if (clipped) starts.add(words.length);
     if (block.type === "heading" && hiddenTargets === "web") {
       const text = codexShownText(block.content, hiddenTargets);
       if (text === null) return false;
@@ -158,24 +159,25 @@ export function completedAnswerMatches(answer: string, screen: string, hiddenTar
   }
   const shown = table ? screen.split("\n").filter((line) => !/^[ \t─━]+$/.test(line)).join("\n") : screen;
   if (!clipped) return completedRowsMatch(words.join(" "), shown);
-  // A soft wrap can split a word. Count non-space characters to locate the first visible
-  // block, then check every row including its punctuation and interior spaces.
-  let left = shown.replace(/\s/g, "").length;
-  for (let at = words.length - 1; at > 0 && left > 0; at--) {
-    left -= words[at]!.replace(/\s/g, "").length;
-    if (left === 0 && starts.has(at)) return completedRowsMatch(words.slice(at).join(" "), shown);
-  }
-  return false;
+  // The first visible row can be any row of the answer, and a soft wrap can split a word. Count non-space characters to
+  // find where that row begins, then check every row including its punctuation and interior spaces.
+  const whole = words.join(" ");
+  let at = whole.length;
+  for (let left = shown.replace(/\s/g, "").length; at > 0 && left > 0;) if (!/\s/.test(whole[--at]!)) left--;
+  return at > 0 && completedRowsMatch(whole.slice(at), shown);
 }
 
 // Codex wraps notices at the pane width, including in the middle of a word. Match only the complete notice.
-const CODEX_LIMIT_NOTICE_COMPACT = /^⚠weeklylimit:(?:100|\d{1,2})%left(?:·resetsat(?:1[0-2]|[1-9]):[0-5]\d[AP]Mon\d{1,2}[A-Z][a-z]{2})?·\/status$/;
-const CODEX_LIMIT_HEADS_UP_COMPACT = /^⚠Headsup,youhavelessthan(?:100|\d{1,2})%ofyourweeklylimitleft\.Run\/statusforabreakdown\.$/;
-
 function noticeStart(rows: readonly { line: string }[], end: number, kind: "limit" | "heads-up"): number {
-  for (let start = end; start >= Math.max(0, end - 4); start--) {
-    const joined = rows.slice(start, end + 1).map(({ line }) => line.trim()).join("").replace(/\s/g, "");
-    if (kind === "limit" ? CODEX_LIMIT_NOTICE_COMPACT.test(joined) : CODEX_LIMIT_HEADS_UP_COMPACT.test(joined)) return start;
+  // The longest notice is the 100% secondary usage warning with its /status hint, 82 non-space characters.
+  let remaining = 82;
+  for (let start = end; start >= 0; start--) {
+    const compact = rows[start]!.line.replace(/\s/gu, "");
+    remaining -= compact.length;
+    if (remaining < 0) break;
+    if (!compact.startsWith("⚠")) continue;
+    if (codexUsageNotice(rows.slice(start, end + 1).map((row) => row.line)) === kind) return start;
+    break;
   }
   return end + 1;
 }
@@ -412,9 +414,7 @@ export function stampOf(candidate: { path: string; text: string }): string {
 function factsOf(candidate: { path: string; text: string }): ReadFacts {
   const stamp = stampOf(candidate);
   const facts = readFacts.get(stamp) ?? { said: new Map<string, boolean>() };
-  readFacts.delete(stamp);
-  readFacts.set(stamp, facts);
-  if (readFacts.size > 128) readFacts.delete(readFacts.keys().next().value!);
+  remember(readFacts, stamp, facts, 128);
   return facts;
 }
 
@@ -460,9 +460,7 @@ const saidInLeads = new Map<string, boolean>();
 export function saidInLead(lead: string, letters: string, bare: string, words: readonly string[] | null): boolean {
   const asked = `${lead.length}:${Bun.hash(lead)}\0${letters}\0${bare}\0${words === null ? "" : words.join(" ")}`;
   const known = saidInLeads.get(asked) ?? saidAnywhere(lead, letters, bare, words);
-  saidInLeads.delete(asked);
-  saidInLeads.set(asked, known);
-  if (saidInLeads.size > 256) saidInLeads.delete(saidInLeads.keys().next().value!);
+  remember(saidInLeads, asked, known, 256);
   return known;
 }
 

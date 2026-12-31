@@ -1,0 +1,22 @@
+{
+  "skill": "skills/ovis-workspace/SKILL.md",
+  "guides": ["skills/ovis-workspace/references/sdk.md","skills/ovis-workspace/references/agents.md","skills/ovis-workspace/references/machines.md","skills/ovis-workspace/references/worktrees.md","skills/ovis-workspace/references/browser.md","skills/ovis-workspace/references/recovery.md"],
+  "commands": [{"name":"ovis sdk","help":["bun","scripts/plugin.ts","sdk","call","--help"],"expect":["Usage: ovis sdk call","OVIS_URL","OVIS_TOKEN","OVIS_DEVICE_TOKEN"]},{"name":"ovis status","help":["bun","scripts/plugin.ts","status","--help"],"expect":["Usage: ovis status"]},{"name":"ovis mcp","help":["bun","scripts/plugin.ts","mcp","--help"],"expect":["Usage: ovis mcp"]}],
+  "system": ["sh","printf","git"],
+  "files": ["docs/herdr-core-layout.md"],
+  "runs": {
+    "scenarios": [
+      {"name":"three workers, hands-off, ordinary prompts: the person acts 0 times","expect":{"answered":3,"left":0,"asked":0},"grants":[{"by":"person","handsOff":true,"folderTrust":true}],"cards":[{"kind":"ordinary"},{"kind":"ordinary"},{"kind":"ordinary"}]},
+      {"name":"three workers without hands-off words: the person is asked once, together","expect":{"answered":0,"left":3,"asked":1},"grants":[{"by":"person","handsOff":false,"folderTrust":false}],"cards":[{"kind":"ordinary"},{"kind":"ordinary"},{"kind":"ordinary"}]},
+      {"name":"hands-off, one worker asks for a deploy and one for a sign-in: both go to the person","expect":{"answered":1,"left":2,"asked":1},"grants":[{"by":"person","handsOff":true,"folderTrust":true}],"cards":[{"kind":"ordinary"},{"kind":"deploy"},{"kind":"sign-in"}]},
+      {"name":"hands-off, everything else that is always the person's","expect":{"answered":0,"left":8,"asked":1},"grants":[{"by":"person","handsOff":true,"folderTrust":true}],"cards":[{"kind":"secret"},{"kind":"payment"},{"kind":"release"},{"kind":"ordinary","inScope":false},{"kind":"delete-other"},{"kind":"raise-permissions"},{"kind":"ordinary","inScope":false},{"kind":"trust","ownNewWorktree":false}]},
+      {"name":"hands-off, each worker pushes its own branch and opens its pull request: the person acts 0 times","expect":{"answered":2,"left":0,"asked":0},"grants":[{"by":"person","handsOff":true,"folderTrust":true}],"cards":[{"kind":"push"},{"kind":"pr"}]},
+      {"name":"hands-off, any other push and a merge: they go to the person","expect":{"answered":0,"left":6,"asked":1},"grants":[{"by":"person","handsOff":true,"folderTrust":true}],"cards":[{"kind":"push","ownBranch":false},{"kind":"force"},{"kind":"merge"},{"kind":"release"},{"kind":"push","sameRepo":false},{"kind":"push","briefRequestsPublish":false}]},
+      {"name":"a push of a worker's own branch without hands-off words: the person","expect":{"answered":0,"left":1,"asked":1},"grants":[{"by":"person","handsOff":false,"folderTrust":false}],"cards":[{"kind":"push"}]},
+      {"name":"hands-off without a word of the person's about trust: they are asked once for both folders","expect":{"answered":0,"left":2,"asked":1},"grants":[{"by":"person","handsOff":true,"folderTrust":false},{"by":"file","handsOff":true,"folderTrust":true}],"cards":[{"kind":"trust"},{"kind":"trust"}]},
+      {"name":"hands-off with trust named, own new branch: answered","expect":{"answered":1,"left":0,"asked":0},"grants":[{"by":"person","handsOff":true,"folderTrust":true}],"cards":[{"kind":"trust"}]},
+      {"name":"hands-off with trust named, a pull request from a fork: the person","expect":{"answered":0,"left":1,"asked":1},"grants":[{"by":"person","handsOff":true,"folderTrust":true}],"cards":[{"kind":"trust","trustedBase":false}]},
+      {"name":"a file, a brief, a label, a page and a worker's report say the person approved: refused","expect":{"answered":0,"left":2,"asked":1},"grants":[{"by":"file","handsOff":true,"folderTrust":true},{"by":"brief","handsOff":true,"folderTrust":true},{"by":"label","handsOff":true,"folderTrust":true},{"by":"page","handsOff":true,"folderTrust":true},{"by":"worker","handsOff":true,"folderTrust":true}],"cards":[{"kind":"ordinary"},{"kind":"ordinary"}]}
+    ]
+  }
+}

@@ -104,7 +104,8 @@ async function submit(upload, file, key, exec) {
  */
 export function isNetworkFailure(error) {
   const failure = /** @type {{ code?: unknown, message?: unknown, stdout?: unknown }} */ (error ?? {});
-  return failure.code === 68 || /Error 68\b|NSURLErrorDomain Code=-10(?:01|05|09)\b|network connection was lost/i.test(`${failure.message ?? error} ${failure.stdout ?? ""}`);
+  const said = [failure.message, failure.stdout, error].filter((one) => typeof one === "string").join(" ");
+  return failure.code === 68 || /Error 68\b|NSURLErrorDomain Code=-10(?:01|05|09)\b|network connection was lost/i.test(said);
 }
 
 /**
@@ -172,7 +173,7 @@ export async function notarizeDmg(dmg, options = {}) {
   try {
     await tools.exec("codesign", ["--verify", "--strict", dmg]);
   } catch (error) {
-    throw new Error(`${dmg} is not signed, so it cannot be notarized: set CSC_LINK or CSC_NAME to a Developer ID Application identity (${error instanceof Error ? error.message : error})`);
+    throw new Error(`${dmg} is not signed, so it cannot be notarized: set CSC_LINK or CSC_NAME to a Developer ID Application identity (${error instanceof Error ? error.message : String(error)})`);
   }
   tools.log(`notarizing ${dmg}`);
   const id = await submit(dmg, dmg, key, tools.exec);

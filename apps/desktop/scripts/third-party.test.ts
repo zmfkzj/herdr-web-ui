@@ -25,7 +25,7 @@ plant("node_modules/closed", { "package.json": manifest("closed", "2.0.0", "UNLI
 async function bundle(...lines: string[]): Promise<Metafile> {
   plant("apps/desktop/src", { "main.ts": lines.join("\n") });
   const built = await Bun.build({ entrypoints: [join(root, "apps/desktop/src/main.ts")], target: "node", format: "cjs", metafile: true });
-  if (!built.success || !built.metafile) throw new Error(`the test bundle did not build: ${built.logs.join("\n")}`);
+  if (!built.success || !built.metafile) throw new Error(`the test bundle did not build: ${built.logs.map(({ message }) => message).join("\n")}`);
   return built.metafile as Metafile;
 }
 

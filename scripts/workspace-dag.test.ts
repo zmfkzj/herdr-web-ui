@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript-api";
+import * as ts from "typescript/ast";
 import { fail, importClosure, isTestCode, read, repo, SOURCE_EXTENSIONS } from "./source-scan.ts";
+import { parseSourceFile } from "./ts-api.ts";
 import { scanWorkspaceFiles, workspaceImports, type WorkspaceImport } from "./workspace-imports.ts";
 
 /**
@@ -19,7 +20,7 @@ function hcSource(file: string): ts.SourceFile | undefined {
   const cached = hcTrees.get(file);
   if (cached) return cached;
   if (!existsSync(join(repo, file))) return undefined;
-  const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest);
+  const source = parseSourceFile(file, read(file));
   hcTrees.set(file, source);
   return source;
 }
@@ -37,7 +38,7 @@ function computedImports(file: string, source: ts.SourceFile): string[] {
         found.push(`${file}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}: an import with a computed name`);
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(source);
   return found;
@@ -63,7 +64,7 @@ describe("packages/hc", () => {
     const extensions = SOURCE_EXTENSIONS.map((ext) => ext.slice(1)).join(",");
     const sources = new Set([...hc, ...new Bun.Glob(`packages/hc/**/*.{${extensions}}`).scanSync({ cwd: repo })].filter((file) => !file.split("/").includes("node_modules") && (!isTestCode(file) || hc.has(file))));
     fail(hcLeaks(sources, hcSource),
-      `These files belong to packages/hc, which the terminal screen imports, so they may import only each other and protocol (packages/protocol/). For each line: move the function or type the hc file needs into an hc file and import it from there on both sides, or, when the whole file belongs to hc, add its row to ${ROWS}. A type-only import counts. Never import the server's own code from an hc file.`);
+      `These files belong to packages/hc, so they may import only each other and protocol (packages/protocol/). For each line: move the function or type the hc file needs into an hc file and import it from there on both sides, or, when the whole file belongs to hc, add its row to ${ROWS}. A type-only import counts. Never import the server's own code from an hc file.`);
   });
 
   it("finds a value, a type, a dynamic and every computed import that leave hc, keeps literal ones, and does not follow protocol", () => {
@@ -73,7 +74,7 @@ describe("packages/hc", () => {
       "packages/protocol/protocol.ts": 'import "../crypto/account-records.ts";',
     };
     const entries = new Set(["packages/hc/a.ts", "packages/hc/b.ts"]);
-    const trees = new Map([...entries].map((file) => [file, ts.createSourceFile(file, graph[file] ?? "", ts.ScriptTarget.Latest)]));
+    const trees = new Map([...entries].map((file) => [file, parseSourceFile(file, graph[file] ?? "")]));
     expect(hcLeaks(entries, (path) => trees.get(path))).toEqual([
       "packages/hc/a.ts:2: ../../apps/host/panes/conversation.ts (apps/host/panes/conversation.ts)",
       "packages/hc/a.ts:4: ../mux/relay-mux.ts (packages/mux/relay-mux.ts)",
@@ -106,7 +107,7 @@ interface Manifest { name: string; license?: unknown; dependencies?: Record<stri
 
 /**
  * The workspaces a manifest declares it may import. An app in `bundled` (workspace-dag.json) ships a bundle, so it lists
- * what it bundles among its devDependencies and electron-builder packs none of those folders; every other workspace
+ * what it bundles among its devDependencies; every other workspace
  * imports at run time, so only its dependencies count.
  */
 function declaredWorkspaces(dir: string, json: Manifest, bundled: readonly string[]): string[] {
@@ -183,7 +184,7 @@ async function realGraph(): Promise<Graph> {
     deps: declaredWorkspaces(dir, json, policy.bundled).map((dep) => dirOf.get(dep) ?? dep),
   }));
   // the files git keeps or would keep: a workspace's ignored build output (the phone shell's www/ and the pages copied
-  // into its native projects, the desktop bundle in out/) is no source of its own
+  // into its native projects) is no source of its own
   const git = Bun.spawnSync(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...dirs], { cwd: repo });
   if (git.exitCode !== 0) throw new Error(`git ls-files could not list the workspaces' files: ${git.stderr.toString()}`);
   const listed = git.stdout.toString().split("\0");
@@ -258,13 +259,22 @@ describe("the workspace graph", () => {
       // specifiers written out of literals, so the repository's own import rule does not read them as this file's imports
       const web = "../web", account = "@ovis/web/src/lib/account/service.ts", app = "@ovis/web/src/App.tsx", half = "../web/src/";
       const code = `import "${web}";\nimport "${account}";\nexport { App } from "${app}";\nexport const late = (name: string) => import("${half}" + name);\nimport "@other/pkg";\nimport type Service = require("${account}");\n`;
-      const source = ts.createSourceFile("apps/cli/main.ts", code, ts.ScriptTarget.Latest);
+      const source = parseSourceFile("apps/cli/main.ts", code);
       expect(workspaceImports("apps/cli/main.ts", source, new Map([["@ovis/web", "apps/web"]]))).toEqual([
         { file: "apps/cli/main.ts", line: 1, target: "apps/web" },
         { file: "apps/cli/main.ts", line: 2, target: "apps/web/src/lib/account/service.ts" },
         { file: "apps/cli/main.ts", line: 3, target: "apps/web/src/App.tsx" },
         { file: "apps/cli/main.ts", line: 4 },
         { file: "apps/cli/main.ts", line: 6, target: "apps/web/src/lib/account/service.ts" },
+      ]);
+    });
+
+    it("keeps prefiltering conservative when require uses unicode identifier escapes", () => {
+      const app = "../web/src/App.tsx";
+      const code = `requ\\u0069re("${app}");\n`;
+      const source = parseSourceFile("apps/cli/main.ts", code);
+      expect(workspaceImports("apps/cli/main.ts", source, new Map())).toEqual([
+        { file: "apps/cli/main.ts", line: 1, target: "apps/web/src/App.tsx" },
       ]);
     });
 
@@ -304,8 +314,8 @@ describe("the workspace graph", () => {
 
     it("counts a bundled app's devDependencies as what it imports, and no other workspace's", () => {
       const manifest = { name: "@ovis/x", dependencies: { "@ovis/crypto": "workspace:*", react: "^19" }, devDependencies: { "@ovis/protocol": "workspace:*", typescript: "^7" } };
-      expect(declaredWorkspaces("apps/desktop", manifest, ["apps/desktop"])).toEqual(["@ovis/crypto", "@ovis/protocol"]);
-      expect(declaredWorkspaces("packages/mux", manifest, ["apps/desktop"])).toEqual(["@ovis/crypto"]);
+      expect(declaredWorkspaces("apps/mobile", manifest, ["apps/mobile"])).toEqual(["@ovis/crypto", "@ovis/protocol"]);
+      expect(declaredWorkspaces("packages/mux", manifest, ["apps/mobile"])).toEqual(["@ovis/crypto"]);
     });
   });
 });

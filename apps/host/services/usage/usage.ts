@@ -15,7 +15,7 @@
  * MIN_REFRESH_MS. A provider that answered 429 is not asked again before it said to.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { STALE_MS } from "../../agents/claude/statusline.ts";
@@ -60,6 +60,8 @@ interface Entry {
   askedAt: number | null;
   /** pre-upgrade key (e.g. `grok:default` or `codex:<workspace>`) for a now place-keyed local-only credential */
   legacyKey?: string;
+  /** the sign-in says which person it is, so that a renewed token is told from another sign-in at the same place */
+  person?: boolean;
   /** opaque cross-source identity hash (email + Codex workspace) used to match duplicates in the same report */
   sameAccount?: string;
   gone?: true;
@@ -149,7 +151,7 @@ export class UsageService {
 
   /**
    * Synchronous snapshot of readings already held in memory, without discovering credentials or
-   * contacting any provider. Used by peer sync when a cold collection exceeds its fast-reply budget.
+   * contacting any provider.
    */
   cachedReport(): UsageReport {
     const now = this.ctx.now();
@@ -174,6 +176,45 @@ export class UsageService {
   skipAccounts(keys: () => ReadonlySet<string>, legacyExempt?: () => ReadonlySet<string>): void {
     this.skipped = keys;
     this.legacyExempt = legacyExempt ?? (() => new Set());
+  }
+
+  /**
+   * Whether the place an account is listed by (accountKey) still holds the sign-in it was read from, as its files say: no
+   * provider is asked. One that holds another, or none, by now is forgotten, so that the next report says how it is. True
+   * for an account listed by its own id, which names the same one wherever it is signed in. `justRead`: a report was made
+   * since it was last asked.
+   */
+  async stands(key: string, justRead = false): Promise<boolean> {
+    // a report that began before may still write down what it found then
+    while (this.pending) await this.pending.catch(() => undefined);
+    const [source, entry] = [...this.entries].find(([, held]) => held.usage?.key === key && key.startsWith(`${held.usage.id}@`)) ?? [];
+    const provider = this.providers.find(({ id }) => id === entry?.usage?.id);
+    if (source === undefined || !entry || !provider) return true;
+    // its CLI alone knows whose sign-in it holds (usage-antigravity.ts): the next report asks it again
+    if (provider.forget) { if (!justRead) this.invalidate(provider.id); return true; }
+    let found: Found[];
+    try { found = await provider.signIns(this.ctx); } catch { return true; }
+    const now = found.find((signIn) => `${provider.id}|${signIn.source}` === source);
+    // a locked keychain says nothing of another account (collect), and one that stays locked must not keep its row for good
+    if (now && "locked" in now) return true;
+    // the workspace stands beside the token in Codex's file, so that one token can be there for another one; and a token
+    // that was only renewed is told by who it is, as others sign in to the same workspace: where nothing says that, it is another one
+    const place = now ? legacyKeyOf(provider.id, now) : null;
+    if (now && holderOf(now) === entry.holder && (place === null || place === entry.legacyKey)) return true;
+    if (entry.person && now?.account?.person && now.account.label === entry.usage?.account && place === entry.legacyKey) return true;
+    this.searches.delete(provider.id);
+    this.entries.delete(source);
+    return false;
+  }
+
+  private readonly secret = randomBytes(32);
+  /**
+   * Whose sign-in was read last at the place of `key` (ProviderUsage.whose): the person and the workspace, or the token
+   * where nothing says which person it is; only this server can tell either from it. Undefined for an account listed by its own id.
+   */
+  whose(key: string): string | undefined {
+    const entry = [...this.entries.values()].find((held) => held.usage?.key === key && key.startsWith(`${held.usage.id}@`));
+    return entry && createHmac("sha256", this.secret).update(JSON.stringify([entry.person ? "person" : "token", entry.person ? entry.usage?.account : entry.holder, entry.legacyKey])).digest("hex").slice(0, 16);
   }
 
   /** Maps discovered place-keyed local-only keys (`grok@<hash>`, `codex@<hash>`, `opencode@<hash>`) to their legacy pre-upgrade keys. */
@@ -381,7 +422,12 @@ export class UsageService {
       }
       for (const key of named) this.dropped.delete(key);
     }
-    for (const [source, entry] of read) this.entries.set(source, entry);
+    read.forEach(([source, entry], i) => {
+      const signIn = found[i]!;
+      // what the CLI alone knows comes with its reading; a locked keychain leaves it as it was
+      entry.person = provider.forget ? entry.usage?.account != null : "locked" in signIn ? this.entries.get(source)?.person === true : signIn.account?.person === true;
+      this.entries.set(source, entry);
+    });
     const sources = read.map(([source]) => source);
     const timed = read.filter(([, entry]) => !this.isSkippedEntry(entry.usage, entry.legacyKey, this.lastSkipped, this.lastExempt));
     this.searches.set(provider.id, { readAt: now, nextAt: Math.min(now + FRESH_MS, ...timed.map(([, entry]) => entry.nextAt)), sources });
@@ -505,13 +551,18 @@ export class UsageService {
         id: provider.id, ...identity(reading.account), plan: reading.plan ?? signIn.plan ?? null, windows, ...extras(reading), problem: null, checked_at: new Date(now).toISOString(),
       }, wait);
     } catch (error) {
+      const settledAt = this.ctx.now();
       const wait = Math.max(RETRY_MS, error instanceof UsageHttpError ? error.retryAfterMs ?? FRESH_MS : 0);
-      if (error instanceof UsageHttpError && error.status === 429) this.backoffs.set(backoff, now + wait);
-      const refused = error instanceof UsageHttpError && error.status === 403 && (signIn.expiresAt === null || signIn.expiresAt > now);
-      if (refused && fallback) this.refusals.set(backoff, now + STALE_MS);
+      if (error instanceof UsageHttpError && error.status === 429) this.backoffs.set(backoff, settledAt + wait);
+      const refused = error instanceof UsageHttpError && error.status === 403 && (signIn.expiresAt === null || signIn.expiresAt > settledAt);
+      if (refused && fallback) this.refusals.set(backoff, settledAt + STALE_MS);
       if (fallback) return fromLocal(fallback);
       if (error instanceof UsageHttpError && (error.status === 401 || error.status === 403)) {
         // a 403 for a token that has not expired is a refusal, not an expiry: the status line can stand in
+        if (refused && provider.id === "claude") {
+          const retryWait = signIn.expiresAt === null ? RETRY_MS : Math.min(RETRY_MS, Math.max(0, signIn.expiresAt - now));
+          return keep("failed", signIn.plan ?? null, retryWait, offer());
+        }
         return keep("expired", signIn.plan ?? null, RETRY_MS, refused ? offer() : {});
       }
       if (error instanceof UsageHttpError && error.status === 429) return keep("rate_limited", signIn.plan ?? null, Math.min(wait, FRESH_MS), offer());
@@ -708,52 +759,83 @@ export async function homeSignIn(ctx: UsageContext, provider: "claude" | "codex"
   };
 }
 
-export interface UsageRequestPeerOptions {
-  readonly peerSync?: {
-    merge(
-      report: UsageReport,
-      options?: {
-        readonly refresh?: boolean;
-        readonly includeWindowPcs?: boolean | undefined;
-        readonly isEnabled?: (() => boolean) | undefined;
-        readonly excludedKeys?: (() => ReadonlySet<string> | null) | undefined;
-      },
-    ): Promise<UsageReport>;
-  } | undefined;
-  readonly includeWindowPcs?: boolean;
-  readonly isEnabled?: () => boolean;
-  readonly excludedKeys?: () => ReadonlySet<string> | null;
+export interface UsageRequestOptions {
   readonly onReport?: (report: UsageReport) => void;
 }
 
 export async function handleUsageRequest(
   request: Request,
   url: URL,
-  service: Pick<UsageService, "report"> & { reportWithStatus?(refresh?: boolean): Promise<{ readonly report: UsageReport; readonly removedReadable: boolean }> },
-  peer?: UsageRequestPeerOptions,
+  service: Pick<UsageService, "report">,
+  options?: UsageRequestOptions,
 ): Promise<Response> {
   if (request.method !== "GET") return jsonResponse({ error: { code: "method_not_allowed", message: "Use GET /api/usage" } }, 405, { allow: "GET" });
   const known = knownUsageProviders(url.searchParams);
-  const refresh = url.searchParams.get("refresh") === "1";
-  const fetched = service.reportWithStatus
-    ? await service.reportWithStatus(refresh)
-    : { report: await service.report(refresh), removedReadable: true };
-  peer?.onReport?.(fetched.report);
-  const enabledNow = peer?.isEnabled ? peer.isEnabled() : true;
-  const merged = peer?.peerSync && fetched.removedReadable && enabledNow
-    ? await peer.peerSync.merge(fetched.report, {
-      refresh,
-      includeWindowPcs: peer.includeWindowPcs,
-      isEnabled: peer.isEnabled,
-      excludedKeys: peer.excludedKeys,
-    })
-    : fetched.report;
-  const { providers, removed, ...report } = merged;
+  const fetched = await service.report(url.searchParams.get("refresh") === "1");
+  options?.onReport?.(fetched);
+  const { providers, removed, ...report } = fetched;
   const visibleRemoved = removed?.filter(({ id }) => known.has(id));
   return jsonResponse({
     ...report,
     providers: providers.filter(({ id }) => known.has(id)),
     ...(visibleRemoved?.length ? { removed: visibleRemoved } : {}),
+  } satisfies UsageReport, 200, { "cache-control": "no-store" });
+}
+
+export interface SharedUsageRequestOptions extends UsageRequestOptions {
+  readonly isEnabled: () => boolean;
+  readonly excludedKeys: () => ReadonlySet<string> | null;
+  readonly order?: () => readonly string[];
+}
+
+/**
+ * GET /api/usage/shared: read-only, consent-gated snapshot of this PC's visible plan limits for
+ * another connected PC that chose this PC as its usage source. Never reads credentials when Plan
+ * limits (`showUsage`) is off or when `usage-removed.json` cannot be read reliably; excludes hidden
+ * and removed accounts, applies this PC's saved account order, and strips local-only management fields.
+ */
+export async function handleSharedUsageRequest(
+  request: Request,
+  url: URL,
+  service: Pick<UsageService, "report"> & { reportWithStatus?(refresh?: boolean): Promise<{ readonly report: UsageReport; readonly removedReadable: boolean }> },
+  options: SharedUsageRequestOptions,
+): Promise<Response> {
+  if (request.method !== "GET") return jsonResponse({ error: { code: "method_not_allowed", message: "Use GET /api/usage/shared" } }, 405, { allow: "GET" });
+  if (!options.isEnabled()) {
+    return jsonResponse({ error: { code: "usage_disabled", message: "Plan limits are turned off on this PC." } }, 403, { "cache-control": "no-store" });
+  }
+  const excludedBefore = options.excludedKeys();
+  if (excludedBefore === null) {
+    return jsonResponse({ error: { code: "usage_unavailable", message: "Plan limits could not be read reliably on this PC." } }, 503, { "cache-control": "no-store" });
+  }
+  const known = knownUsageProviders(url.searchParams);
+  const refresh = url.searchParams.get("refresh") === "1";
+  const fetched = service.reportWithStatus
+    ? await service.reportWithStatus(refresh)
+    : { report: await service.report(refresh), removedReadable: true };
+  if (!options.isEnabled()) {
+    return jsonResponse({ error: { code: "usage_disabled", message: "Plan limits are turned off on this PC." } }, 403, { "cache-control": "no-store" });
+  }
+  const excludedAfter = options.excludedKeys();
+  if (!fetched.removedReadable || excludedAfter === null) {
+    return jsonResponse({ error: { code: "usage_unavailable", message: "Plan limits could not be read reliably on this PC." } }, 503, { "cache-control": "no-store" });
+  }
+  options.onReport?.(fetched.report);
+  const order = options.order?.() ?? [];
+  const rank = new Map(order.map((key, index) => [key, index]));
+  const providers = fetched.report.providers
+    .filter((account) => known.has(account.id) && !excludedAfter.has(account.key))
+    .map(({ statusline_offer: _offer, whose: _whose, ...account }): ProviderUsage => account)
+    .sort((a, b) => {
+      const left = rank.get(a.key);
+      const right = rank.get(b.key);
+      if (left !== undefined && right !== undefined) return left - right;
+      if (left !== undefined || right !== undefined) return left !== undefined ? -1 : 1;
+      return 0;
+    });
+  return jsonResponse({
+    ...(fetched.report.server_time !== undefined ? { server_time: fetched.report.server_time } : {}),
+    providers,
   } satisfies UsageReport, 200, { "cache-control": "no-store" });
 }
 

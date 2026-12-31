@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { OutputWindow, OUTPUT_HARD_BYTES, OUTPUT_HIGH_BYTES, OUTPUT_LOW_BYTES, OUTPUT_STALL_MS } from "../../apps/host/terminal/output-window.ts";
 import { HttpStream, MuxEngine, MuxStreamError, MUX_FLIGHT, MUX_RECEIVE_RESERVATION_BYTES, WsStream } from "./relay-mux-engine.ts";
-import type { MuxClock, MuxOptions, WsClose } from "./relay-mux-engine.ts";
+import { deferred, TestClock } from "../protocol/time.test-helpers.ts";
+import type { MuxOptions, WsClose } from "./relay-mux-engine.ts";
 import { decodeFrame, encodeFrame, FrameType, LIMITS_V1, MAX_LARGE_WS_MESSAGE_BYTES, MuxProtocolError, WS_CONTINUATION_CAPACITY, WS_START_CAPACITY } from "./relay-mux.ts";
 import type { HeaderList, MuxFrame } from "./relay-mux.ts";
 
@@ -10,12 +11,6 @@ const MiB = 1024 * KiB;
 const device = "0123456789abcdef";
 const U64_MAX = 0xffffffffffffffffn;
 
-function deferred<T>() {
-  let resolve = (_value: T): void => { throw new Error("Uninitialized barrier"); };
-  let reject = (_error: unknown): void => { throw new Error("Uninitialized barrier"); };
-  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("Missing test fixture");
   return value;
@@ -41,31 +36,6 @@ function open(id: number, kind: "http" | "ws" = "http", target = "/api/test"): U
     : frame({ type: FrameType.WS_OPEN, flags: 0, stream_id: id, payload: { device_id: device, target, headers: [], protocols: [] } });
 }
 
-class Clock implements MuxClock {
-  time = 0;
-  private next = 0;
-  readonly tasks = new Map<number, { at: number; callback: () => void }>();
-  now(): number { return this.time; }
-  setTimeout(callback: () => void, milliseconds: number): () => void {
-    const id = ++this.next;
-    this.tasks.set(id, { at: this.time + milliseconds, callback });
-    return () => { this.tasks.delete(id); };
-  }
-  advance(milliseconds: number): void {
-    const target = this.time + milliseconds;
-    let budget = 100_000;
-    for (;;) {
-      const next = [...this.tasks].filter(([, task]) => task.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
-      if (!next) break;
-      if (--budget === 0) throw new Error("Timer did not quiesce");
-      this.time = next[1].at;
-      this.tasks.delete(next[0]);
-      next[1].callback();
-    }
-    this.time = target;
-  }
-}
-
 interface Trace {
   readonly side: "client" | "server";
   readonly type: MuxFrame["type"];
@@ -84,7 +54,7 @@ const engines: MuxEngine[] = [];
 afterEach(() => { for (const engine of engines.splice(0)) engine.carrierLost(); });
 
 function pair(options: PairOptions = {}) {
-  const clock = new Clock();
+  const clock = new TestClock();
   const traces: Trace[] = [];
   const http: HttpStream[] = [];
   const ws: WsStream[] = [];
@@ -154,7 +124,7 @@ function pair(options: PairOptions = {}) {
 }
 
 function endpoint(role: "client" | "server" = "client", overrides: Partial<MuxOptions> = {}) {
-  const clock = new Clock();
+  const clock = new TestClock();
   const sent: MuxFrame[] = [];
   const closes: number[] = [];
   const errors: MuxProtocolError[] = [];
@@ -1078,16 +1048,42 @@ describe("credit and receipts", () => {
 });
 
 describe("scheduling and isolation", () => {
-  it("fairness", async () => {
+  it("the list over a socket gets a turn with the terminal but leaves its reserved space alone", async () => {
     const p = pair();
-    const terminal = await socket(p);
+    for (const path of ["/v1/events?others", "/pc/peer/v1/events"]) {
+      const { local, remote } = await socket(p, path);
+      for (const ws of [local, remote]) expect([ws.traffic, ws.terminal]).toEqual(["interactive", false]);
+    }
+  });
+
+  it("gives no priority to file, browser, lookalike or wrong-method requests", () => {
+    const { client } = pair();
+    for (const target of ["/ws-other", "/v1/panes/p/browser", "/v1/panes/p/terminal/more", "/pc/a/pc/b/v1/panes/p/terminal"]) {
+      const ws = client.openWs({ target, headers: [], protocols: [] });
+      expect([ws.traffic, ws.terminal]).toEqual(["bulk", false]);
+    }
+    for (const [method, target] of [["POST", "/v1/events"], ["GET", "/v1/events/more"], ["GET", "/pc/a/v1/files"], ["GET", "/v1/panes/p/terminal"]] as const) {
+      const stream = client.openHttp({ method, target, headers: [], body: "none" });
+      expect([stream.traffic, stream.terminal, stream.sse]).toEqual(["bulk", false, false]);
+    }
+  });
+
+  for (const [target, events] of [
+    ["/ws?machine_id=pc", "/api/machines/events?pc=1"],
+    ["/v1/panes/w1%3Ap1/terminal?viewer=a", "/v1/events?from=1"],
+    ["/pc/peer/v1/panes/w1%3Ap1/terminal", "/pc/peer/v1/events"],
+  ] as const) it(`fairness on ${target} and ${events}`, async () => {
+    const p = pair();
+    const terminal = await socket(p, target);
+    expect([terminal.local.terminal, terminal.remote.terminal]).toEqual([true, true]);
     terminal.local.onMessage = () => undefined;
-    const sse = p.client.openHttp({ method: "GET", target: "/api/machines/events?pc=1", headers: [], body: "none" });
+    const sse = p.client.openHttp({ method: "GET", target: events, headers: [], body: "none" });
     const bulk1 = p.client.openHttp({ method: "GET", target: "/download/one", headers: [], body: "none" });
     const bulk2 = p.client.openHttp({ method: "GET", target: "/download/two", headers: [], body: "none" });
     const upload = p.client.openHttp({ method: "POST", target: "/upload", headers: [], body: "stream" });
     await p.flush();
-    const eventSource = required(p.http.find((s) => s.request.target.startsWith("/api/machines/events")));
+    const eventSource = required(p.http.find((s) => s.request.target === events));
+    expect([sse.sse, eventSource.sse, sse.terminal, eventSource.terminal]).toEqual([true, true, false, false]);
     const file1 = required(p.http.find((s) => s.request.target === "/download/one"));
     const file2 = required(p.http.find((s) => s.request.target === "/download/two"));
     const uploadSink = required(p.http.find((s) => s.request.target === "/upload"));
@@ -1114,9 +1110,14 @@ describe("scheduling and isolation", () => {
     const scheduled = p.traces.slice(start).filter((f) => f.side === "server" && [FrameType.HTTP_DATA, FrameType.WS_DATA].some((type) => type === f.type));
     const interactiveIds = [terminal.remote.id, eventSource.id];
     const classes = scheduled.map((f) => interactiveIds.includes(f.id) ? "I" : "B");
-    const firstBulk = classes.indexOf("B");
-    const cycle = classes.slice(firstBulk, firstBulk + 30);
-    expect(cycle).toEqual(Array.from({ length: 30 }, (_, i) => i % 5 === 0 ? "B" : "I"));
+    const turns = scheduled.flatMap((_, i) => classes[i] === "B" ? [i] : []).slice(0, 6);
+    expect(turns.length).toBe(6);
+    for (let i = 1; i < turns.length; i++) {
+      const between = scheduled.slice(turns[i - 1]! + 1, turns[i]);
+      const wire = (frames: Trace[]): number => frames.reduce((total, f) => total + f.bytes + 24 + 12, 0);
+      expect(wire(between)).toBeGreaterThanOrEqual(64 * KiB);
+      expect(wire(between.slice(0, -1))).toBeLessThan(64 * KiB);
+    }
     const interactive = scheduled.filter((f) => interactiveIds.includes(f.id)).slice(0, 20);
     for (let i = 1; i < interactive.length; i++) expect(interactive[i]?.id).not.toBe(interactive[i - 1]?.id);
     const bulk = scheduled.filter((f) => !interactiveIds.includes(f.id)).slice(0, 10);
@@ -1125,8 +1126,61 @@ describe("scheduling and isolation", () => {
     expect(terminalAcks).toBe(128);
     console.log("fairness: terminal and SSE frames during saturated downloads");
     console.log(scheduled.slice(0, 35).map((f, i) => `${i}: stream=${f.id} ${interactiveIds.includes(f.id) ? f.id === terminal.remote.id ? "terminal" : "SSE" : "download"} bytes=${f.bytes}`).join("\n"));
-    console.log(`fairness: cycle=${cycle.join("")} interactive:bulk=4:1 peak_bulk_flight=${p.peaks.bulk}`);
+    console.log(`fairness: bulk turns at ${turns.join(",")} peak_bulk_flight=${p.peaks.bulk}`);
   });
+  it("small files are charged their actual wire size", async () => {
+    const p = pair();
+    const terminal = await socket(p);
+    const file = await socket(p, "/asset");
+    terminal.local.onMessage = file.local.onMessage = () => undefined;
+    const start = p.traces.length;
+    for (let i = 0; i < 512; i++) terminal.remote.send(new Uint8Array(256));
+    for (let i = 0; i < 14; i++) file.remote.send(new Uint8Array(768));
+    await p.flush();
+    const frames = p.traces.slice(start).filter(f => f.side === "server" && f.type === FrameType.WS_DATA);
+    const bulk = frames.flatMap((f, i) => f.id === file.remote.id ? [i] : []);
+    expect(bulk.length).toBe(14);
+    // Measure the service between successive bulk frames. Allow one terminal frame of rounding.
+    for (let i = 1; i < bulk.length; i++) {
+      const last = bulk[i - 1]!;
+      const target = 4 * (frames[last]!.bytes + 36);
+      const between = frames.slice(last + 1, bulk[i]);
+      const wire = between.reduce((sum, f) => sum + f.bytes + 36, 0);
+      expect(Math.abs(wire - target)).toBeLessThan(frames[0]!.bytes + 36);
+    }
+  });
+
+  it.each([1024, 4096])("saves room for a file while two terminals spend each receipt on %i-byte writes", async (size) => {
+    const p = pair();
+    const first = await socket(p, "/ws"), second = await socket(p, "/ws");
+    p.client.openHttp({ method: "GET", target: "/download", headers: [], body: "none" });
+    await p.flush();
+    const file = required(p.http[0]);
+    file.headers(200);
+    await p.flush();
+    p.hold.server = true;
+    for (let i = 0; i < 256 * KiB / size; i++) {
+      first.remote.send(new Uint8Array(size));
+      second.remote.send(new Uint8Array(size));
+    }
+    await p.flush();
+    const writing = outcome(file.write(new Uint8Array(WS_CONTINUATION_CAPACITY)));
+    await p.flush();
+    const moved = () => p.held.some(({ bytes }) => decodeFrame(bytes).type === FrameType.HTTP_DATA);
+    expect(moved()).toBe(false);
+    // Allow 64 KiB of interactive traffic and one full file frame.
+    for (let n = 0; n < 80 * KiB / size; n++) {
+      p.server.receive(receipt(p.server.stats.acknowledged + 1n));
+      await p.flush();
+    }
+    expect(moved()).toBe(true);
+    expect(first.remote.queuedBytes + second.remote.queuedBytes).toBeGreaterThan(0);
+    expect(p.peaks.ordinary).toBeLessThanOrEqual(MUX_FLIGHT.ordinary);
+    expect(p.peaks.bulk).toBeLessThanOrEqual(MUX_FLIGHT.bulk);
+    p.server.carrierLost();
+    await writing;
+  });
+
   it("bounds urgent bursts at eight while ordinary work is ready", async () => {
     const e = endpoint("server");
     e.engine.receive(open(1));
@@ -1328,7 +1382,7 @@ describe("limits and liveness", () => {
     expect(local.cancelled).toBe(true);
   });
   it("times out setup at ten seconds using only the injected clock", async () => {
-    const clock = new Clock();
+    const clock = new TestClock();
     const closed: number[] = [];
     const engine = new MuxEngine({ role: "server", clock, send: async () => undefined, close: (code) => { closed.push(code); }, outboundWireByteLength: (bytes) => bytes.length + 24, routingOverhead: 0, maxWireMessageBytes: 32 * KiB });
     engines.push(engine);
@@ -1583,49 +1637,68 @@ describe("carrier loss never resends", () => {
   });
 });
 
-describe("key proof setup (device-row-states T71, T72; S2-13 wire)", () => {
-  function unauthenticated() {
-    const clock = new Clock();
-    const seen = { client: [] as MuxFrame[], server: [] as MuxFrame[] };
-    const errors: MuxProtocolError[] = [];
-    let client!: MuxEngine;
-    let server!: MuxEngine;
-    const make = (role: "client" | "server") => new MuxEngine({
-      role, clock, send: async (bytes) => { (role === "client" ? server : client).receive(bytes); },
-      close: () => {}, onClose: (error) => { errors.push(error); },
-      outboundWireByteLength: (bytes) => bytes.length + 24, routingOverhead: 0, maxWireMessageBytes: 32 * KiB,
-      onSession: (frame) => { seen[role].push(frame); }, requestTimeoutMs: () => 0,
-    });
-    client = make("client");
-    server = make("server");
-    engines.push(client, server);
-    return { client, server, seen, errors };
+describe("a failure is said to a peer that acknowledged nothing yet", () => {
+  const ping = (value: bigint) => frame({ type: FrameType.PING, flags: 0, stream_id: 0, payload: value });
+  const errorsSaid = (e: ReturnType<typeof endpoint>) => e.sent.flatMap((f) => f.type === FrameType.SESSION_ERROR ? [f.payload.code] : []);
+  /** An engine whose PONGs fill the control flight: no receipt for them came. */
+  async function unacknowledged(role: "client" | "server", overrides: Partial<MuxOptions> = {}) {
+    const e = endpoint(role, overrides);
+    for (let i = 0n; e.engine.stats.controlQueuedBytes === 0; i++) {
+      e.engine.receive(ping(i));
+      await e.engine.flush();
+    }
+    return e;
   }
-
-  it("T71: the PC sends the challenge and the wait, and the device sends the proof", async () => {
-    const { client, server, seen, errors } = unauthenticated();
-    server.sendSession({ type: FrameType.KEY_CHALLENGE, flags: 0, stream_id: 0, payload: { challenge: "A".repeat(43) } });
-    await server.flush();
-    client.sendSession({ type: FrameType.KEY_PROVE, flags: 0, stream_id: 0, payload: { signature: "A".repeat(86) } });
-    await client.flush();
-    server.sendSession({ type: FrameType.KEY_PENDING, flags: 0, stream_id: 0, payload: {} });
-    await server.flush();
-    expect(seen.client.map((frame) => frame.type)).toEqual([FrameType.KEY_CHALLENGE, FrameType.KEY_PENDING]);
-    expect(seen.server.map((frame) => frame.type)).toEqual([FrameType.KEY_PROVE]);
-    expect(errors).toEqual([]);
+  for (const role of ["client", "server"] as const) {
+    it(`sends SESSION_ERROR last, then closes, with its control flight full: ${role}`, async () => {
+      const e = await unacknowledged(role);
+      e.engine.fail("auth_revoked", "auth_revoked");
+      await e.engine.flush();
+      expect(errorsSaid(e)).toEqual(["auth_revoked"]);
+      expect(e.sent.at(-1)?.type).toBe(FrameType.SESSION_ERROR);
+      expect(e.closes).toEqual([4000]);
+      expect(e.errors.map((error) => error.code)).toEqual(["auth_revoked"]);
+      expect(e.engine.stats).toMatchObject({ controlFlightBytes: 0, controlQueuedBytes: 0, metadataBytes: 0, reservedBytes: 0, accountedBytes: 0 });
+    });
+  }
+  it("says it after the frame under way, when the session fails during that write", async () => {
+    const receipt = { begun: deferred<void>(), done: deferred<void>() };
+    const error = { begun: deferred<void>(), done: deferred<void>() };
+    let waits = false;
+    const e = await unacknowledged("server", {
+      send: (bytes) => {
+        const write = decodeFrame(bytes).type === FrameType.SESSION_ERROR ? error : receipt;
+        if (!waits) return Promise.resolve();
+        write.begun.resolve();
+        return write.done.promise;
+      },
+    });
+    waits = true;
+    e.engine.receive(ping(1n)); // owes a receipt, which no flight holds back
+    await receipt.begun.promise;
+    e.engine.fail("auth_revoked", "auth_revoked");
+    receipt.done.resolve();
+    await error.begun.promise;
+    expect(e.closes).toEqual([]);
+    error.done.resolve();
+    await e.engine.flush();
+    expect(e.closes).toEqual([4000]);
   });
-
-  it("T71: neither end may send the other's key proof frame", () => {
-    const { client, server } = unauthenticated();
-    expect(() => client.sendSession({ type: FrameType.KEY_CHALLENGE, flags: 0, stream_id: 0, payload: { challenge: "A".repeat(43) } })).toThrow();
-    expect(() => server.sendSession({ type: FrameType.KEY_PROVE, flags: 0, stream_id: 0, payload: { signature: "A".repeat(86) } })).toThrow();
+  it("tells a peer that asks without end why the session ended", async () => {
+    const e = endpoint("server");
+    for (let i = 0n; e.engine.active; i++) {
+      e.engine.receive(ping(i));
+      await e.engine.flush();
+    }
+    expect(e.errors.map(({ code, message }) => [code, message])).toEqual([["resource_exhausted", "Control queue exhausted"]]);
+    expect(errorsSaid(e)).toEqual(["resource_exhausted"]);
   });
 });
 
 describe("S2-25 a held refusal reaches the app with its hold state (S25)", () => {
   it("S25: the server's held failure arrives as the client's error, hold and all", async () => {
     const mux = pair();
-    mux.server.fail("held", "This device waits for its join hold", undefined, { reason: "join_hold", until: "2026-11-20T05:00:10.000Z" });
+    mux.server.fail("held", "This device waits for its join hold", { reason: "join_hold", until: "2026-11-20T05:00:10.000Z" });
     await mux.flush();
     const received = mux.errors.find((error) => error.code === "held");
     expect(received?.hold).toEqual({ reason: "join_hold", until: "2026-11-20T05:00:10.000Z" });

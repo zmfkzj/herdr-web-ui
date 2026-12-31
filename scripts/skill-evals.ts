@@ -3,19 +3,36 @@
  * an agent to run answers --help here, which system tools it relies on, which files it sends the agent to, and facts
  * of the code it quotes. Besides running those, this reads the skill itself: every `ovis <command>` and install.sh
  * call in its code spans and fenced blocks needs a command eval whose help names each flag the skill passes, and every
- * relative link needs a file eval, so a step added to the skill fails here until it is covered.
+ * relative link needs a file eval, so a step added to the skill fails here until it is covered. A `runs` entry plays
+ * coordinated runs from typed grants and cards (playRun), independent of guide wording.
  *
  *   bun scripts/skill-evals.ts [skills/<name>/evals/evals.json ...]   (default: every skill's; run from the checkout)
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, normalize, relative } from "node:path";
+import { parseCallArgs, resolvePropertyKey } from "../apps/cli/sdk-cmd.ts";
+import { guides } from "../apps/cli/sdk-guides.ts";
+import { plan, type Card, type Grant } from "../apps/cli/worker-prompts.ts";
+import { getSurfaceSchema, OVIS_SDK_SURFACE } from "../packages/sdk/surface-registry.ts";
 
 export interface Evals {
   skill: string;
+  guides?: string[];
   commands: { name: string; help: string[]; expect?: string[] }[];
   system?: string[];
   files?: string[];
   facts?: { file: string; contains: string }[];
+  runs?: { scenarios: Run[] };
+}
+
+/** One coordinated run expressed as typed grants and prompt cards. */
+export interface Run {
+  name: string;
+  /** Structured facts used by the offline policy. No authorization is inferred from prose. */
+  grants: Grant[];
+  cards: (Pick<Card, "kind"> & Partial<Omit<Card, "id" | "kind">>)[];
+  /** prompts the coordinator answers, prompts left for the person, and how often the person is asked */
+  expect: { answered: number; left: number; asked: number };
 }
 
 export interface Result {
@@ -24,6 +41,72 @@ export interface Result {
 }
 
 const FLAG = /(?<![\w-])--[a-z][\w-]*/g;
+const categories = new Set(OVIS_SDK_SURFACE.map(({ category }) => String(category)));
+
+// Read literal example arguments without starting a shell or expanding variables.
+function exampleArgs(line: string): string[] {
+  const args: string[] = [];
+  let word = "", quote = "", started = false;
+  for (let at = 0; at < line.length; at++) {
+    const ch = line[at]!;
+    if (!quote && /\s/.test(ch)) {
+      if (started) args.push(word);
+      word = "";
+      started = false;
+      continue;
+    }
+    if (!quote && (!started && ch === "#" || /[;&|]/.test(ch))) break;
+    started = true;
+    if (ch === quote) quote = "";
+    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
+    else if (quote !== "'" && ch === "\\") {
+      if (++at >= line.length) throw new Error("incomplete escape");
+      word += line[at];
+    } else word += ch;
+  }
+  if (quote) throw new Error("unclosed quote");
+  if (started) args.push(word);
+  return args;
+}
+
+const unwrapped = (text: string) => text.replace(/\\\r?\n[ \t]*/g, " ");
+
+/** Validate the CLI examples offline, including their argument objects. Never run a sample write. */
+export function sdkSurfaceProblems(source: string): string[] {
+  const text = unwrapped(source);
+  const problems = new Set<string>();
+  for (const [, topic] of text.matchAll(/\bovis sdk guide ([a-z][\w-]*)/g)) {
+    if (!guides.has(topic!)) problems.add(`unknown guide ${topic}`);
+  }
+  for (const [, name] of text.matchAll(/\bovis\s+sdk\s+(?:call|describe)\s+([\w-]+\.[\w-]+)/g)) {
+    if (!getSurfaceSchema(name!)) problems.add(`unknown SDK tool ${name}`);
+  }
+  for (const [, category, method] of text.matchAll(/`([\w-]+)\.([\w-]+)`/g)) {
+    const name = `${category}.${method}`;
+    if (categories.has(category!) && !getSurfaceSchema(name)) problems.add(`unknown SDK tool ${name}`);
+  }
+  const { fenced, prose } = blocks(text);
+  const check = (name: string, rest: string) => {
+    const schema = getSurfaceSchema(name);
+    if (!schema) return;
+    try {
+      const { input } = parseCallArgs([name, ...exampleArgs(rest)]);
+      const parsed = schema.safeParse(input);
+      if (!parsed.success) problems.add(`${name} --input: ${parsed.error.message}`);
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      problems.add(`${name} --input: ${why}`);
+    }
+  };
+  for (const block of fenced) {
+    for (const [, name, rest] of block.matchAll(/^[ \t]*ovis[ \t]+sdk[ \t]+call[ \t]+([\w-]+\.[\w-]+)(.*)$/gm)) check(name!, rest!);
+  }
+  // Inline tool names alone describe the API. Validate explicit input examples too.
+  for (const [, name, input] of prose.matchAll(/\bovis[ \t]+sdk[ \t]+call[ \t]+([\w.-]+)[ \t]+(--input[ \t]+'[^']*')/g)) {
+    check(name!, input!);
+  }
+  return [...problems];
+}
 
 /**
  * A skill's fenced blocks and the prose around them. As in CommonMark, a fence closes only on a line of the same
@@ -55,13 +138,20 @@ export function namedCommands(skill: string): Map<string, Set<string>> {
   const { fenced, prose } = blocks(skill);
   const snippets = [
     // a line ending in a backslash goes on in the next one
-    ...fenced.map((block) => block.replace(/\\\n\s*/g, " ")),
+    ...fenced.map(unwrapped),
     ...[...prose.matchAll(/`([^`]+)`/g)].map((match) => match[1]!.replace(/\s+/g, " ")),
   ];
   const named = new Map<string, Set<string>>();
   const add = (name: string, args: string) => {
     const flags = named.get(name) ?? new Set<string>();
-    for (const flag of args.matchAll(FLAG)) flags.add(flag[0]);
+    const tool = name === "ovis sdk" ? /^\s*call\s+([\w.-]+)/.exec(args)?.[1] : undefined;
+    const entry = tool && OVIS_SDK_SURFACE.find(item => item.name === tool);
+    // the JSON of --input is a tool's: a flag in it is one of the agent it starts
+    for (const flag of args.replace(/(--input\s+)'[^']*'/g, "$1").matchAll(FLAG)) {
+      const key = flag[0].slice(2).replace(/^no-/, "");
+      if (entry && Object.hasOwn(entry.inputSchema.properties, resolvePropertyKey(key, entry))) continue;
+      flags.add(flag[0]);
+    }
     named.set(name, flags);
   };
   // a flag goes with the command until the shell starts another one: each line, and each part of it after &&, ||, ; or &
@@ -90,6 +180,17 @@ function links(skill: string): Set<string> {
   return new Set([...inline, ...references].map((target) => target?.split("#")[0]).filter((target): target is string => !!target));
 }
 
+/** Applies the typed offline coordinator policy, independent of guide formatting. */
+export function playRun(run: Run): Run["expect"] {
+  const defaults: Omit<Card, "id" | "kind"> = {
+    ownedWorker: true, inScope: true, fallback: false, truncated: false, oneTimeOption: true,
+    ownNewWorktree: true, trustedBase: true, ownBranch: true, sameRepo: true, briefRequestsPublish: true,
+  };
+  const cards = run.cards.map((card, index) => ({ ...defaults, ...card, id: `prompt-${index}` }));
+  const result = plan(run.grants, cards);
+  return { answered: result.answer.length, left: result.leave.length, asked: result.messages };
+}
+
 async function help(command: string[], cwd: string): Promise<{ code: number; text: string }> {
   try {
     const child = Bun.spawn(command, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 60_000 });
@@ -102,11 +203,17 @@ async function help(command: string[], cwd: string): Promise<{ code: number; tex
 
 export async function evaluate(evalsFile: string, root: string): Promise<Result[]> {
   const evals = JSON.parse(readFileSync(join(root, evalsFile), "utf8")) as Evals;
-  const skill = readFileSync(join(root, evals.skill), "utf8");
+  const documents = [evals.skill, ...(evals.guides ?? [])].map(path => ({ path, text: readFileSync(join(root, path), "utf8") }));
   const results: Result[] = [];
   const check = (name: string, problem: string | null) => results.push({ name, problem });
+  for (const { path, text } of documents) {
+    for (const problem of sdkSurfaceProblems(text)) check(path, problem);
+  }
 
-  const named = namedCommands(skill);
+  const named = new Map<string, Set<string>>();
+  for (const { text } of documents) for (const [name, flags] of namedCommands(text)) {
+    named.set(name, new Set([...(named.get(name) ?? []), ...flags]));
+  }
   if (named.size === 0) check("names commands", `${evals.skill} names no ovis or install.sh command, so nothing of it is checked`);
   if (evals.commands.length === 0) check("has command evals", `${evalsFile} lists no command eval`);
   for (const [name, flags] of named) {
@@ -132,10 +239,10 @@ export async function evaluate(evalsFile: string, root: string): Promise<Result[
   for (const tool of evals.system ?? []) check(`${tool} on PATH`, Bun.which(tool) ? null : `${tool} is not on PATH`);
 
   const files = new Set((evals.files ?? []).map((file) => normalize(file)));
-  for (const link of links(skill)) {
+  for (const { path, text } of documents) for (const link of links(text)) {
     if (/^[a-z]+:/i.test(link)) continue;
-    const file = normalize(relative(root, join(root, dirname(evals.skill), link)));
-    if (!files.has(file)) check(`covers ${file}`, `${evals.skill} links ${link}, which ${evalsFile} has no file eval for`);
+    const file = normalize(relative(root, join(root, dirname(path), link)));
+    if (!files.has(file)) check(`covers ${file}`, `${path} links ${link}, which ${evalsFile} has no file eval for`);
   }
   for (const file of files) check(`${file} exists`, existsSync(join(root, file)) ? null : `${file} does not exist`);
 
@@ -143,6 +250,18 @@ export async function evaluate(evalsFile: string, root: string): Promise<Result[
     const path = join(root, fact.file);
     const holds = existsSync(path) && readFileSync(path, "utf8").includes(fact.contains);
     check(`${fact.file} says ${JSON.stringify(fact.contains)}`, holds ? null : `${fact.file} no longer says ${JSON.stringify(fact.contains)}`);
+  }
+
+  for (const run of evals.runs?.scenarios ?? []) {
+    let problem: string | null = null;
+    try {
+      const came = JSON.stringify(playRun(run));
+      const wanted = JSON.stringify({ answered: run.expect.answered, left: run.expect.left, asked: run.expect.asked });
+      if (came !== wanted) problem = `${evalsFile} gives ${came}, not ${wanted}`;
+    } catch (error) {
+      problem = error instanceof Error ? error.message : String(error);
+    }
+    check(`run: ${run.name}`, problem);
   }
   return results;
 }

@@ -216,6 +216,23 @@ export function* piBranchRecords(path: string, size: number, leaf?: string): Gen
   for (const item of piBranchRecordRanges(path, size, leaf)) yield item.line;
 }
 
+/**
+ * Candidates for a Pi picture or whole tool output, including any intervening clear. An id is a whole
+ * JSON string, never a pattern. An ASCII id may also be written with Unicode or slash escapes; parse
+ * those records too and let the caller compare the decoded id in the right field.
+ */
+export function* piAssetRecords(path: string, id: string, leaf?: string): Generator<object> {
+  let size: number;
+  try { size = statSync(path).size; } catch { return; }
+  const needle = JSON.stringify(id);
+  for (const line of piBranchRecords(path, size, leaf)) {
+    if (!line.includes(needle) && !line.includes("context_clear") && !line.includes("\\u") && !line.includes("\\/")) continue;
+    let entry: unknown;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (entry !== null && typeof entry === "object") yield entry;
+  }
+}
+
 /** Test/diagnostic summary: metadata estimates only; never session contents. */
 export function piIndexCacheUsage(): { files: number; estimatedBytes: number } {
   return { files: piIndexes.size, estimatedBytes: [...piIndexes.values()].reduce((sum, item) => sum + item.retainedBytes, 0) };

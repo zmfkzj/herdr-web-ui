@@ -1,63 +1,50 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { CompletionTracker } from "../../panes/completion.ts";
+import { describe, expect, it, mock } from "bun:test";
 import { handleMachineRequest } from "../../routes/machine-api.ts";
-import { MachineManager } from "../machines/machines.ts";
-import type { PushService } from "../notify/push-payload.ts";
-import type { SetupJob } from "../../../../packages/protocol/machines.ts";
+import type { MachineManager } from "../machines/machines.ts";
 
-// The Pi visual tools' changes to a PC (installing this server's bundle, its desktop switch) are changes to that PC: the
-// owner's, from this app's own page, as every other (machine-owner-guard.test.ts). Opening a pane's desktop is driving
-// that PC's pane, not changing it. Isolated state, no PC is reached.
+// A paired PC now runs its own Ovis. The hub's desktop switch changes the registration, not that PC's installation.
 const PC = "00000000-0000-4000-8000-000000000001";
-const cleanups: (() => void)[] = [];
-afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
-function manager(): MachineManager {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-pi-visual-owner-"));
-  const reconnect = spyOn(MachineManager.prototype as unknown as { reconnect(): Promise<void> }, "reconnect").mockImplementation(async () => {});
-  const made = new MachineManager(dir, {} as PushService, {} as CompletionTracker, async () => { throw new Error("isolated local offline"); });
-  cleanups.push(() => { void made.stop(); reconnect.mockRestore(); rmSync(dir, { recursive: true, force: true }); });
-  return made;
+const origin = "http://localhost:7317";
+function fixture() {
+  const setDesktop = mock((_id: string, enabled: boolean) => ({ enabled }));
+  const update = mock(() => ({ job_id: "unexpected" }));
+  const pcs = { setDesktop, update, piVisual: () => undefined } as unknown as MachineManager;
+  const ask = (path: string, owner: boolean, body: unknown, headers: Record<string, string> = { "x-herdr-update": "1" }, readOnly = false) =>
+    handleMachineRequest(new Request(`${origin}/api/machines/${PC}/${path}`, {
+      method: "POST", headers: { origin, "x-herdr-machine": "1", "content-type": "application/json", ...headers }, body: JSON.stringify(body),
+    }), pcs, { owner, readOnly });
+  return { ask, setDesktop, update };
 }
-const ask = (pcs: MachineManager, path: string, owner: boolean, body: unknown, headers: Record<string, string> = { "x-herdr-update": "1" }) =>
-  handleMachineRequest(new Request(`http://localhost:7317/api/machines/${path}`, { method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "content-type": "application/json", ...headers }, body: JSON.stringify(body) }),
-    pcs, { owner });
 
-describe("the Pi visual bridge install route", () => {
-  it("passes the feature from the body beside the revision shown, for the owner only", async () => {
-    const pcs = manager();
-    const update = spyOn(pcs, "updateBridge").mockImplementation(() => ({ id: "job" }) as SetupJob);
-    spyOn(pcs, "resolveFor").mockImplementation(async () => {});
-    expect((await ask(pcs, `${PC}/update-bridge`, true, { feature: "pi-visual", revision: "r1" })).status).toBe(202);
-    expect(update).toHaveBeenLastCalledWith(PC, false, "r1", { feature: "pi-visual" });
-    expect((await ask(pcs, `${PC}/update-bridge`, true, {})).status).toBe(202);
-    expect(update).toHaveBeenLastCalledWith(PC, false, undefined, {});
-    const unknown = await ask(pcs, `${PC}/update-bridge`, true, { feature: "other" });
-    expect(unknown.status).toBe(400);
-    expect((await unknown.json() as { error: { code: string } }).error.code).toBe("invalid_feature");
-    // never anyone else's, nor without the update header, nor with a query
-    expect((await ask(pcs, `${PC}/update-bridge`, false, { feature: "pi-visual" })).status).toBe(403);
-    expect((await ask(pcs, `${PC}/update-bridge`, true, { feature: "pi-visual" }, {})).status).toBe(403);
-    expect((await ask(pcs, `${PC}/update-bridge?feature=pi-visual`, true, {})).status).toBe(403);
-    expect(update).toHaveBeenCalledTimes(2);
+describe("a paired PC's Pi desktop", () => {
+  it("never installs or updates a bridge for this feature", async () => {
+    const { ask, update, setDesktop } = fixture();
+    expect((await ask("update-bridge", true, { feature: "pi-visual", revision: "r1" })).status).toBe(404);
+    expect((await ask("pi-desktop", true, { enabled: true })).status).toBe(200);
+    expect(setDesktop).toHaveBeenCalledWith(PC, true);
+    expect(update).not.toHaveBeenCalled();
   });
 
-  it("turns a PC's desktop viewing on or off for the owner only", async () => {
-    const pcs = manager();
-    const set = spyOn(pcs, "setDesktop").mockImplementation((_id, enabled) => ({ enabled }));
-    expect((await ask(pcs, `${PC}/pi-desktop`, false, { enabled: true })).status).toBe(403);
-    expect((await ask(pcs, `${PC}/pi-desktop`, true, { enabled: true }, {})).status).toBe(403);
-    expect(set).not.toHaveBeenCalled();
-    expect((await ask(pcs, `${PC}/pi-desktop`, true, { enabled: true })).status).toBe(200);
-    expect(set).toHaveBeenLastCalledWith(PC, true);
+  it("turns viewing on or off only for the owner, from this app's own page", async () => {
+    const { ask, setDesktop } = fixture();
+    const enable = { enabled: true };
+    expect((await ask("pi-desktop", false, enable)).status).toBe(403);
+    expect((await ask("pi-desktop", true, enable, {})).status).toBe(403);
+    expect((await ask("pi-desktop", true, enable, { origin: "https://elsewhere.example", "x-herdr-update": "1" })).status).toBe(403);
+    expect((await ask("pi-desktop?enabled=true", true, enable)).status).toBe(403);
+    expect((await ask("pi-desktop", true, enable, undefined, true)).status).toBe(403);
+    expect((await ask("pi-desktop", true, { enabled: "yes" })).status).toBe(400);
+    expect(setDesktop).not.toHaveBeenCalled();
+    for (const enabled of [true, false]) {
+      expect((await ask("pi-desktop", true, { enabled })).status).toBe(200);
+      expect(setDesktop).toHaveBeenLastCalledWith(PC, enabled);
+    }
   });
 
-  it("leaves a pane's desktop to the PC's own rules, not the owner's guard", async () => {
-    const pcs = manager();
-    // a PC that is not connected answers so: the owner's guard did not refuse it first
-    const response = await ask(pcs, `${PC}/pane/pi-visual/desktop?pane_id=p1`, false, {}, {});
-    expect(response.status).not.toBe(403);
+  it("leaves opening a pane's desktop to a driver, not to the owner's update guard", async () => {
+    const { ask } = fixture();
+    const path = "pane/pi-visual/desktop?pane_id=p1";
+    expect((await ask(path, false, {}, {})).status).toBe(503); // the PC is offline
+    expect((await ask(path, false, {}, {}, true)).status).toBe(403);
   });
 });

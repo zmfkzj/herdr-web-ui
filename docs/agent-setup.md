@@ -21,7 +21,14 @@ yours (an **Add**, a code, a number), and never uses `sudo`.
 
 ## Keeping the skill at hand
 
-An agent that reads skills from a folder finds it there by itself, so "set up Ovis on this PC" is enough:
+Ovis installs [ovis-workspace](../skills/ovis-workspace/SKILL.md) and [ovis-setup](../skills/ovis-setup/SKILL.md).
+Use **Settings → Agents** or `ovis skill status` to see their locations and versions.
+`ovis skill remove` stops automatic installation. `ovis skill install` restores it.
+[Customized copies](../apps/host/services/agent-skills.test.ts) remain yours to update.
+Run `ovis sdk guide` for offline help.
+
+On a PC without Ovis yet, put the skill there yourself. An agent that reads skills from a folder finds it there by
+itself, so "set up Ovis on this PC" is enough:
 
 ```bash
 # Claude Code

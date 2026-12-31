@@ -89,6 +89,10 @@ jobs:
         with:
           name: ovis-pty-sidecar
           path: ${{ runner.temp }}/pty-sidecar
+      - name: Install SQLite headers and static library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
       - name: Build the server manifest and the separate Ovis launcher manifest
         run: |
           bun run build
@@ -133,7 +137,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: '1.4.4'
+          bun-version: '1.5.0'
           no-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -177,11 +181,30 @@ jobs:
             server-binary/ovis-server.json
             server-binary/ovis-launcher-server.json
             server-binary/ovis-server.SHA256SUMS
+  # The desktop app for each system, with the server in it that was signed above, tried on a machine of its kind. Before
+  # publish: an installed app reads the feed of the latest release, so its installers are there from the first moment, and a
+  # release whose app does not work is none.
+  desktop:
+    needs: server-binary-sign
+    uses: ./.github/workflows/desktop.yml
+    with:
+      release: true
+    secrets:
+      MAC_DEVELOPER_ID_P12: ${{ secrets.MAC_DEVELOPER_ID_P12 }}
+      MAC_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_ID_P12_PASSWORD }}
+      MAC_NOTARY_KEY_P8: ${{ secrets.MAC_NOTARY_KEY_P8 }}
+      MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
+      MAC_NOTARY_ISSUER: ${{ secrets.MAC_NOTARY_ISSUER }}
+      WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+      WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+    permissions:
+      contents: read
   publish:
-    needs: [validate, pty-sidecar, server-binary-sign, server-binary-attest]
+    needs: [validate, pty-sidecar, server-binary-sign, server-binary-attest, desktop]
     # a write token: GitHub-hosted whatever the runner variables say (scripts/privileged-jobs-workflow.test.ts)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # the desktop app's files are 2 GB
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -208,6 +231,10 @@ jobs:
         with:
           name: ovis-server
           path: ${{ runner.temp }}/server-binary
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-release-files
+          path: ${{ runner.temp }}/desktop
       # The checkout keeps no Git credential: the repository is public, so the fetch below reads it
       # anonymously, and gh authenticates with GH_TOKEN alone.
       - name: Publish the validated commit
@@ -230,18 +257,60 @@ jobs:
           server_files=(ovis-server-linux-x64 ovis-server-linux-arm64 ovis-server-darwin-arm64 ovis-server-darwin-x64 ovis-server-windows-x64.exe ovis-dist.tar.gz ovis-server.json ovis-server.json.sig ovis-server.SHA256SUMS ovis-launcher-server.json ovis-launcher-server.json.sig)
           bun scripts/build-server.ts verify "$RUNNER_TEMP/server-binary" --expect-version "$RELEASE_VERSION"
           bun scripts/build-server.ts launcher-manifest "$RUNNER_TEMP/pty-sidecar" "$RUNNER_TEMP/server-binary/ovis-server.json" "$RELEASE_VERSION" | cmp - "$RUNNER_TEMP/server-binary/ovis-launcher-server.json"
+          # GitHub's latest release is the newest vX.Y.Z: a fix of an older line does not take its place
+          newest=$(printf '%s\n' "v$RELEASE_VERSION" "$(git tag --list 'v*')" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          latest=$([ "$newest" = "v$RELEASE_VERSION" ] && echo true || echo false)
+          # the desktop app by name, and only whole: ovis.sh hands out its installers of the latest release (ovis-site/_redirects),
+          # and an installed one reads the feeds there
+          desktop_files=(Ovis-linux-x64.AppImage Ovis-linux-x64.deb Ovis-linux-arm64.AppImage Ovis-linux-arm64.deb Ovis-mac-arm64.dmg Ovis-mac-arm64.zip Ovis-mac-arm64.zip.blockmap Ovis-mac-x64.dmg Ovis-mac-x64.zip Ovis-mac-x64.zip.blockmap Ovis-win-x64.exe Ovis-win-x64.exe.blockmap latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml)
+          for file in "${desktop_files[@]}"; do
+            test -s "$RUNNER_TEMP/desktop/$file" || { echo "::error::No $file among the desktop app's builds." >&2; exit 1; }
+          done
           # attach only the native binaries whose exact bytes the signed manifest covers
           for file in ovis-{pty-sidecar,launcher}-{linux-x64,linux-arm64,darwin-universal} ovis-launcher-windows-x64.exe; do
             cmp "$RUNNER_TEMP/pty-sidecar/$file" "$RUNNER_TEMP/server-binary/$file"
           done
-          gh release create "v$RELEASE_VERSION" "$RUNNER_TEMP"/pty-sidecar/* "${server_files[@]/#/$RUNNER_TEMP/server-binary/}" --target "$GITHUB_SHA" --title "Ovis v$RELEASE_VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" --latest=false
+          gh release create "v$RELEASE_VERSION" "$RUNNER_TEMP"/pty-sidecar/* "${server_files[@]/#/$RUNNER_TEMP/server-binary/}" "${desktop_files[@]/#/$RUNNER_TEMP/desktop/}" --target "$GITHUB_SHA" --title "Ovis v$RELEASE_VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" --latest="$latest"
   # The hosted shell (https://app.ovis.sh/) is built from the release tag and nothing else. shell-build
   # builds and packs it without any secret; shell-deploy waits for the `production` environment's
   # reviewer and runs no repository code: it checks the tarball against shell-build's SHA-256 and runs
   # the wrangler pinned by .github/deploy-tools/bun.lock. It passes with a notice while the Cloudflare
   # secrets are unset (docs/development.md#releasing); shell-attach then attaches the tarball and its SHA-256.
-  shell-build:
+  # The finished shell of v0.5.19, which the shell carries for PCs that still run it (scripts/before-shell.ts). Checked in a
+  # job of its own: it runs nothing of this repository, and the token to read an attestation stays out of the build.
+  before-shell:
     needs: publish
+    if: github.repository_id == '1374928133' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Fetch and verify the shell of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BEFORE_TAG: v0.5.19
+          BEFORE_SHA256: 92009ed9cda6cc787cb8c26df5330b330915a2d1d0d45ad40c01c39480a6ef26
+          BEFORE_COMMIT: 4f89e4a9521010953ed981c41ba93e6733f4ded4
+        run: |
+          dir="$RUNNER_TEMP/before-shell"
+          mkdir "$dir"
+          gh release download "$BEFORE_TAG" --repo "$GH_REPO" --pattern dist-shell.tar.gz --dir "$dir"
+          echo "$BEFORE_SHA256  $dir/dist-shell.tar.gz" | sha256sum --check --strict
+          # the attestation is of the commit that was released: that of the tag, which nobody can move on to another one unseen
+          gh attestation verify "$dir/dist-shell.tar.gz" --repo "$GH_REPO" \
+            --cert-identity "https://github.com/$GH_REPO/.github/workflows/release.yml@refs/heads/main" \
+            --source-ref refs/heads/main --source-digest "$BEFORE_COMMIT" --deny-self-hosted-runners
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: before-shell
+          path: ${{ runner.temp }}/before-shell/dist-shell.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+  shell-build:
+    needs: [publish, before-shell]
     if: github.repository_id == '1374928133' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -271,11 +340,17 @@ jobs:
           test "$tagged" = "$RELEASE_SHA" || { echo "::error::$RELEASE_TAG points at $tagged, not the commit this release published." >&2; exit 1; }
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA" || { echo "::error::The checkout is not the commit this release published." >&2; exit 1; }
       - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: before-shell
+          path: ${{ runner.temp }}/before-shell
       - name: Build the shell
+        env:
+          OVIS_BEFORE_SHELL: ${{ runner.temp }}/before-shell/dist-shell.tar.gz
         run: bun run build:shell
       - name: Require the built shell
         run: |
-          for file in index.html build.json; do
+          for file in index.html build.json before.html; do
             test -s "dist-shell/$file" || { echo "::error::bun run build:shell left no dist-shell/$file." >&2; exit 1; }
           done
       - name: Pack the shell
@@ -312,7 +387,7 @@ jobs:
     steps:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: '1.4.4'
+          bun-version: '1.5.0'
           no-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -594,6 +669,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/shell/dist-shell.tar.gz
+      # the two functions are release-upload.sh in scripts, copied: this job runs no repository code (release-upload.test.ts)
       - name: Attach the shell tarball and its SHA-256 to the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -601,21 +677,92 @@ jobs:
           RELEASE_TAG: v${{ inputs.version }}
           EXPECTED_SHA256: ${{ needs.shell-build.outputs.sha256 }}
         run: |
+          release_files() {
+            gh api "repos/$GH_REPO/releases/tags/$1" --jq '.assets[] | "\(.name) \(.id) \(.size) \(if .state == "uploaded" then .digest // "no-digest" else "unfinished" end)"'
+          }
+          release_upload() {
+            local tag=$1 seen=$2 now file name was is id digest own changed="" todo=() add=()
+            shift 2
+            now=$(release_files "$tag") || { echo "::error::could not read $tag's files, so nothing was uploaded; run this again." >&2; exit 1; }
+            for file in "$@"; do
+              if [ "$file" = -- ]; then todo+=("" --); continue; fi
+              name=${file##*/} name=${name%%=*}
+              was=$(awk -v name="$name" '$1 == name' <<<"$seen")
+              is=$(awk -v name="$name" '$1 == name' <<<"$now")
+              read -r _ id _ digest <<<"$is"
+              # GitHub names no digest for it: its bytes are read. Not every step that holds this sets pipefail
+              if [ "$digest" = no-digest ]; then
+                digest=sha256:$(set -o pipefail; gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$id" | sha256sum | cut -d ' ' -f 1) || { echo "::error::could not read $tag's $name, so nothing was uploaded; run this again." >&2; exit 1; }
+              fi
+              if [[ "$file" == *=* ]]; then
+                [ "$digest" = "${file#*=}" ] || changed+=" [was: ${file/%=/=none}; is: ${is:-no $name}]"
+                continue
+              fi
+              [ -f "$file" ] || { echo "::error::there is no $file to upload, so nothing was uploaded." >&2; exit 1; }
+              own=sha256:$(sha256sum <"$file" | cut -d ' ' -f 1)
+              if [ "$digest" = "$own" ]; then
+                echo "$name is on $tag already."
+              elif [ "$is" = "$was" ] || { [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ] && [[ "$digest" =~ ^(unfinished)?$ ]]; }; then
+                todo+=("$id" "$file")
+              else
+                changed+=" [was: ${was:-no $name}; is: ${is:-no $name}]"
+              fi
+            done
+            if [ -n "$changed" ]; then
+              echo "::error::$tag changed after this run checked it, so nothing was uploaded:$changed. Find out what changed it before anything is uploaded again." >&2
+              exit 1
+            fi
+            # never --clobber: gh would delete whatever has the name by then. The id is the file checked above, and GitHub refuses a taken name.
+            # A file renamed since keeps its id and still goes: the bytes are those checked, and GitHub has no delete with a condition
+            set -- "${todo[@]}" "" --
+            while [ $# -gt 0 ]; do
+              if [ -n "$1" ]; then
+                gh api --method DELETE "repos/$GH_REPO/releases/assets/$1" && gh release upload "$tag" "$2" || { echo "::error::$tag's ${2##*/} was not replaced; rerun this job to finish." >&2; exit 1; }
+              elif [ "$2" != -- ]; then
+                add+=("$2")
+              elif [ "${#add[@]}" -gt 0 ]; then
+                gh release upload "$tag" "${add[@]}" || { echo "::error::not every file went up to $tag; rerun this job to finish." >&2; exit 1; }
+                add=()
+              fi
+              shift 2
+            done
+          }
           cd "$RUNNER_TEMP/shell"
           echo "$EXPECTED_SHA256  dist-shell.tar.gz" | sha256sum --check --strict
-          gh release upload "$RELEASE_TAG" dist-shell.tar.gz dist-shell.tar.gz.sha256 --clobber
-  desktop:
-    needs: publish
-    uses: ./.github/workflows/desktop.yml
+          # publish made the release without them: one that is there already is this job's own from an attempt before, or a stop
+          release_upload "$RELEASE_TAG" "" dist-shell.tar.gz dist-shell.tar.gz.sha256
+  # The store apps, built from the tag with the attested shell shell-attach put on the release: App Review (submitted,
+  # released once approved) and Google Play's production track. Called as workflows, so no token here can start a run;
+  # each one's secrets stay in its own environment (ios-release, android-release), and each runs only while its
+  # repository variable is on (docs/development.md#releasing).
+  ios-store:
+    needs: shell-attach
+    if: vars.STORE_RELEASE_IOS == 'on'
+    uses: ./.github/workflows/ios-testflight.yml
     with:
       tag: v${{ inputs.version }}
+      submit_for_review: true
     secrets:
-      MAC_DEVELOPER_ID_P12: ${{ secrets.MAC_DEVELOPER_ID_P12 }}
-      MAC_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_ID_P12_PASSWORD }}
-      MAC_NOTARY_KEY_P8: ${{ secrets.MAC_NOTARY_KEY_P8 }}
-      MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
-      MAC_NOTARY_ISSUER: ${{ secrets.MAC_NOTARY_ISSUER }}
-      WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
-      WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+      IOS_ASC_KEY_P8: ${{ secrets.IOS_ASC_KEY_P8 }}
+      IOS_ASC_KEY_ID: ${{ secrets.IOS_ASC_KEY_ID }}
+      IOS_ASC_ISSUER_ID: ${{ secrets.IOS_ASC_ISSUER_ID }}
+      IOS_DIST_CERT_P12: ${{ secrets.IOS_DIST_CERT_P12 }}
+      IOS_DIST_CERT_P12_PASSWORD: ${{ secrets.IOS_DIST_CERT_P12_PASSWORD }}
     permissions:
-      contents: write
+      contents: read
+  android-store:
+    needs: shell-attach
+    if: vars.STORE_RELEASE_ANDROID == 'on'
+    uses: ./.github/workflows/android-play.yml
+    with:
+      tag: v${{ inputs.version }}
+      track: production
+    secrets:
+      ANDROID_UPLOAD_KEYSTORE: ${{ secrets.ANDROID_UPLOAD_KEYSTORE }}
+      ANDROID_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
+      ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+      ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+      ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+      PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+    permissions:
+      contents: read

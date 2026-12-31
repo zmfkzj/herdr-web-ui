@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { claudeApprovals, permissionDecision } from "./claude.ts";
+import { claudeApprovals, claudeStatusLineArgs, permissionDecision } from "./claude.ts";
 import { heldQuestionAnswer, showsHeldQuestion } from "../agents/claude/claude-question.ts";
 import { ApprovalHub, heldBody, relayCommand, showable, type ApprovalDialog } from "./hub.ts";
 import { preloaded } from "./relay.ts";
@@ -103,7 +103,13 @@ describe.skipIf(!posix)("launchArgs", () => {
     expect([...plain, readFileSync(path, "utf8")].join(" ")).not.toContain(key);
     expect(settings.ultracode).toBeUndefined();
 
+    expect(hooks.launchedAs("p1", ["/usr/bin/claude", ...plain])).toBe(true);
     const merged = launch(hooks, "p1", ["--model", "opus", "--settings", ULTRACODE, "--", "--settings"])!;
+    // each launch has a file of its own: an earlier one's names another agent, as another pane's does
+    expect(hooks.launchedAs("p1", ["claude", ...merged])).toBe(true);
+    expect(hooks.launchedAs("p1", ["claude", ...plain])).toBe(false);
+    expect(hooks.launchedAs("p2", ["claude", ...merged])).toBe(false);
+    expect(hooks.launchedAs("p1", ["claude"])).toBe(false);
     expect(merged.slice(0, 2)).toEqual(["--model", "opus"]);
     expect(merged.slice(2, 3)).toEqual(["--settings"]);
     expect(merged.slice(4)).toEqual(["--", "--settings"]);
@@ -168,8 +174,8 @@ describe.skipIf(!posix)("the status line of a Claude Ovis starts", () => {
     const statusLine = (args?: string[], cwd: string | null = project): StatusLine | undefined =>
       (settingsOf(hooks.launchArgs("claude", "p1", args, VERSION, cwd)!).settings as unknown as { statusLine?: StatusLine }).statusLine;
     /** What the status line draws for a payload, run as Claude runs it, and what Ovis then reads of its context window. */
-    const draw = async (line: StatusLine, payload = PAYLOAD.replaceAll("/config", config).replaceAll("/project", project)) => {
-      const run = Bun.spawn(["sh", "-c", line.command], { cwd: project, stdin: Buffer.from(payload), stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: config } });
+    const draw = async (line: StatusLine, payload = PAYLOAD.replaceAll("/config", config).replaceAll("/project", project), runsWith = config) => {
+      const run = Bun.spawn(["sh", "-c", line.command], { cwd: project, stdin: Buffer.from(payload), stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: runsWith } });
       const drawn = await new Response(run.stdout).text();
       return { line: drawn, exit: await run.exited, window: readStatuslineContext(home, SESSION, "claude-haiku-4-5-20251001", transcript) };
     };
@@ -233,6 +239,41 @@ describe.skipIf(!posix)("the status line of a Claude Ovis starts", () => {
     const drawn = statusLine()!;
     removeStatusline({ home, configDir: config });
     expect((await draw(drawn)).line).toBe("wrapped");
+  });
+
+  /** The status line of a Claude the new screens start in `project`, and all the settings it is given. */
+  function newScreens({ home, project }: { home: string; project: string }) {
+    const dir = join(home, "lines"), args = claudeStatusLineArgs(project, dir, relayCommand());
+    const settings = args.length > 0 ? settingsOf(args).settings as unknown as { statusLine: StatusLine } : null;
+    return { args, settings, files: () => readdirSync(dir) };
+  }
+
+  it("gives a Claude of the new screens the line and no hook, in one file for all its starts", async () => {
+    const claude = claudeIn({ user: line("printf 'my line'", { padding: 2 }) }), { args, settings } = newScreens(claude);
+    expect([args.length, args[0], Object.keys(settings!), settings!.statusLine.padding]).toEqual([2, "--settings", ["statusLine"], 2]);
+    expect(await claude.draw(settings!.statusLine)).toEqual({ line: "my line", exit: 0, window: 200_000 });
+    expect(newScreens(claude).files()).toHaveLength(1);
+    // any line takes the shortcuts hint off the screen
+    expect(newScreens(claudeIn({ user: { theme: "dark" } })).args).toEqual([]);
+  });
+
+  it("draws in a Claude of the new screens the line its settings have by then, those of the config directory it runs with", async () => {
+    const claude = claudeIn({ user: line("printf first") }), { config, project, home, draw } = claude, drawn = newScreens(claude).settings!.statusLine;
+    writeFileSync(join(config, "settings.json"), JSON.stringify(line("printf changed; exit 3")));
+    expect(await draw(drawn)).toEqual({ line: "changed", exit: 3, window: 200_000 });
+    // the shell it was started in may name another directory than Ovis has
+    const work = join(home, "work");
+    mkdirSync(work);
+    writeFileSync(join(work, "settings.json"), JSON.stringify(line("printf work")));
+    expect((await draw(drawn, undefined, work)).line).toBe("work");
+    writeFileSync(join(project, ".claude", "settings.json"), JSON.stringify(line("printf theirs")));
+    expect((await draw(drawn)).line).toBe("theirs");
+    rmSync(join(project, ".claude", "settings.json"));
+    writeFileSync(join(config, "settings.json"), "{}");
+    expect(await draw(drawn)).toEqual({ line: "", exit: 0, window: 200_000 });
+    // somebody made Ovis's own line theirs: it does not start itself again and again
+    writeFileSync(join(config, "settings.json"), JSON.stringify(line(drawn.command)));
+    expect((await draw(drawn)).line).toBe("");
   });
 
   it("hands the user's line a payload too large to capture whole", async () => {

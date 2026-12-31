@@ -179,7 +179,7 @@ function focusField() {
 /**
  * One tab at a time, picked rather than stepped to: no entry of the page's history, so the phone's Back leaves the app
  * from any tab (MainActivity's pageBack gives Back to the page only when it has history), as it does on the desktop's
- * Add a connection. What an open said goes with the tab it was said on.
+ * Connect. What an open said goes with the tab it was said on.
  */
 function pick(name, focus = false) {
   if (name !== tab) {
@@ -214,7 +214,7 @@ if (!COLUMN) {
 // a machine reached over SSH from this phone: the app's OvisSsh plugin asks the rest on a screen of its own. An app
 // without it (an Android or iOS build before it) has no SSH to offer: the SSH tab's field takes addresses alone, and the
 // column has no SSH row
-// the plugins the app announces to the page before its first script runs (src/lib/nativeApp.ts, hasNativePlugin)
+// the plugins the app announces to the page before its first script runs (apps/web/bridge/lib/nativeApp.ts, hasNativePlugin)
 const sshOffered = (window.Capacitor?.PluginHeaders ?? []).some((header) => header.name === "OvisSsh");
 if (COLUMN) sshWay.hidden = !sshOffered;
 else sshAdd.hidden = !sshOffered;
@@ -267,10 +267,8 @@ cancel.addEventListener("click", () => {
 form.addEventListener("submit", (event) => { event.preventDefault(); void connectField(input.value); });
 
 /**
- * Whether Tailscale is on on this phone, as Android tells (HerdrShell tailscale), asked again when the app comes back
- * (from Tailscale). On the Tailscale tab, off shows one line and Open Tailscale alone, since no Tailscale address opens
- * meanwhile. In the column the field stays, as it takes every address: the line and Open Tailscale come under it while
- * a Tailscale address is in play (showTailscaleOff). An app that cannot tell (iOS, an older Android build) counts as on.
+ * Ask Android about the Tailscale interface again when the app comes back. Another VPN may route the address
+ * even when the interface is missing, so keep the controls available alongside the hint in both layouts.
  */
 let tailscaleOn = true;
 async function checkTailscale() {
@@ -281,7 +279,6 @@ async function checkTailscale() {
   tailscaleOn = on;
   if (COLUMN) { showTailscaleOff(); return; }
   document.getElementById("tailscale-off").hidden = on;
-  document.getElementById("tailscale-on").hidden = !on;
 }
 
 /** The column's Tailscale line: Tailscale off, and a Tailscale address typed or a PC on Tailscale in the list. */
@@ -370,8 +367,8 @@ const manageButtons = new Map();
 /**
  * A list of the PCs this phone is already on (tabPcs), for `which` ways in that order: a tab's own, or in the column all
  * three. Each a row of its name, In use now for the PC this screen was opened from, then the way it connects and its
- * address, as the hosted My PCs draws it. A tap on the row opens it; Forget at its end (an SSH PC's Manage, as its keys
- * live on this phone); an entry saved unreadable opens nothing.
+ * address, as the hosted My PCs draws it. A tap on the row opens it; the three points at its end lead to Forget (an SSH
+ * PC's to its Manage, as its keys live on this phone); an entry saved unreadable opens nothing.
  */
 function renderPcs(which, list, section, state) {
   const pcs = which.flatMap((way) => tabPcs(savedOrigins, way, state.names ?? {}, sshPcs));
@@ -411,24 +408,20 @@ function renderPcs(which, list, section, state) {
     }
     if (way !== "broken") row.append(chevron());
     row.append(sub);
-    if (way !== "ssh") {
-      const forget = button(t("Forget", "지우기"), async () => { await shell("forget", { url: origin }); await load(); }, "ghost");
-      forget.setAttribute("aria-label", t(`Forget ${label}`, `${label} 지우기`));
-      item.append(row, forget);
-      return [item];
-    }
-    const manage = button(t("Manage", "관리"), () => {
+    // what is done with a PC stands behind its three points, so that no tap for the PC lands on it
+    const manage = button("⋯", () => {
       const shown = item.nextElementSibling?.classList.contains("manage-row");
       if (shown) { item.nextElementSibling.remove(); manage.setAttribute("aria-expanded", "false"); return; }
       const panelRow = document.createElement("li");
       panelRow.className = "manage-row";
-      panelRow.append(managePanel(origin, label));
+      panelRow.append(way === "ssh" ? managePanel(origin, label) : forgetPanel(origin, label));
       item.after(panelRow);
       manage.setAttribute("aria-expanded", "true");
-    }, "ghost");
+    }, "ghost more");
     manage.setAttribute("aria-expanded", "false");
-    manage.setAttribute("aria-label", t(`Manage ${label}`, `${label} 관리`));
-    manageButtons.set(origin, manage);
+    // an SSH PC has settings of its own there, any other can only be forgotten
+    manage.setAttribute("aria-label", way === "ssh" ? t(`Manage ${label}`, `${label} 관리`) : t(`Actions for ${label}`, `${label} 작업`));
+    if (way === "ssh") manageButtons.set(origin, manage);
     item.append(row, manage);
     return [item];
   }));
@@ -498,6 +491,16 @@ function paragraph(text, className = "") {
   if (className) element.className = className;
   element.textContent = text;
   return element;
+}
+
+/** What a PC without SSH has behind its three points: this phone can only forget it. */
+function forgetPanel(origin, label) {
+  const panel = document.createElement("div");
+  panel.className = "actions";
+  const forget = button(t("Forget", "지우기"), async () => { await shell("forget", { url: origin }); await load(); });
+  forget.setAttribute("aria-label", t(`Forget ${label}`, `${label} 지우기`));
+  panel.append(forget);
+  return panel;
 }
 
 /**

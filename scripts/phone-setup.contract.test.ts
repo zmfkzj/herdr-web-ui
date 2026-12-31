@@ -1,9 +1,8 @@
 import { expect, it, onTestFinished } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { herdrRpc, paneRead, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
-import { SOCKET_PATH_MAX } from "./check/isolation.ts";
 import { testShellEnv } from "./test-shell.ts";
 
 /** Its own XDG config isolates the global plugin registry as well as the owned herdr panes. */
@@ -24,13 +23,10 @@ it("herdr loads the Phone setup entrypoint and keeps its QR and code visible in 
   expect(manifest.actions.find((action: any) => action.id === "phone").command).toEqual([
     "herdr", "plugin", "pane", "open", "--plugin", manifest.id, "--entrypoint", "phone", "--placement", "zoomed", "--focus",
   ]);
-  writeFileSync(join(plugin, "herdr-plugin.toml"), `id = "${manifest.id}"\nname = "Phone setup QA"\nversion = "0.0.0"\nmin_herdr_version = "0.9.0"\nplatforms = ["linux", "macos"]\n[[panes]]\nid = "phone"\ntitle = "Phone setup"\nplacement = "${phone.placement}"\ncommand = ${JSON.stringify([process.execPath, join(source, phone.command[2]), phone.command[3]])}\n`);
+  writeFileSync(join(plugin, "herdr-plugin.toml"), `id = "${manifest.id}"\nname = "Phone setup QA"\nversion = "0.0.0"\nmin_herdr_version = "${manifest.min_herdr_version}"\nplatforms = ["linux", "macos"]\n[[panes]]\nid = "phone"\ntitle = "Phone setup"\nplacement = "${phone.placement}"\ncommand = ${JSON.stringify([process.execPath, join(source, phone.command[2]), phone.command[3]])}\n`);
   const binary = process.env["OVIS_HERDR_BIN"] || Bun.which("herdr")!;
   const session = "phone-setup-qa";
   const socket = join(config, "herdr", "sessions", session, "herdr.sock");
-  if (socket.length > SOCKET_PATH_MAX) {
-    throw new Error(`${socket} is too long for a unix socket (${socket.length} > ${SOCKET_PATH_MAX} bytes)`);
-  }
   // OVIS_FROM_SOURCE: the pane runs this checkout's apps/cli/plugin.ts. Without it the launcher would ask GitHub whether
   // package.json's version has a compiled server (this plugin never ran the build step that remembers the answer):
   // a network call in a contract test, and once that release exists, a download of it instead of these sources
@@ -54,19 +50,11 @@ it("herdr loads the Phone setup entrypoint and keeps its QR and code visible in 
     await cli("plugin", "link", plugin);
     const pluginConfig = await cli("plugin", "config-dir", manifest.id);
     writeFileSync(join(pluginConfig, ".env"), `PORT=${app.port}\nHOST=127.0.0.1\nOVIS_TOKEN=\nOVIS_STATE_DIR=${join(root, "app-state")}\n`);
-    // its output kept, to tell a start that fails (a socket path refused, a broken config) from a slow one
-    const daemonLog = join(root, "herdr-server.log");
-    daemon = Bun.spawn([binary, "--session", session, "server"], { env, stdout: Bun.file(daemonLog), stderr: Bun.file(daemonLog) });
-    const started = Date.now() + 10_000;
+    daemon = Bun.spawn([binary, "--session", session, "server"], { env, stdout: "ignore", stderr: "ignore" });
+    const deadline = Date.now() + 10_000;
     for (;;) {
       try { await herdrRpc("session.snapshot", {}, socket); break; }
-      catch (error) {
-        if (daemon.exitCode !== null || Date.now() >= started) {
-          const log = existsSync(daemonLog) ? readFileSync(daemonLog, "utf8").trim() : "";
-          throw new Error(`Phone QA server did not start (${daemon.exitCode !== null ? `exited ${daemon.exitCode}` : "no answer within 10s"}; last: ${(error as Error).message}): ${log || "no output"}`);
-        }
-        await Bun.sleep(50);
-      }
+      catch { if (Date.now() >= deadline) throw new Error("Phone QA server did not start"); await Bun.sleep(50); }
     }
     const created = await workspaceCreate({ cwd: root, label: "ovis-test-phone-setup" }, socket);
     workspace = created.workspace.workspace_id;
@@ -74,9 +62,7 @@ it("herdr loads the Phone setup entrypoint and keeps its QR and code visible in 
     const paneId = (await sessionSnapshot(socket)).panes.find((pane) => pane.workspace_id === workspace && pane.pane_id !== created.root_pane.pane_id)?.pane_id;
     expect(typeof paneId).toBe("string");
     let text = "";
-    // the pane's own start (bun, the plugin's sources) has a deadline of its own, not what the server's start left
-    const shown = Date.now() + 10_000;
-    while (Date.now() < shown) {
+    while (Date.now() < deadline) {
       text = (await paneRead({ paneId: paneId!, source: "visible", format: "text" }, socket)).text;
       if (text.includes("Press Enter to finish")) break;
       await Bun.sleep(50);
@@ -89,6 +75,6 @@ it("herdr loads the Phone setup entrypoint and keeps its QR and code visible in 
   } finally {
     if (workspace) await workspaceClose(workspace, socket).catch(() => undefined);
     if (daemon) { daemon.kill(); await daemon.exited; }
-    app.stop(true);
+    await app.stop(true);
   }
-}, 30_000);
+}, 15_000);

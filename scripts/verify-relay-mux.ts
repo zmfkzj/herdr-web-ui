@@ -1,7 +1,7 @@
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import ts from "typescript-api";
-import { fail, read, repo } from "./source-scan.ts";
+import { recordVerified } from "./record-verified.ts";
+import * as ts from "typescript/ast";
+import { fail, read } from "./source-scan.ts";
+import { parseSourceFile, printNode } from "./ts-api.ts";
 
 export const pinsPath = ".claude/skills/verify-relay-mux/pins.json";
 const engine = "packages/mux/relay-mux-engine.ts";
@@ -13,7 +13,7 @@ const resume = "packages/mux/relay-resume.ts";
 const slices = [
   [wire, "v1", "MAX_FRAME_BYTES WS_START_CAPACITY WS_CONTINUATION_CAPACITY LIMITS_V1"],
   [engine, "policy", "KiB MiB MUX_FLIGHT MUX_RECEIVE_RESERVATION_BYTES classify"],
-  [engine, "selection", "MuxEngine.entry MuxEngine.enqueue MuxEngine.enqueueControl MuxEngine.kick MuxEngine.fits MuxEngine.eligible MuxEngine.ordinary MuxEngine.select"],
+  [engine, "selection", "MuxEngine.entry MuxEngine.enqueue MuxEngine.enqueueControl MuxEngine.kick MuxEngine.fitsBulk MuxEngine.fits MuxEngine.ready MuxEngine.ordinary MuxEngine.control MuxEngine.select"],
   [engine, "wire", "MuxEngine.pump MuxEngine.receive MuxEngine.dispatch MuxEngine.httpFrame MuxEngine.receipt MuxEngine.consume"],
   [engine, "retirement", "MuxEngine.admit MuxEngine.dropQueue MuxEngine.dropAcceptance MuxEngine.reserve MuxEngine.release MuxEngine.cleanup MuxEngine.dispose MuxEngine.retire MuxEngine.reset"],
   [engine, "body", "HttpStream.constructor HttpStream.accept HttpStream.headers HttpStream.write HttpStream.end HttpStream.receiveData HttpStream.finishBody HttpStream.deliver HttpStream.stopRequest HttpStream.stopUpload HttpStream.failBody"],
@@ -25,10 +25,9 @@ const slices = [
   [engine, "stream", "MuxStream.constructor MuxStream.live MuxStream.reset MuxStream.fail HttpStream.fail HttpStream.cancelSource WsStream.onMessage WsStream.reject WsStream.closedByPeer WsStream.peerClosed WsStream.discardIncoming"],
 ] as const;
 
-const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed });
 /** Every declaration under a name: a getter and its setter (or overloads) are all pinned, not the last one read. */
 function declarations(file: string, source: string): Map<string, ts.Node[]> {
-  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+  const sf = parseSourceFile(file, source);
   const nodes = new Map<string, ts.Node[]>();
   const add = (name: string, node: ts.Node): void => { nodes.set(name, [...nodes.get(name) ?? [], node]); };
   for (const stmt of sf.statements) {
@@ -37,7 +36,7 @@ function declarations(file: string, source: string): Map<string, ts.Node[]> {
     } else if (ts.isFunctionDeclaration(stmt) && stmt.name) add(stmt.name.text, stmt);
     else if (ts.isClassDeclaration(stmt) && stmt.name) {
       for (const member of stmt.members) {
-        const name = ts.isConstructorDeclaration(member) ? "constructor" : member.name?.getText(sf);
+        const name = ts.isConstructorDeclaration(member) ? "constructor" : ts.getNameOfDeclaration(member)?.getText(sf);
         if (name) add(`${stmt.name.text}.${name}`, member);
       }
     }
@@ -58,7 +57,7 @@ export function computePins(source = read): Record<string, string> {
     const parts = names.split(" ").map(name => {
       const found = files[file].get(name);
       // A removed method must trip the same pin test (with the procedure), not hash stale bytes.
-      return found ? found.map(node => printer.printNode(ts.EmitHint.Unspecified, node, node.getSourceFile())).join("\n") : `<absent ${name}>`;
+      return found ? found.map(node => printNode(node)).join("\n") : `<absent ${name}>`;
     });
     pins[`${file}#${group}`] = new Bun.CryptoHasher("sha256").update(parts.join("\n")).digest("hex");
   }
@@ -71,14 +70,9 @@ export function drift(): string[] {
   return [...new Set([...Object.keys(expected), ...Object.keys(actual)])].filter(key => expected[key] !== actual[key]);
 }
 
-export const procedure = [
-  "The verified relay mux code changed in the slices below.",
-  "1. Read those decisions and .claude/skills/verify-relay-mux/README.md. Update the workload, oracle, independence argument and broken variants if their assumptions changed.",
-  "2. Run bun .claude/skills/verify-relay-mux/check.ts (or use --list, then bun .claude/skills/verify-relay-mux/check.ts <run>); all runs one after another take about five minutes. All real runs must finish; each broken run must find its named rule.",
-  "3. Investigate any unexpected path on the actual pair. Only then run bun scripts/verify-relay-mux.ts --record and commit pins.json with the change. Give the runs' results in the pull request, not in README.md.",
-].join("\n");
+export const procedure = "Check changed steps against the relay-mux explorer, then run bun scripts/verify-relay-mux.ts --record.";
 
 if (import.meta.main) {
-  if (process.argv[2] === "--record") writeFileSync(join(repo, pinsPath), `${JSON.stringify(computePins(), null, 2)}\n`);
+  if (process.argv[2] === "--record") recordVerified(pinsPath, computePins);
   else fail(drift(), procedure);
 }

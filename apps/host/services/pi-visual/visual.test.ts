@@ -74,6 +74,19 @@ describe("image review persistence",()=>{
     store.close();store=new ReviewStore(dir);expect(store.get(session,a.id).annotations).toEqual([note]);expect(store.image(session,a.id).bytes).toEqual(png);
     expect(()=>store.open(session,png,"active.svg","image/svg+xml")).toThrow();
   });
+  it("uses the host's file policy for a review, including both server state folders", async () => {
+    const state = temp(), sibling = temp(), workspace = temp();
+    const service = new PiVisualService(state, { identity: async () => ({ ...identity, cwd: workspace }) }, sibling);
+    close.push(() => service.close());
+    const url = new URL("http://localhost/api/pane/pi-visual/review/open?pane_id=p1");
+    const open = (path: string) => service.handle(new Request(url, { method: "POST", body: JSON.stringify({ source: { kind: "file", path }, session }) }), url, false);
+    for (const dir of [state, sibling, workspace]) writeFileSync(join(dir, "sample.png"), png);
+    expect((await open("sample.png")).status).toBe(200);
+    expect((await open(join(state, "sample.png"))).status).toBe(404);
+    expect((await open(join(sibling, "sample.png"))).status).toBe(404);
+    writeFileSync(join(workspace, "words.png"), "not an image");
+    expect((await open("words.png")).status).toBe(400);
+  });
   it("enforces observer and session checks on every image operation",async()=>{
     const dir=temp();let current=session;
     const svc=new PiVisualService(dir,{identity:async(_pane,expected)=>{if(expected&&expected!==current)throw new Error("changed");return {...identity,session:current};},workers:p=>({...p,observedAt:0,source:"original-pi-orche-records",workers:[],truncated:false}),image:async()=>({bytes:png,mediaType:"image/png"})});close.push(()=>svc.close());
@@ -94,6 +107,11 @@ describe("private desktop boundary",()=>{
     let now=0;const tickets=new DesktopTickets(()=>now);close.push(()=>tickets.close());
     const issued=tickets.issue(identity,request(),"binding");expect(()=>tickets.take(issued.ticket,"another")).toThrow();expect(tickets.take(issued.ticket,"binding").pane.session).toBe(session);expect(()=>tickets.take(issued.ticket,"binding")).toThrow();
     const expired=tickets.issue(identity,request(),"binding");now=31000;expect(()=>tickets.take(expired.ticket,"binding")).toThrow();
+    const ended = request(), pending = tickets.issue(identity, ended, "binding");
+    tickets.ended(identity.paneId);
+    expect(ended.password).toBe("");
+    expect(() => tickets.take(pending.ticket, "binding")).toThrow();
+    expect(() => tickets.issue(identity, request(), "binding", () => false)).toThrow("/gui view");
     expect(desktopBinding(new Request("https://local",{headers:{cookie:"token=a"}}))).not.toBe(desktopBinding(new Request("https://local",{headers:{cookie:"token=b"}})));
   });
   it("binds a browser's first terminal socket, given its stream key, as the requests it sends after it",()=>{

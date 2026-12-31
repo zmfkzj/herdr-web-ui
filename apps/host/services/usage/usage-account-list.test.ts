@@ -1,6 +1,7 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tempFolders } from "../../../../packages/protocol/fs-test-helpers.ts";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { UsageLoginFollowed, UsageLoginPrompt } from "../../../../packages/protocol/usage-login.ts";
 import type { UsageReport } from "../../../../packages/protocol/protocol.ts";
@@ -13,16 +14,15 @@ import { UsageLoginService } from "./usage-login.ts";
 import { UsageService, USAGE_PROVIDERS } from "./usage.ts";
 import { FRESH_MS, type UsageContext, type UsageProvider } from "./usage-read.ts";
 
-const roots: string[] = [];
+const newDir = tempFolders("ovis-account-list-");
 const servers: ReturnType<typeof createServer>[] = [];
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.stop();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  newDir.removeAll();
 });
 
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "ovis-account-list-"));
-  roots.push(root);
+  const root = newDir();
   const bin = join(root, "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "claude"), `#!${process.execPath}
@@ -204,8 +204,7 @@ it("sets a damaged removed-accounts list aside instead of failing the usage repo
 });
 
 it("tells what depends on the removed list of a removal written before its guard failed to let go (#3426)", async () => {
-  const state = mkdtempSync(join(tmpdir(), "ovis-account-list-"));
-  roots.push(state);
+  const state = newDir();
   let told = 0;
   const listed = { id: "claude", key: "claude:work", account: "work", plan: null, windows: [], problem: null, checked_at: null } as const;
   const list = new UsageAccountList(state, { report: async () => ({ server_time: "", providers: [listed] }) }, () => { told++; });
@@ -221,8 +220,7 @@ it("tells what depends on the removed list of a removal written before its guard
 });
 
 it("stops looking up a provider's sign-ins once its accounts are hidden in Settings or removed from Ovis", async () => {
-  const root = mkdtempSync(join(tmpdir(), "ovis-account-list-"));
-  roots.push(root);
+  const root = newDir();
   let now = 1_000;
   let searches = 0;
   const copilot: UsageProvider = {
@@ -257,8 +255,7 @@ it("stops looking up a provider's sign-ins once its accounts are hidden in Setti
 });
 
 it("reads usage after a Settings change only with Plan limits on, and only once an account is shown again", async () => {
-  const root = mkdtempSync(join(tmpdir(), "ovis-account-list-"));
-  roots.push(root);
+  const root = newDir();
   let now = 1_000;
   let searches = 0;
   let searched = Promise.withResolvers<void>();
@@ -301,8 +298,7 @@ it("reads usage after a Settings change only with Plan limits on, and only once 
 });
 
 it("keeps a legacy removed Grok slot key removed after upgrade and restores it cleanly", async () => {
-  const root = mkdtempSync(join(tmpdir(), "ovis-account-list-"));
-  roots.push(root);
+  const root = newDir();
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(join(stateDir, "usage-removed.json"), JSON.stringify({ accounts: ["grok:default"] }));
@@ -328,8 +324,7 @@ it("keeps a legacy removed Grok slot key removed after upgrade and restores it c
 });
 
 it("keeps a legacy removed workspace-only Codex key removed across sibling and future homes when restoring one home", async () => {
-  const root = mkdtempSync(join(tmpdir(), "ovis-account-list-"));
-  roots.push(root);
+  const root = newDir();
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(join(stateDir, "usage-removed.json"), JSON.stringify({ accounts: ["codex:ws-shared"] }));
@@ -385,9 +380,8 @@ it("keeps a legacy removed workspace-only Codex key removed across sibling and f
   expect(afterRemoveAgain.report.removed?.map((a) => a.key)).toEqual([placeA, placeB, placeC]);
 });
 
-it("marks peer eligibility unreliable across restarts and routine removals until the corrupt backup is cleared", async () => {
-  const root = mkdtempSync(join(tmpdir(), "ovis-account-list-"));
-  roots.push(root);
+it("marks the removed list unreliable across restarts and routine removals until the corrupt backup is cleared", async () => {
+  const root = newDir();
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(join(stateDir, "usage-removed.json"), "{not-json");
@@ -411,7 +405,7 @@ it("marks peer eligibility unreliable across restarts and routine removals until
   };
   const first = new UsageAccountList(stateDir, stub);
   const r1 = await first.reportWithStatus();
-  // Local recovery still lists the accounts, while peer sync eligibility stays unreliable
+  // Local recovery still lists the accounts, while the removed list stays unreliable
   expect(r1.report.providers.map((a) => a.key)).toEqual(["claude:acct-1", "claude:acct-2"]);
   expect(r1.removedReadable).toBe(false);
   expect(first.peerExcludedKeys()).toBeNull();
@@ -419,7 +413,6 @@ it("marks peer eligibility unreliable across restarts and routine removals until
   // Even after a server restart (fresh instance seeing missing usage-removed.json + .corrupt-* backup), stays unreliable
   const restarted = new UsageAccountList(stateDir, stub);
   expect((await restarted.reportWithStatus()).removedReadable).toBe(false);
-  expect(restarted.cachedReportWithStatus().removedReadable).toBe(false);
   expect(restarted.peerExcludedKeys()).toBeNull();
 
   // Removing an unrelated account writes a valid usage-removed.json, yet corruption protection MUST stay active
@@ -436,7 +429,7 @@ it("marks peer eligibility unreliable across restarts and routine removals until
   expect((await restartedAfterDelete.reportWithStatus()).removedReadable).toBe(false);
   expect(restartedAfterDelete.peerExcludedKeys()).toBeNull();
 
-  // Only explicitly clearing the quarantined .corrupt-* backup restores peer reliability
+  // Only explicitly clearing the quarantined .corrupt-* backup makes the list reliable again
   const backups = readdirSync(stateDir).filter((name) => name.startsWith("usage-removed.json.corrupt-"));
   expect(backups.length).toBeGreaterThan(0);
   for (const name of backups) rmSync(join(stateDir, name));
@@ -444,4 +437,139 @@ it("marks peer eligibility unreliable across restarts and routine removals until
   expect(restartedAfterDelete.peerExcludedKeys()).toEqual(new Set(["claude:acct-2"]));
 });
 
+it("removes only the account that was confirmed, also where another one signed in to the same folder since", async () => {
+  const root = newDir(), codexHome = join(root, ".codex");
+  mkdirSync(codexHome);
+  // an account that names its workspace alone is listed by its folder
+  const signIn = (email: string, workspace: string, renewed = 0) => writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ tokens: {
+    access_token: `h.${Buffer.from(JSON.stringify({ exp: 9_999_999_999 + renewed, "https://api.openai.com/auth": { chatgpt_plan_type: "plus" }, "https://api.openai.com/profile": { email } })).toString("base64url")}.s`, account_id: workspace,
+  } }));
+  signIn("first@example.test", "ws-1");
+  let now = 1_000, meanwhile: (() => void) | null = null;
+  const usage: UsageService = new UsageService({
+    home: root, env: {}, platform: "linux", now: () => now, fetch: async () => {
+      const does = meanwhile;
+      meanwhile = null;
+      does?.();
+      return Response.json({ rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18_000 } } });
+    },
+    keychain: async () => ({ status: "missing" }), run: async () => null, has: () => false,
+  }, USAGE_PROVIDERS.filter((provider) => provider.id === "codex"));
+  const state = join(root, "state");
+  mkdirSync(state);
+  const list = new UsageAccountList(state, usage);
+  /** Who the list names, and `whose` as it goes back with a removal. */
+  const told = async (refresh = false) => (await list.report(refresh)).providers.map(({ key, account, whose }) => ({ key, account, whose }))[0]!;
+  const remove = async (body: unknown) => {
+    const response = await list.handle(new Request("http://127.0.0.1/api/usage/accounts", { method: "DELETE", body: JSON.stringify(body) }));
+    return response.status === 204 ? 204 : [response.status, (await response.json()).error.code];
+  };
+  const first = await told(), account = first.key;
+  expect(first).toEqual({ key: expect.stringMatching(/^codex@[0-9a-f]{12}$/), account: "first@example.test", whose: expect.stringMatching(/^[0-9a-f]{16}$/) });
 
+  // somebody else of the same workspace
+  signIn("second@example.test", "ws-1");
+  expect(await remove({ account, shown: first.whose })).toEqual([409, "account_changed"]);
+  expect(list.removed()).toEqual([]);
+  // and the list says at once who is there
+  const second = await told();
+  expect(second).toMatchObject({ key: account, account: "second@example.test" });
+
+  // the same email in another workspace is another account, also where the list was read again before the answer
+  signIn("second@example.test", "ws-3");
+  expect(await remove({ account, shown: second.whose })).toEqual([409, "account_changed"]);
+  signIn("second@example.test", "ws-4");
+  now += 60 * 60_000;
+  const third = await told();
+  expect(third.account).toBe("second@example.test");
+  expect(await remove({ account, shown: second.whose })).toEqual([409, "account_changed"]);
+  for (const shown of [null, 3]) expect(await remove({ account, shown })).toEqual([400, "invalid_account"]);
+  expect(list.removed()).toEqual([]);
+
+  // a token that was renewed is the same account's
+  signIn("second@example.test", "ws-4", 1);
+  expect(await told(true)).toEqual(third);
+  signIn("second@example.test", "ws-4", 2);
+  expect(await remove({ account, shown: third.whose })).toBe(204);
+  expect(list.removed()).toEqual([account]);
+
+  // somebody else signs in while the numbers of the one that was confirmed are read, and is there by the end; also where
+  // another report has found them by then
+  list.restore(account);
+  for (const [email, then] of [["third@example.test", () => {}], ["fourth@example.test", () => { void usage.report(true); }]] as const) {
+    const { whose } = await told();
+    now += 60 * 60_000;
+    meanwhile = () => { signIn(email, "ws-4"); then(); };
+    expect(await remove({ account, shown: whose })).toEqual([409, "account_changed"]);
+    expect(meanwhile).toBeNull();
+    expect(list.removed()).toEqual([]);
+    expect(await told()).toMatchObject({ key: account, account: email });
+  }
+
+  // a page from before names none
+  expect(await remove({ account })).toBe(204);
+  expect(list.removed()).toEqual([account]);
+});
+
+/** The list of one provider that signs in under `root`. `told`: its one account, `anew` once the reading is old. */
+function placed(id: "codex" | "opencode", root: string) {
+  let now = 1_000;
+  const usage = new UsageService({
+    home: root, env: {}, platform: "linux", now: () => now, fetch: async () => Response.json({ rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18_000 } }, usage: { weekly: { percent: 12 } } }),
+    keychain: async () => ({ status: "missing" }), run: async () => null, has: () => false,
+  }, USAGE_PROVIDERS.filter((provider) => provider.id === id));
+  const state = join(root, "state");
+  mkdirSync(state);
+  const list = new UsageAccountList(state, usage);
+  return {
+    list,
+    told: async (anew = false) => {
+      if (anew) now += 60 * 60_000;
+      const { providers } = await list.report();
+      expect(providers).toHaveLength(1);
+      const { key, account, whose } = providers[0]!;
+      return { key, account, whose: whose! };
+    },
+    remove: async (account: string, shown: string) => (await list.handle(new Request("http://127.0.0.1/api/usage/accounts", { method: "DELETE", body: JSON.stringify({ account, shown }) }))).status,
+  };
+}
+
+/** Another sign-in comes to the same place under the same name: before the list is read again, and after. */
+async function takesOthersForOthers({ list, told, remove }: ReturnType<typeof placed>, signIn: (token: string) => void, account: string | null) {
+  signIn("one");
+  const first = await told(), { key } = first, whose = expect.stringMatching(/^[0-9a-f]{16}$/);
+  expect(first).toEqual({ key, account, whose });
+  signIn("two");
+  expect(await remove(key, first.whose)).toBe(409);
+  const second = await told();
+  expect(second).toEqual({ key, account, whose });
+  signIn("three");
+  const third = await told(true);
+  expect(third).toEqual({ key, account, whose });
+  expect(new Set([first.whose, second.whose, third.whose]).size).toBe(3);
+  expect(await remove(key, second.whose)).toBe(409);
+  expect(list.removed()).toEqual([]);
+  expect(await remove(key, third.whose)).toBe(204);
+  expect(list.removed()).toEqual([key]);
+}
+
+it("takes another Codex sign-in to the same workspace for another account where neither says which person it is", async () => {
+  const root = newDir();
+  mkdirSync(join(root, ".codex"));
+  await takesOthersForOthers(placed("codex", root), (token) => writeFileSync(join(root, ".codex", "auth.json"), JSON.stringify({ tokens: {
+    access_token: `h.${Buffer.from(JSON.stringify({ exp: 9_999_999_999, jti: token, "https://api.openai.com/auth": { chatgpt_plan_type: "team" } })).toString("base64url")}.s`, account_id: "ws-1",
+  } })), null);
+});
+
+it("takes another OpenCode sign-in to the same workspace for another account where only what its row is called names it", async () => {
+  const root = newDir(), dir = join(root, ".local", "share", "opencode");
+  mkdirSync(dir, { recursive: true });
+  await takesOthersForOthers(placed("opencode", root), (token) => {
+    rmSync(join(dir, "opencode.db"), { force: true });
+    const db = new Database(join(dir, "opencode.db"));
+    db.exec("create table session_v2 (id text primary key); create table credential (id text primary key, integration_id text, label text, active integer, time_created integer, value text)");
+    db.query("insert into credential (id, integration_id, label, active, time_created, value) values (?, 'opencode', 'Work', 1, 1, ?)")
+      .run(`cred_${token}`, JSON.stringify({ type: "oauth", access: token, expires: 9_999_999_999_999, metadata: { orgID: "wrk_1" } }));
+    db.close();
+  }, "Work");
+});

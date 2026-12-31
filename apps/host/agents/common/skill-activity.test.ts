@@ -1,20 +1,14 @@
-import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { expect, test } from "bun:test";
 import { parseClaudeTranscript } from "../../panes/conversation.ts";
 import { parseOmpTranscript } from "./transcript-records.ts";
 import { codexReadCall, codexReadSkills, hermesSkillPrompt, selectedSkill, skillInvocationPrompt, skillPromptMessage } from "./skill-activity.ts";
 import { parseHermesRows } from "../hermes/hermes.ts";
 import { parseGrokTranscript } from "../grok/grok.ts";
 import { parseAgyTranscript } from "../agy/agy.ts";
-import { devinConversation, forgetDevinState } from "../devin/devin.ts";
-import { turnSkills } from "../../../web/src/lib/skillActivity.ts";
 import type { ConversationTurn, SkillActivity } from "../../../../packages/protocol/protocol.ts";
-import { splitTurn, workFailed, workSummary } from "../../../web/src/lib/workBlocks.ts";
 import { createCodexTranscriptParser, parseCodexTranscript } from "../codex/codex-transcript-parser.ts";
 
+const skillsOf = (turn: ConversationTurn | undefined): SkillActivity[] => turn!.parts.flatMap((part) => part.kind === "skill" ? [part.skill] : part.kind === "tool" && part.skill ? [part.skill] : []);
 const lines = (rows: unknown[]) => rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
 const response = (payload: unknown) => ({ type: "response_item", timestamp: "2026-09-27T00:00:01Z", payload });
 const prompt = response({ type: "message", role: "user", content: [{ type: "input_text", text: "Please review" }] });
@@ -25,25 +19,23 @@ const result = (id: string, isError = false) => ({ type: "user", message: { cont
 
 test("Claude records skill request, invocation and failure without claiming task completion", () => {
   const first = parseClaudeTranscript(lines([call("one", "plugin:review")]));
-  expect(turnSkills(first[0]!.parts)).toEqual([{ name: "plugin:review", evidence: "invocation", status: "requested" }]);
+  expect(skillsOf(first[0])).toEqual([{ name: "plugin:review", evidence: "invocation", status: "requested" }]);
   const complete = parseClaudeTranscript(lines([call("one", "plugin:review"), result("one"), call("two", "deploy"), result("two", true)]));
-  expect(turnSkills(complete[0]!.parts)).toEqual([
+  expect(skillsOf(complete[0])).toEqual([
     { name: "plugin:review", evidence: "invocation", status: "loaded" },
     { name: "deploy", evidence: "invocation", status: "failed" },
   ]);
-  expect(workSummary(complete[0]!.parts)).toBe("2 skills");
-  expect(workFailed(complete[0]!.parts)).toBe(1);
   expect(complete[0]?.parts[0]).toMatchObject({ kind: "tool", summary: "plugin:review", input: expect.stringContaining("plugin:review") });
   const mention = parseClaudeTranscript(lines([{ type: "assistant", message: { content: [{ type: "text", text: "Maybe use review" }, { type: "tool_use", name: "Read", input: { file_path: "/notes/review.txt" } }] } }]));
-  expect(turnSkills(mention[0]!.parts)).toEqual([]);
+  expect(skillsOf(mention[0])).toEqual([]);
 });
 
 test("Codex selected instructions become assistant skill evidence, not a user bubble or exposed prompt", () => {
   const turns = parseCodexTranscript(lines([prompt, selected, selected, response({ type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Reviewed" }] })]));
   expect(turns.map((turn) => turn.role)).toEqual(["user", "assistant"]);
-  expect(turnSkills(turns[1]!.parts)).toEqual([{ name: "review", path: "/skills/review/SKILL.md", evidence: "instructions", status: "loaded" }]);
+  expect(skillsOf(turns[1])).toEqual([{ name: "review", path: "/skills/review/SKILL.md", evidence: "instructions", status: "loaded" }]);
   expect(JSON.stringify(turns)).not.toContain("PRIVATE INSTRUCTIONS");
-  expect(splitTurn(turns[1]!.parts).answer).toEqual([{ kind: "text", text: "Reviewed", phase: "final_answer" }]);
+  expect(turns[1]!.parts.filter((part) => part.kind === "text")).toEqual([{ kind: "text", text: "Reviewed", phase: "final_answer" }]);
   const mixed = parseCodexTranscript(lines([response({ type: "message", role: "user", content: [{ type: "input_text", text: "Actual prompt" }, { type: "input_text", text: envelope }] })]));
   expect(mixed.map((turn) => turn.role)).toEqual(["user", "assistant"]);
   expect(selectedSkill("Please explain " + envelope)).toBeNull();
@@ -72,10 +64,10 @@ test("Codex literal read calls update immutable snapshots on success/failure and
   const parser = createCodexTranscriptParser();
   parser.write(lines([prompt, read]));
   const pending = parser.snapshot();
-  expect(turnSkills(pending[1]!.parts)[0]?.status).toBe("requested");
+  expect(skillsOf(pending[1])[0]?.status).toBe("requested");
   parser.write(lines([done]));
-  expect(turnSkills(parser.snapshot()[1]!.parts)[0]?.status).toBe("failed");
-  expect(turnSkills(pending[1]!.parts)[0]?.status).toBe("requested");
+  expect(skillsOf(parser.snapshot()[1])[0]?.status).toBe("failed");
+  expect(skillsOf(pending[1])[0]?.status).toBe("requested");
   for (const cmd of ["echo /skills/review/SKILL.md", "rg SKILL.md /skills", "cat $ROOT/review/SKILL.md", "cat /skills/review/SKILL.md > /tmp/out", "printf 'cat /skills/review/SKILL.md'", "cat /notes/README.md", "git diff -- /skills/review/SKILL.md"]) {
     expect(codexReadCall("exec_command", { cmd })).toBeNull();
   }
@@ -86,7 +78,7 @@ test("skill evidence is scoped to each turn and clear removes previous Claude sk
   const clear = { type: "user", message: { role: "user", content: "<command-name>/clear</command-name>" } };
   expect(parseClaudeTranscript(lines([call("one", "review"), result("one"), clear]))).toEqual([]);
   const turns = parseCodexTranscript(lines([prompt, selected, response({ type: "message", role: "user", content: "Another request" }), response({ type: "message", role: "assistant", content: "No skill" })]));
-  expect(turnSkills(turns.at(-1)!.parts)).toEqual([]);
+  expect(skillsOf(turns.at(-1))).toEqual([]);
 });
 
 test("late native read events from another Codex turn do not attach to the current answer", () => {
@@ -96,7 +88,7 @@ test("late native read events from another Codex turn do not attach to the curre
     { type: "event_msg", payload: { type: "item_completed", turn_id: "old", item: { type: "CommandExecution", id: "late", status: "completed", exit_code: 0, parsed_cmd: [{ type: "read", path: "/skills/old/SKILL.md" }] } } },
     response({ type: "message", role: "assistant", content: "Current answer" }),
   ]));
-  expect(turnSkills(turns.at(-1)!.parts)).toEqual([]);
+  expect(skillsOf(turns.at(-1))).toEqual([]);
 });
 
 test("Codex tool and native read records count one skill and keep the tool output", () => {
@@ -107,8 +99,7 @@ test("Codex tool and native read records count one skill and keep the tool outpu
     response({ type: "function_call_output", call_id: "read", output: "Process exited with code 0\nInstructions" }),
   ]));
   expect(turns[1]!.parts).toHaveLength(1);
-  expect(turnSkills(turns[1]!.parts)).toHaveLength(1);
-  expect(workSummary(turns[1]!.parts)).toBe("1 skill");
+  expect(skillsOf(turns[1])).toHaveLength(1);
   expect(turns[1]!.parts[0]).toMatchObject({ output: expect.stringContaining("Instructions"), skill: { status: "loaded" } });
 });
 
@@ -124,9 +115,9 @@ test("an omo/omp skill invocation reads as the request, with the skill on it", (
   const turns = parseOmpTranscript(lines([piUser(text), piAnswer("On it.")]));
   expect(turns.map((turn) => turn.role)).toEqual(["user", "assistant"]);
   expect(turns[0]!.parts).toEqual([{ kind: "text", text: "compare the three apps" }, { kind: "skill", skill: loaded("ulw-research") }]);
-  expect(turnSkills(turns[1]!.parts)).toEqual([]);
+  expect(skillsOf(turns[1])).toEqual([]);
   expect(JSON.stringify(turns)).not.toContain("PRIVATE");
-  expect(splitTurn(turns[1]!.parts).answer).toEqual([{ kind: "text", text: "On it." }]);
+  expect(turns[1]!.parts).toEqual([{ kind: "text", text: "On it." }]);
 });
 
 test("chained skill invocations and a request-less one", () => {
@@ -150,8 +141,8 @@ test("the skill stays on its message wherever the transcript is cut: parsed apar
   const settled = parseOmpTranscript(lines([piUser(text)]));
   const live = parseOmpTranscript(lines([piUser("also check the docs"), piAnswer("On it.")]));
   expect([...settled, ...live].map((turn) => turn.role)).toEqual(["user", "user", "assistant"]);
-  expect(turnSkills(settled[0]!.parts)).toEqual([loaded("ulw-research")]);
-  expect(turnSkills(live[1]!.parts)).toEqual([]);
+  expect(skillsOf(settled[0])).toEqual([loaded("ulw-research")]);
+  expect(skillsOf(live[1])).toEqual([]);
 });
 
 test("a standalone .md skill (pi --skill review.md) is a skill too", () => {
@@ -159,19 +150,17 @@ test("a standalone .md skill (pi --skill review.md) is a skill too", () => {
   expect(skillInvocationPrompt(text)).toEqual({ skills: [{ name: "review", path: "/home/u/skills/review.md", evidence: "instructions", status: "loaded" }], request: "" });
 });
 
-for (const agent of ["omp", "gjc"]) {
-  test(`${agent}'s recorded skill-prompt becomes one user invocation without a notice`, async () => {
-    const fixture = await Bun.file(new URL(`../../fixtures/skill-invocations/${agent}.jsonl`, import.meta.url)).text();
-    const turns = parseOmpTranscript(fixture);
-    const users = turns.filter((turn) => turn.role === "user");
-    expect(users).toHaveLength(1);
-    expect(users[0]?.parts).toEqual([
-      { kind: "text", text: "/skill:probe-skill hello" },
-      { kind: "skill", skill: { name: "probe-skill", path: expect.stringMatching(/\/probe-skill\/SKILL\.md$/), evidence: "instructions", status: "loaded" } },
-    ]);
-    expect(turns.flatMap((turn) => turn.parts).filter((part) => part.kind === "notice")).toEqual([]);
-  });
-}
+test("omp's recorded skill-prompt becomes one user invocation without a notice", async () => {
+  const fixture = await Bun.file(new URL("../../fixtures/skill-invocations/omp.jsonl", import.meta.url)).text();
+  const turns = parseOmpTranscript(fixture);
+  const users = turns.filter((turn) => turn.role === "user");
+  expect(users).toHaveLength(1);
+  expect(users[0]?.parts).toEqual([
+    { kind: "text", text: "/skill:probe-skill hello" },
+    { kind: "skill", skill: { name: "probe-skill", path: expect.stringMatching(/\/probe-skill\/SKILL\.md$/), evidence: "instructions", status: "loaded" } },
+  ]);
+  expect(turns.flatMap((turn) => turn.parts).filter((part) => part.kind === "notice")).toEqual([]);
+});
 
 test("a skill-prompt without args still records its invocation", () => {
   expect(skillPromptMessage({ type: "custom_message", customType: "skill-prompt", details: { name: "probe-skill" } })).toEqual({
@@ -284,49 +273,4 @@ test("Antigravity's invoked skill comes from its metadata block, never from the 
 test("Antigravity's read_file of a SKILL.md is a requested read: its ledger links no outcome to the call", async () => {
   const turns = parseAgyTranscript(await fixtureText("agy-read.jsonl"));
   expect(skillOf(turns)).toEqual([probe("requested", "instructions", "/tmp/probe-1484.onNL/probe-agy/.agents/skills/probe-skill/SKILL.md")]);
-});
-
-async function devinDb(name: string, drop: string[] = []): Promise<{ path: string; id: string; cwd: string }> {
-  const directory = mkdtempSync(join(tmpdir(), "devin-skill-"));
-  directories.push(directory);
-  const path = join(directory, "sessions.db");
-  const db = new Database(path);
-  const rows = (await fixtureText(name)).trim().split("\n").map((line) => JSON.parse(line) as { table: string; row: Record<string, string | number | null> });
-  for (const table of new Set(rows.map((entry) => entry.table))) {
-    const columns = [...new Set(rows.filter((entry) => entry.table === table).flatMap((entry) => Object.keys(entry.row)))].filter((column) => !drop.includes(column));
-    db.exec(`CREATE TABLE ${table}(${columns.join(", ")})`);
-    for (const { row } of rows.filter((entry) => entry.table === table)) db.query(`INSERT INTO ${table} VALUES (${columns.map(() => "?").join(", ")})`).run(...columns.map((column) => row[column] ?? null));
-  }
-  db.close();
-  const session = rows.find((entry) => entry.table === "sessions")!.row;
-  return { path, id: String(session.id), cwd: String(session.working_directory) };
-}
-const directories: string[] = [];
-afterEach(() => {
-  forgetDevinState();
-  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
-});
-
-test("Devin's expanded slash prompt is a loaded skill only when the session records that skill", async () => {
-  const recorded = await devinDb("devin.jsonl");
-  const users = devinConversation(recorded.id, recorded.cwd, {}, recorded.path).turns.filter((turn) => turn.role === "user");
-  expect(users.map((turn) => turn.parts)).toEqual([[{ kind: "text", text: "/probe-skill hello" }, { kind: "skill", skill: probe("loaded") }]]);
-  const older = await devinDb("devin.jsonl", ["cogs_json"]);
-  expect(skillOf(devinConversation(older.id, older.cwd, {}, older.path).turns)).toEqual([]);
-});
-
-test("Devin's skill tool call follows its recorded state", async () => {
-  const recorded = await devinDb("devin-tool.jsonl");
-  expect(skillOf(devinConversation(recorded.id, recorded.cwd, {}, recorded.path).turns)).toEqual([probe("loaded", "invocation")]);
-  const db = new Database(recorded.path);
-  db.exec("UPDATE tool_call_state SET tool_call_update_json = NULL");
-  forgetDevinState();
-  expect(skillOf(devinConversation(recorded.id, recorded.cwd, {}, recorded.path).turns)).toEqual([probe("loaded", "invocation")]);
-  db.exec("UPDATE message_nodes SET chat_message = replace(chat_message, '\"success\":true', '\"success\":false') WHERE chat_message LIKE '%chisel/tool_result_meta%'");
-  forgetDevinState();
-  expect(skillOf(devinConversation(recorded.id, recorded.cwd, {}, recorded.path).turns)).toEqual([probe("failed", "invocation")]);
-  db.exec("UPDATE sessions SET main_chain_id = (SELECT parent_node_id FROM message_nodes WHERE chat_message LIKE '%\"role\":\"tool\"%')");
-  db.close();
-  forgetDevinState();
-  expect(skillOf(devinConversation(recorded.id, recorded.cwd, {}, recorded.path).turns)).toEqual([probe("requested", "invocation")]);
 });

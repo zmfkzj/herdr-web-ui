@@ -1,10 +1,11 @@
 /**
  * Ovis's own settings files, as the plugin reads them: `env` and `.env` in its config dir. apps/cli/plugin.ts reads them
- * at import, and `ovis tui` reads them without that import (apps/cli/plugin-tui.ts).
+ * at import.
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { adoptLegacyEnv, RENAMED } from "../host/platform/legacy-env.ts";
+import { ownFolder } from "./setup/places.ts";
 
 /**
  * Read in this order, so `.env` wins: `env` is what this plugin read first, `.env` is what herdr's
@@ -14,18 +15,8 @@ export const ENV_FILES = ["env", ".env"];
 export const PLUGIN_ID = "devswha.ovis";
 export const LEGACY_PLUGIN_ID = "devswha.herdr-web-ui";
 
-/** An installed launcher from before the app's first start after an upgrade has only its config directory. */
-export function desktopCommandRecord(env: Readonly<Record<string, string | undefined>>): string | undefined {
-  const config = env["HERDR_PLUGIN_CONFIG_DIR"];
-  return env["OVIS_DESKTOP_COMMAND_RECORD"] ?? (config && join(dirname(config), "desktop.json"));
-}
-
 /** the dir under its Ovis name, or under the name before the rename while only that one exists */
-export function ownDir(parent: string): string {
-  const legacy = join(parent, "herdr-web-ui");
-  const next = join(parent, "ovis");
-  return existsSync(next) || !existsSync(legacy) ? next : legacy;
-}
+export const ownDir = ownFolder;
 
 /** `KEY=value` lines of one settings file */
 export function readEnvFile(file: string): Record<string, string> {
@@ -92,7 +83,7 @@ function writeNew(path: string, data: string | Buffer, mode: number): void {
  * new one keeps that mode, owner-only where `added` holds a value it did not (it may be the token), and is owner-only
  * where there was none, as the installer writes it.
  */
-function replaceFile(file: string, text: string, added: boolean): void {
+export function replaceFile(file: string, text: string, added: boolean): void {
   const old = existsSync(file) ? statSync(file).mode & 0o777 : null;
   if (old === null) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   else writeNew(`${file}.bak`, readFileSync(file), old);
@@ -102,7 +93,7 @@ function replaceFile(file: string, text: string, added: boolean): void {
 }
 
 /** `name=value` as readEnvFile reads `value` back: quoted where it would trim or strip it unquoted; null where no line can hold it. */
-function envLine(name: string, value: string): string | null {
+export function envLine(name: string, value: string): string | null {
   if (/[\r\n]/.test(value)) return null;
   return `${name}=${value.trim() !== value || /^["']|["']$/.test(value) ? `"${value}"` : value}\n`;
 }

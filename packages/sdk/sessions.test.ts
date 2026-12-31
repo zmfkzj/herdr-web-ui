@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createNativeClient } from "./core.ts";
-import { createOvisClient, createSurface } from "./index.ts";
+import { createOvisClient, createSurface, toOvisError } from "./index.ts";
 import type { OvisTransport } from "./transport.ts";
 
 const model = { via: "codex", models: [], efforts: [], current: { model: "old", effort: null } } as const;
@@ -55,7 +55,89 @@ function httpHost(...answers: Response[]) {
   return { calls, transport };
 }
 
+describe("native tasks", () => {
+  const native = { from: "A", key: "first", agent: "codex", prompt: "Review the diff" } as const;
+  const parentId = "12345678-1111-4aaa-80a0-000000000123";
+
+  it("preserves native endpoints and task grouping", async () => {
+    const { calls, transport } = httpHost(...Array.from({ length: 3 }, () => Response.json({ id: "native" })));
+    const pc = createNativeClient({ transport });
+    await pc.tasks.start({ ...native, backend: "native", parentId });
+    const target = { machineId: "local", paneId: "B", binding: "selection" };
+    await pc.tasks.assign({ ...native, to: "B", target, parentId });
+    await pc.tasks.cancel("native", { by: "A" });
+    expect(calls).toEqual([
+      { path: "/api/native-tasks/start", body: { ...native, parentId }, method: "POST" },
+      { path: "/api/native-tasks/assign", body: { ...native, parentId, to: "B", target: "selection" }, method: "POST" },
+      { path: "/api/native-tasks/cancel", body: { id: "native", by: "A" }, method: "POST" },
+    ]);
+  });
+
+  it("refuses indirect task access and unknown launch options before calling the host", async () => {
+    const { calls, transport } = httpHost();
+    await using sdk = createOvisClient({ transport });
+    const remote = sdk.machine("away");
+    const target = { machineId: "local", paneId: "B", binding: "selected" };
+    const assign = { ...native, to: "B", target };
+    for (const request of [
+      () => remote.tasks.start(native), () => remote.tasks.assign(assign), () => remote.tasks.list(),
+      () => remote.tasks.read("id"), () => remote.tasks.wait("id"), () => remote.tasks.cancel("id", { by: "A" }),
+      () => remote.tasks.report("id", { by: "B", outcome: "completed", summary: "ok" }),
+    ]) await expect(request()).rejects.toMatchObject({ code: "task_remote_unsupported" });
+    for (const invalid of [
+      { ...native, backend: "unknown" }, { ...native, parentId: "unverified" },
+      { ...native, surface: "default" }, { ...native, permission: "read-only" },
+    ]) await expect(sdk.tasks.start(invalid as never)).rejects.toMatchObject({ kind: "usage" });
+    await expect(sdk.tasks.assign({ ...assign, borrow: "full-access" } as never)).rejects.toMatchObject({ kind: "usage" });
+    await expect(sdk.tasks.assign({ ...assign, target: { ...target, machineId: "away" } })).rejects.toMatchObject({ code: "pending_target_changed" });
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("native Ovis sessions", () => {
+  it("finds a pane that moved by the ID its programs still have, as Herdr answers for it", async () => {
+    const own = { pane_id: "w2:p2", terminal_id: "t", workspace_id: "w2", tab_id: "w2:t2", cwd: "/repo" };
+    const roster = () => Response.json({ snapshot: { panes: [own, { ...own, pane_id: "w1:p1", terminal_id: "other" }] } });
+    const read = (pane_id: string) => Response.json({ read: { pane_id, text: "" } });
+    const { calls, transport } = httpHost(roster(), read("w2:p2"), roster(), read("w9:p9"), roster(), Response.json({ error: { code: "pane_not_found" } }, { status: 404 }));
+    const pc = createNativeClient({ transport });
+    expect(await pc.sessions.self({ paneId: "w1:p2", cwd: "/repo" })).toEqual({ paneId: "w2:p2", terminalId: "t", workspaceId: "w2", tabId: "w2:t2" });
+    for (let times = 0; times < 2; times++) await expect(pc.sessions.self({ paneId: "w1:p2", cwd: "/repo" })).rejects.toMatchObject({ code: "self_unconfirmed" });
+    expect(calls).toHaveLength(6);
+  });
+
+  it("says that it was stopped or got no answer while it looks for a moved pane, not that the pane is another's", async () => {
+    const roster = { snapshot: { panes: [{ pane_id: "w2:p2", terminal_id: "t", workspace_id: "w2", tab_id: "w2:t2", cwd: "/repo" }] } };
+    const over = new AbortController();
+    const reads = [
+      () => { over.abort(); return Promise.reject(over.signal.reason as Error); },
+      () => Promise.resolve(Response.json({ error: { code: "bridge_down" } }, { status: 502 })),
+      () => Promise.resolve(Response.json({ error: { code: "unauthorized" } }, { status: 401 })),
+    ];
+    const transport: OvisTransport = {
+      openSocket(path) { throw new Error(`Unexpected socket ${path}`); },
+      fetch: path => path.startsWith("/api/pane/read") ? reads.shift()!() : Promise.resolve(Response.json(roster)),
+    };
+    const pc = createNativeClient({ transport });
+    const self = (signal?: AbortSignal) => pc.sessions.self({ paneId: "w1:p2", cwd: "/repo", signal }).then(() => "found", (error: unknown) => toOvisError(error).kind);
+    expect([await self(over.signal), await self(), await self()]).toEqual(["timeout", "unreachable", "unauthorized"]);
+  });
+
+  it("resolves only an unambiguous local pane with matching terminal and folder, independently of focus", async () => {
+    const own = { pane_id: "p", terminal_id: "t", workspace_id: "w", tab_id: "edit", cwd: "/repo" };
+    const answer = (...panes: unknown[]) => Response.json({ snapshot: { panes } });
+    const { calls, transport } = httpHost(answer({ ...own, pane_id: "other", terminal_id: "other", focused: true }, own),
+      answer(own, own), answer(own), answer(own));
+    const pc = createNativeClient({ transport });
+    expect(await pc.sessions.self({ terminalId: "t", cwd: "/link", physicalCwd: "/repo" }))
+      .toEqual({ paneId: "p", terminalId: "t", workspaceId: "w", tabId: "edit" });
+    await expect(pc.sessions.self({ terminalId: "t", cwd: "/repo" })).rejects.toMatchObject({ code: "self_unconfirmed" });
+    await expect(pc.sessions.self({ paneId: "p", cwd: "/other" })).rejects.toMatchObject({ code: "self_unconfirmed" });
+    await expect(pc.sessions.self({ paneId: "p", terminalId: "other", cwd: "/repo" })).rejects.toMatchObject({ code: "self_unconfirmed" });
+    await expect(pc.sessions.self({ cwd: "/repo" })).rejects.toMatchObject({ code: "invalid_self" });
+    expect(calls.map(call => call.path)).toEqual(Array(4).fill("/api/session/passive"));
+  });
+
   it("binds a remote target to the observed selection and leaves an unconfirmed Codex thread untargetable", async () => {
     const reported = (selection: unknown) => {
       const agent_session = { agent: "codex", kind: "id", value: "thread", source: "ovis:codex", selection };
@@ -73,6 +155,38 @@ describe("native Ovis sessions", () => {
     for (const _ of invalid) expect((await sessions.list())[0]!.target).toBeNull();
   });
 
+  it("takes a Claude Code or Pi target from the host's own confirmation, never from a reported session", async () => {
+    const pane = (agent: string) => ({ pane_id: agent, workspace_id: "w", tab_id: "t", terminal_id: `term-${agent}`, agent_status: "idle", agent,
+      agent_session: { agent, kind: "id", value: "reported", source: `herdr:${agent}` } });
+    const roster = { ...snapshot, agents: [{ pane_id: "claude", agent: "claude" }, { pane_id: "pi", agent: "pi" }], panes: [pane("claude"), pane("pi")] };
+    // An older host answers the roster alone. A newer one names what it confirmed beside it.
+    const { transport } = httpHost(Response.json({ snapshot: roster }), Response.json({ snapshot: roster, targets: { claude: "confirmed", pi: 7 } }));
+    await using client = createOvisClient({ transport });
+    expect((await client.sessions.list()).map(row => row.target)).toEqual([null, null]);
+    const rows = await client.sessions.list();
+    expect(rows.map(row => row.target)).toEqual([{ machineId: "local", paneId: "claude", binding: "confirmed" }, null]);
+    expect(rows.map(row => row.session?.value)).toEqual(["reported", "reported"]);
+  });
+
+  it("names the host's reason for a row it can give no target, and never beside a target", async () => {
+    const refusal = { code: "platform_unsupported", message: "why" };
+    const roster = { ...snapshot, panes: [{ ...snapshot.panes[1], agent_session: null }] };
+    const malformed = [null, "why", { code: "platform_unsupported" }, { code: "", message: "why" }];
+    const { transport } = httpHost(
+      // An older host names no reason. A newer one names it beside the roster.
+      Response.json({ snapshot: roster, targets: {} }),
+      Response.json({ snapshot: roster, targets: {}, refusals: { p: refusal } }),
+      Response.json({ snapshot, targets: {}, refusals: { p: refusal } }),
+      ...malformed.map(bad => Response.json({ snapshot: roster, targets: {}, refusals: { p: bad } })),
+    );
+    await using client = createOvisClient({ transport });
+    const row = async () => (await client.sessions.list())[0]!;
+    expect(await row()).toMatchObject({ target: null, targetRefusal: null });
+    expect(await row()).toMatchObject({ target: null, targetRefusal: refusal });
+    expect(await row()).toMatchObject({ target: { paneId: "p" }, targetRefusal: null });
+    for (const _ of malformed) expect(await row()).toMatchObject({ target: null, targetRefusal: null });
+  });
+
   it("joins agents to panes like the sidebar and keeps the chat and terminal on the same machine", async () => {
     const { transport, calls } = nativeHost();
     await using client = createOvisClient({ transport });
@@ -88,7 +202,7 @@ describe("native Ovis sessions", () => {
     expect((await live.terminal.read()).text).toBe("terminal");
     expect((await live.commands())[0]).toMatchObject({ name: "review", trigger: "$" });
     expect(calls).toEqual([
-      "GET /api/machines/worker/session/passive",
+      "GET /api/machines/worker/session/passive?targets=1",
       "GET /api/machines/worker/pane/conversation?pane_id=p&before=a%2Fb&prompts=2",
       "GET /api/machines/worker/pane/read?pane_id=p",
       "GET /api/machines/worker/pane/commands?pane_id=p",
@@ -189,4 +303,24 @@ describe("native Ovis sessions", () => {
     await expect(createNativeClient({ transport }).sessions.get("p").setModel("small"))
       .rejects.toMatchObject({ kind: "outcome_unknown", retryable: false });
   });
+});
+
+it("exposes failure and background state without changing native status or target identity", async () => {
+  const variants = [
+    { agent_status: "idle", turn_failed: true },
+    { agent_status: "done", background_wait: true },
+    { agent_status: "blocked", background_wait: true },
+    { agent_status: "future" },
+  ];
+  const { transport } = httpHost(...variants.map(fields => Response.json({
+    snapshot: { ...snapshot, panes: [{ ...snapshot.panes[1]!, ...fields }] },
+  })));
+  await using client = createOvisClient({ transport });
+  const seen = [];
+  for (const _ of variants) seen.push((await client.sessions.list())[0]!);
+  expect(seen.map(row => [row.status, row.displayStatus])).toEqual([
+    ["idle", "failed"], ["done", "waiting"], ["blocked", "blocked"], ["future", "unknown"],
+  ]);
+  expect(seen[0]!.target).not.toBeNull();
+  expect(new Set(seen.map(row => row.target?.binding)).size).toBe(1);
 });

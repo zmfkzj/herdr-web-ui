@@ -30,9 +30,9 @@ export interface MetricDefinition {
   readonly why: string;
 }
 
-const SPEED_RUNS = "5 warm-up repetitions are discarded, then 30 are measured; the result is their median and p95. A frame counts as produced at the start of the next one, so the work of drawing it is inside the time.";
+const SPEED_RUNS = "By default, five warm-up repetitions precede 30 measured samples and the result is their median and p95. A frame counts as produced at the start of the next one, so the work of drawing it is inside the time.";
 const SPEED_STACK = "An isolated herdr-core, an Ovis host process of its own and headless Chromium at 1440x900, on a bash pane with a fixed prompt.";
-const SOFTWARE_GPU = " The WebGL2 rows are drawn by a software GPU on a headless machine, so they bound the worst case and are not gated.";
+const SOFTWARE_GPU = " Check the recorded GPU before comparing WebGL2 rows across machines.";
 
 export const METRICS: readonly MetricDefinition[] = [
   {
@@ -57,7 +57,7 @@ export const METRICS: readonly MetricDefinition[] = [
   },
   {
     id: "chat.declared_share.{harness}", dimension: "chat", unit: "percent", direction: "higher", target: { kind: "exact", value: 100 },
-    procedure: "The harness's built-in command catalog as the host builds it for an empty home and folder: the share of commands whose form typed without an argument has an ending Chat knows (sent as data on the agent's own channel, an effect the host reads back, a dialog shown as a card, or a dialog Chat opens itself in place of sending, as Earlier sessions for /resume). This is what the catalog declares, not an executed result.",
+    procedure: "The harness's built-in command catalog as the host builds it for an empty home and folder: the share of commands whose form typed without an argument has an ending Chat knows (sent as data on the agent's own channel, an effect the host reads back, a dialog shown as a card, or a dialog Chat opens itself in place of sending: Earlier sessions for /resume, and the pane's model switch for a command whose row names it as its picker, where the scored host has that switch. A switch that types the agent's own command exists only on a herdr-core and not on Windows, so it counts only where this machine has the herdr-core the live dimensions run on). This is what the catalog declares, not an executed result.",
     why: "A command the user must finish in the terminal breaks the promise that a conversation can be driven from Chat.",
   },
   {
@@ -164,8 +164,7 @@ export type DimensionStatus = "ok" | "error" | "skipped" | "rejected";
 export interface Gap { readonly id: string; readonly reason: string }
 
 /**
- * One metric measured on a base tree and on this one, the two taking turns sample by sample: what counts is the
- * difference, since the machine's other work fell on both.
+ * One metric measured in alternating order on two trees. Each side is summarized separately.
  */
 export interface Pair {
   readonly base: Summary;

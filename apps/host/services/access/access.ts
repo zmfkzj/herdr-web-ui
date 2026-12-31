@@ -33,17 +33,9 @@
  * proxy that passes its own domain is asked to pair. A proxy that sends neither (nginx's bare
  * `proxy_pass` rewrites Host to the upstream address and adds nothing) cannot be told from a
  * local client: only a token closes that setup.
- *
- * Portal's own sign-in (a private link, an Ethereum wallet, an OIDC account) is one more way in,
- * and the one exception to "a token is required of everything but a paired device": a visitor it let
- * in may watch by default, with no token asked. The owner's app token and paired-device role still
- * take precedence; a Portal identity alone does not identify the owner. Invites store their role
- * server-side, never in a visitor-supplied header. Its X-Portal-User and
- * X-Portal-Auth are believed only with the proof Portal sends beside them (`portalLogin`).
  */
 import { BlockList, isIP } from "node:net";
-import { PORTAL_SIGN_INS } from "../../../../packages/protocol/portal.ts";
-import type { AccessRefusal, AccessVia, BindScope, DeviceRole, ObservedIngress, PortalLogin } from "../../../../packages/protocol/protocol.ts";
+import type { AccessRefusal, AccessVia, BindScope, DeviceRole, ObservedIngress } from "../../../../packages/protocol/protocol.ts";
 import type { DeviceMatch } from "./devices.ts";
 
 export interface AccessInput {
@@ -79,21 +71,10 @@ export interface AccessInput {
   tokenConfigured: boolean;
   /** a device cookie was confirmed by DeviceStore.match: the gate is closed to strangers */
   gated: boolean;
-  /** Portal's sign-in, when this server's Portal runs one; unset is as if it did not */
-  portal?: {
-    /** the request's X-Portal-Proof is the proof of the Portal running with a sign-in (`PortalService.vouches`) */
-    proven: boolean;
-    /** the request's X-Portal-User, as sent */
-    user: string | null;
-    /** the request's X-Portal-Auth, as sent */
-    auth: string | null;
-    /** the server's stored invitation role, never a request header; absent means watch */
-    role?: DeviceRole;
-  } | undefined;
 }
 
 export type Access =
-  | { level: "full"; via: AccessVia; role: DeviceRole; device?: DeviceMatch; login?: string; portal?: PortalLogin }
+  | { level: "full"; via: AccessVia; role: DeviceRole; device?: DeviceMatch; login?: string }
   | { level: "none"; reason: AccessRefusal };
 
 export function isLoopbackAddress(address: string): boolean {
@@ -144,6 +125,27 @@ export const inTailnet = (address: string | null | undefined): boolean => {
   return family === 4 ? tailnetIpv4.check(address!, "ipv4") : family === 6 && tailnetIpv6.check(address!, "ipv6");
 };
 
+/** A socket or bind address, including bracketed and IPv4-mapped literals, not a forwarded login header. */
+export function isTailnetAddress(address: string): boolean {
+  return inTailnet(address.trim().toLowerCase().replace(/^\[(.*)\]$/, "$1").replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, ""));
+}
+
+/** A literal decides by itself. A name (MagicDNS) counts only if it resolved solely to tailnet addresses at startup. */
+export function isTailnetBind(hostname: string, resolved?: readonly string[]): boolean {
+  const name = hostname.trim().replace(/^\[(.*)\]$/, "$1");
+  if (isIP(name)) return isTailnetAddress(name);
+  return !!resolved?.length && resolved.every(isTailnetAddress);
+}
+
+/**
+ * Private desktops may cross plain HTTP only on a direct WireGuard link (or localhost). The peer alone is
+ * insufficient on a wildcard or LAN bind. A non-loopback Host is expected, but no forwarding header is.
+ * This establishes transport security only: it never authenticates the request or changes a grant.
+ */
+export function directTailnetRequest(input: { tailnetBind: boolean; peer: string | null; headers: Headers }): boolean {
+  return input.tailnetBind && input.peer !== null && isTailnetAddress(input.peer) && !machineForwardingHeaders(input.headers);
+}
+
 /**
  * How this one request reached the server, as far as the request proves it; never how every
  * device reaches it. Tailscale's headers are only evidence where the operator declared serve the
@@ -157,7 +159,7 @@ export const inTailnet = (address: string | null | undefined): boolean => {
 export function observedIngress(input: Pick<AccessInput, "loopback" | "forwarded" | "funnel" | "tailscaleLogin" | "forwardedFor" | "owner" | "tagged" | "serveOnly"> & {
   peerKnown: boolean;
   forwardingHeaders: boolean;
-}): Exclude<ObservedIngress, "relay" | "portal"> {
+}): Exclude<ObservedIngress, "relay"> {
   if (!input.peerKnown) return "unknown";
   const tailscaleHere = input.owner !== null || input.tagged;
   const throughServe = input.serveOnly && input.loopback && tailscaleHere;
@@ -184,8 +186,9 @@ export function forwardingHeaders(headers: Headers): boolean {
 export function machineForwardingHeaders(headers: Headers): boolean {
   return forwardingHeaders(headers) || MACHINE_PROXY_HEADERS.some((name) => headers.has(name));
 }
-const MACHINE_PROXY_HEADERS = ["x-forwarded-port", "x-forwarded-server", "x-forwarded-scheme", "x-original-forwarded-for", "cf-connecting-ip",
-  "true-client-ip", "x-client-ip", "fly-client-ip", "x-envoy-external-address", "cdn-loop"];
+/** Of those, the ones that say whom the proxy serves. */
+const CLIENT_HEADERS = ["x-original-forwarded-for", "cf-connecting-ip", "true-client-ip", "x-client-ip", "fly-client-ip", "x-envoy-external-address"];
+const MACHINE_PROXY_HEADERS = [...CLIENT_HEADERS, "x-forwarded-port", "x-forwarded-server", "x-forwarded-scheme", "cdn-loop"];
 
 /** Headers a proxy adds and a browser or CLI on this PC has no reason to send; a Tailscale login is stated by a proxy too. */
 const PROXY_HEADERS = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded", "via", "tailscale-user-login"];
@@ -219,6 +222,24 @@ export function cameThroughProxy(headers: Headers): boolean {
   return host === null || !isLoopbackHost(host);
 }
 
+const near = new BlockList();
+for (const [network, bits] of [["127.0.0.0", 8], ["10.0.0.0", 8], ["172.16.0.0", 12], ["192.168.0.0", 16], ["169.254.0.0", 16], ["100.64.0.0", 10]] as const) near.addSubnet(network, bits, "ipv4");
+for (const [network, bits] of [["::1", 128], ["fc00::", 7], ["fe80::", 10]] as const) near.addSubnet(network, bits, "ipv6");
+/** An address that nobody has on the internet: of this PC itself, of a private network or of a tailnet. */
+function isNear(address: string): boolean {
+  const plain = address.trim().replace(/%.*$/, ""), kind = isIP(plain);
+  return kind !== 0 && near.check(plain, kind === 4 ? "ipv4" : "ipv6");
+}
+/**
+ * Does a request come from this PC or a network of its person's, by the address that asks and by each that a proxy on its way names?
+ * One that names nobody may have it from anywhere. A forged header only ever costs whoever sends it.
+ */
+export function comesFromNear(peer: string | null | undefined, headers: Headers): boolean {
+  // what `forwarded` says is not read here, so it is no address that is near
+  const named = ["forwarded", "x-forwarded-for", "x-real-ip", ...CLIENT_HEADERS].flatMap((name) => headers.get(name)?.split(",") ?? []);
+  return (named.length > 0 || !machineForwardingHeaders(headers)) && [peer ?? "", ...named].every(isNear);
+}
+
 /** Does the request's Host name this PC on the tailnet, by its MagicDNS name or its IPv4 address? */
 export function addressesNode(input: Pick<AccessInput, "host" | "dnsName" | "tailnetIp">): boolean {
   const name = input.host === null ? null : hostName(input.host);
@@ -249,70 +270,14 @@ tailnetIpv4.addSubnet("100.64.0.0", 10, "ipv4");
 const tailnetIpv6 = new BlockList();
 tailnetIpv6.addSubnet("fd7a:115c:a1e0::", 48, "ipv6");
 
-/** Is this address (bracketed, IPv4-mapped or plain) one Tailscale assigns to tailnet nodes? */
-export function isTailnetAddress(address: string): boolean {
-  const plain = address.trim().toLowerCase().replace(/^\[(.*)\]$/, "$1").replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, "");
-  const family = isIP(plain);
-  return family === 4 ? tailnetIpv4.check(plain, "ipv4") : family === 6 && tailnetIpv6.check(plain, "ipv6");
-}
-
-/**
- * Is the server bound only to tailnet addresses? `hostname` is HOST as Bun was given it: an
- * address literal decides by itself; a name (this PC's MagicDNS name, `pc.tailnet.ts.net`) counts
- * when every address it resolved to at startup (`resolved`) is a tailnet one. Not resolved yet,
- * or a wildcard, LAN or loopback bind: false.
- */
-export function isTailnetBind(hostname: string, resolved?: readonly string[]): boolean {
-  const name = hostname.trim().replace(/^\[(.*)\]$/, "$1");
-  if (isIP(name)) return isTailnetAddress(name);
-  return !!resolved && resolved.length > 0 && resolved.every(isTailnetAddress);
-}
-
-/**
- * Did this request reach the server straight over Tailscale's WireGuard tunnel? The server is
- * bound to this PC's tailnet address (`isTailnetBind`: HOST=100.x.y.z or its MagicDNS name), so
- * nothing but tailscaled delivers to it, the peer is a tailnet node (Tailscale's firewall rules
- * drop tailnet-sourced packets arriving on any other interface), and no proxy header says it
- * relayed someone else (the Host names the tailnet node, so `cameThroughProxy`'s Host test does
- * not apply). Such a connection is encrypted end to end like HTTPS, though the browser sees plain
- * `http:`. A wildcard or LAN bind never counts: the peer address alone is not proof there.
- */
-export function directTailnetRequest(input: { tailnetBind: boolean; peer: string | null; headers: Headers }): boolean {
-  return input.tailnetBind && input.peer !== null && isTailnetAddress(input.peer)
-    && !PROXY_HEADERS.some((name) => input.headers.has(name));
-}
-
-/**
- * Who Portal's sign-in let in. A header proves nothing by itself: any other way to this port
- * (`tailscale serve`, another proxy, a local client) lets a visitor type X-Portal-User and
- * X-Portal-Auth. So Portal also sends X-Portal-Proof, a secret made for each of its launches that
- * only this server and that Portal have (it is in the Portal's environment), and drops a visitor's
- * copy; the identity counts only with it (`portal.proven`). Without it, or with a wrong one, the
- * headers are ignored and the request meets the token rules like any other. The values must also be
- * shaped as Portal makes them.
- *
- * The proof is as private as the token: a process that can read this server's or Portal's
- * environment can read OVIS_TOKEN too.
- */
-export function portalLogin(input: Pick<AccessInput, "portal">): PortalLogin | null {
-  const { portal } = input;
-  if (portal === undefined || !portal.proven) return null;
-  const { user, auth } = portal;
-  const method = PORTAL_SIGN_INS.find((candidate) => candidate === auth);
-  if (user === null || method === undefined || !/^[\x20-\x7e]{1,260}$/.test(user) || user !== user.trim()) return null;
-  // a wallet is its address; an OIDC account is an email or sub:<id>; a link is whatever its name is
-  if (method === "siwe" ? !/^0x[0-9a-f]{40}$/i.test(user) : method === "oidc" && !user.startsWith("sub:") && !user.includes("@")) return null;
-  return { user, method };
-}
-
 /**
  * The owner, from any device he signed in or paired himself, for actions that change what runs on this PC's PCs
  * (updates, installs, approving a setup, server/machine-api.ts): a driving sign-in on this PC, its token, its
  * Tailscale login, or a driving device paired with this install, directly or over the relay (his phone, his other
- * PCs). Never a visitor of an open install (nothing paired), a Portal visitor, or a device that only watches.
+ * PCs). Never a visitor of an open install (nothing paired) or a device that only watches.
  */
 export function ownerAccess(access: Access): boolean {
-  return access.level === "full" && access.role === "drive" && access.via !== "open" && access.via !== "portal";
+  return access.level === "full" && access.role === "drive" && access.via !== "open";
 }
 
 /**
@@ -320,7 +285,7 @@ export function ownerAccess(access: Access): boolean {
  * proof is that device. The caller on the owner's socket (`<state folder>/serve.sock`, which the kernel lets
  * only this account and root connect to) is the local owner, while its Host is exactly `localhost` and no
  * forwarding or identity header shows a proxy in front of the socket: a forwarder is not the owner. Anybody
- * else is nobody: no token, device cookie, Tailscale login, Portal identity or open install counts there.
+ * else is nobody: no token, device cookie, Tailscale login or open install counts there.
  */
 export function decideMachineAccess(input: { relayPeer?: DeviceMatch | undefined; ownerSocket: boolean; host: string | null; forwarded: boolean }): Access {
   if (input.relayPeer !== undefined) return { level: "full", via: "relay", role: input.relayPeer.role, device: input.relayPeer };
@@ -332,9 +297,6 @@ export function decideAccess(input: AccessInput): Access {
   if (input.relayPeer !== undefined) return { level: "full", via: "relay", role: input.relayPeer.role, device: input.relayPeer };
   if (input.tokenMatched) return { level: "full", via: "token", role: "drive" };
   if (input.device !== null) return { level: "full", via: "device", role: input.device.role, device: input.device };
-  // before the token gate below, which holds every other way in: Portal's sign-in replaces the token
-  const portal = portalLogin(input);
-  if (portal !== null) return { level: "full", via: "portal", role: input.portal?.role ?? "watch", portal };
   // before the login header: a token must hold against a header a visitor can send through another proxy
   if (input.tokenConfigured) return { level: "none", reason: "token_required" };
   // the identity header is only worth something from the local tailscaled, never from a LAN client

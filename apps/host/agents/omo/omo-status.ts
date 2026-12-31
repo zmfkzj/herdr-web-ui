@@ -41,6 +41,9 @@ import { omoAsksAfter } from "../common/omo-ask.ts";
 import { omoDetachedAfter } from "../common/omo-detached.ts";
 import { NO_JOBS, omoJobsAfter } from "../common/omo-jobs.ts";
 import { OMO_RUNNING, omoStateDir, type OmoStateOptions } from "./omo-state-dir.ts";
+import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
+import { noteReportsAnswered } from "../../herdr/report-clock.ts";
+import { whileItStands } from "../../platform/file-stands.ts";
 import { processAlive } from "../../platform/process-start.ts";
 export { processAlive };
 export type { OmoRest, OmoStatus } from "../common/line-status.ts";
@@ -101,6 +104,10 @@ export function omoBackgroundTasks(cwd: string, alive: (pid: number) => boolean 
   return readTasks(cwd, alive, options, false) ?? new Map();
 }
 
+interface TaskRecord { status?: unknown; parent_session_id?: unknown; host_pid?: unknown }
+/** Hundreds of them stay in a project after they ended, and all are asked for whenever one of its agents writes a line. */
+const taskRecords = whileItStands<TaskRecord>(10_000);
+
 function readTasks(cwd: string, alive: (pid: number) => boolean, options: OmoStateOptions, requireComplete: boolean): Map<string, number> | null {
   const running = new Map<string, number>();
   let dir: string;
@@ -114,7 +121,7 @@ function readTasks(cwd: string, alive: (pid: number) => boolean, options: OmoSta
   for (const name of names.slice(0, 2048)) {
     if (!name.startsWith("st_") || !name.endsWith(".json")) continue;
     try {
-      const record = JSON.parse(readFileSync(join(dir, name), "utf8")) as { status?: unknown; parent_session_id?: unknown; host_pid?: unknown };
+      const path = join(dir, name), record = taskRecords(path, () => { const { status, parent_session_id, host_pid } = JSON.parse(readFileSync(path, "utf8")) as TaskRecord; return { status, parent_session_id, host_pid }; });
       if (typeof record.status !== "string" || !OMO_RUNNING.has(record.status) || typeof record.parent_session_id !== "string") continue;
       if (typeof record.host_pid === "number" && !alive(record.host_pid)) continue;
       running.set(record.parent_session_id, (running.get(record.parent_session_id) ?? 0) + 1);
@@ -138,4 +145,17 @@ export function createOmoStatus(deps: Omit<OmoStatusDeps, OmoOwn> & Partial<Pick
     background: deps.background ?? omoBackgroundTasks,
     moveBackground: deps.moveBackground ?? deps.background ?? ((cwd) => readTasks(cwd, processAlive, {}, true)),
   });
+}
+
+/** A herdr snapshot with OmO's panes under their own status, or herdr's own answer once the read is no longer the current one. */
+export async function readOmoSnapshot(snapshot: OmoStatusDeps["snapshot"], omo: OmoStatus, current?: () => boolean): Promise<SessionSnapshot> {
+  const raw = noteReportsAnswered(await snapshot());
+  if (current?.() === false) return raw;
+  await omo.refresh(raw.panes);
+  return current?.() === false ? raw : omo.apply(raw);
+}
+
+/** Provider labels cannot revoke native OmO; only discovery can. */
+export function leftOmo(omo: OmoStatus, pane: Pick<HerdrPane, "pane_id" | "agent">): boolean {
+  return !omo.runs(pane.pane_id) && omo.named(pane.pane_id, pane.agent ?? null);
 }

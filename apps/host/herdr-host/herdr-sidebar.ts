@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import type { Machine } from "../../../packages/protocol/machines.ts";
 import type { SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { herdrConfigPath, MAX_CONFIG_BYTES, readHerdrConfig } from "../../../packages/hc/config-file.ts";
-import { isBackgroundRole, PANE_TOKEN_NAME, paneTokenRuleMatches, paneTokenSpecs, type AgentRowTokens, type PaneTokenRule, type PaneTokenSpec, ROLE_TOKEN } from "../../../packages/protocol/pane-tokens.ts";
+import { isBackgroundRole, PANE_TOKEN_NAME, paneTokenRuleMatches, paneTokenSpecs, paneTokenValues, type AgentRowTokens, type PaneTokenRule, type PaneTokenSpec, ROLE_TOKEN } from "../../../packages/protocol/pane-tokens.ts";
 
 const POLL_MS = 5_000;
 const CACHE_TTL_MS = 2_000;
@@ -100,8 +100,8 @@ export function withoutHiddenTokens(layout: AgentRowTokens | null, machines: Mac
  * One PC's snapshot as a browser is told it, wherever it goes (#2160): the session read, the /ws
  * snapshot frame and the relayed or proxied ones, without the token values herdr's rows hide, as
  * withoutHiddenTokens tells the roster. Copied where a value leaves; the same object when none does.
- * Another Ovis server reading this PC with its bridge token gets the snapshot whole: it applies its
- * own rows, as herdr's sidebar is the client's config.
+ * The server that reads a herdr-core machine through its own (`bridgeOnly`) gets the snapshot whole: it applies
+ * its own rows, as herdr's sidebar is the client's config.
  */
 export function snapshotWithoutHiddenTokens<S extends Pick<SessionSnapshot, "panes" | "agents">>(layout: AgentRowTokens | null, snapshot: S): S {
   if (layout === null) return snapshot;
@@ -177,6 +177,9 @@ export class HerdrSidebarConfig {
     if (this.checkedAt === undefined || performance.now() - this.checkedAt >= this.cacheTtlMs) this.refresh();
     return this.layout;
   }
+
+  /** Of the values that plugins attached to a pane of `agent` those that herdr's rows show, in their order. */
+  readonly shows = (agent: string | null, tokens: Readonly<Record<string, unknown>>): string[] => paneTokenValues(this.get(), agent, tokens);
 
   subscribe(listener: (layout: AgentRowTokens | null) => void): () => void {
     this.listeners.add(listener);

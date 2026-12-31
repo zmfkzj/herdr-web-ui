@@ -1,8 +1,9 @@
+import { remember } from "../../platform/remember.ts";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 
 import type { ConversationMetadata, ConversationPart, ConversationTurn, HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { agentGet, paneProcessInfo } from "../../herdr/client.ts";
@@ -101,7 +102,33 @@ export function hermesHomeInPsLine(text: string): string | null {
   return [...text.matchAll(/(?:^|\s)HERMES_HOME=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)/g)].at(-1)?.[1] || null;
 }
 
-/** The HERMES_HOME a process started with, cached because a process's environment does not change. */
+// The installed launcher sets HERMES_HOME after exec, invisible to Linux /proc/environ.
+async function launcherProfileHome(argv: readonly string[], home: string | null): Promise<string | null> {
+  if (!home || !isAbsolute(home) || argv[2] !== "-c" || !isHermesInstalledLauncher(argv)) return null;
+  // Resuming can put the session ID before the profile. Skip only known launcher
+  // options so a prompt, subcommand or argument after -- cannot select a store.
+  let i = 4;
+  while (i < argv.length) {
+    const arg = argv[i];
+    if (arg === "--cli" || arg?.startsWith("--resume=") || arg?.startsWith("-r=")) {
+      i++;
+    } else if (arg === "--resume" || arg === "-r") {
+      const id = argv[i + 1];
+      if (!id || id.startsWith("-")) return null;
+      i += 2;
+    } else break;
+  }
+  const flag = argv[i];
+  const selector = flag === "-p" || flag === "--profile" ? argv[i + 1] : flag?.match(/^--profile=(.+)$/)?.[1];
+  const name = selector?.trim().toLowerCase();
+  if (!name || name === "default" || !/^[a-z0-9_][a-z0-9_-]*$/.test(name)) return null;
+  const root = await realpath(join(home, ".hermes"));
+  const profile = join(root, "profiles", name);
+  const db = hermesDbPath(profile);
+  return await realpath(db) === db && (await stat(db)).isFile() ? profile : null;
+}
+
+/** Cache the process's own store by launcher identity. */
 export async function processHermesHome(pid: number, argv: readonly string[] = []): Promise<string | null> {
   const key = `${pid}\0${argv.join("\0")}`;
   const known = processHomes.get(key);
@@ -110,15 +137,13 @@ export async function processHermesHome(pid: number, argv: readonly string[] = [
   try {
     if (process.platform === "linux") {
       const entries = await readLinuxEnviron(pid);
-      home = entries ? envEntry(entries, "HERMES_HOME") : null;
+      if (entries) home = envEntry(entries, "HERMES_HOME") ?? await launcherProfileHome(argv, envEntry(entries, "HOME"));
     } else if (process.platform === "darwin") {
       home = hermesHomeInPsLine((await psEnvironmentLine(pid)) ?? "");
     }
     if (home === null || !isAbsolute(home) || !(await stat(home)).isDirectory()) home = null;
   } catch { home = null; }
-  processHomes.delete(key);
-  processHomes.set(key, { home, at: Date.now() });
-  if (processHomes.size > 256) processHomes.delete(processHomes.keys().next().value!);
+  remember(processHomes, key, { home, at: Date.now() }, 256);
   return home;
 }
 
@@ -145,7 +170,7 @@ export function hermesTerminalId(pid: number): string | null {
 }
 
 /** hermesTerminalId with the start of the process it names; on macOS both come from one kernel record. */
-function hermesTerminal(pid: number): { id: string; startedAt: number | null } | null {
+export function hermesTerminal(pid: number): { id: string; startedAt: number | null } | null {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   try {
     if (process.platform === "linux") {

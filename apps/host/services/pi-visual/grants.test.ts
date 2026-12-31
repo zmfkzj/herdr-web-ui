@@ -25,8 +25,23 @@ describe("/gui view grants", () => {
     grants.observe(A, "p1", "/gui view");
     const grant = grants.find(A, "p1", "W3-2")!;
     expect(grant).toMatchObject({ worker: null, at: 5 });
-    grants.take(grant);
+    expect(grants.take(grant)).toBe(true);
+    expect(grants.take(grant)).toBe(false); // a second ticket looked up the same grant while the first waited for Pi
     expect(grants.find(A, "p1", "W3-2")).toBeUndefined();
+  });
+  it("does not consume a grant that expired, was withdrawn or was replaced during the lookup", () => {
+    let now = 10;
+    const grants = new GuiViewGrants(() => now);
+    const claim = () => { grants.observe(A, "p1", "/gui view W1"); return grants.find(A, "p1", "W1")!; };
+    const expired = claim();
+    now += GUI_VIEW_GRANT_MS;
+    expect(grants.take(expired)).toBe(false);
+    const withdrawn = claim();
+    grants.withdraw(A, "p1", now);
+    expect(grants.take(withdrawn)).toBe(false);
+    const replaced = claim(), current = claim();
+    expect(grants.take(replaced)).toBe(false);
+    expect(grants.take(current)).toBe(true);
   });
   it("grants what Pi says it ran after an Enter, unless the typed command already granted it", () => {
     let now = 1000;

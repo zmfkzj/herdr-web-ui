@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { createServer } from "../index.ts";
 import * as herdrClient from "../herdr/client.ts";
 import { herdrRpc } from "../herdr/client.ts";
@@ -10,8 +10,9 @@ import * as pendingInput from "./pending-input.ts";
 import { OmoStatus } from "../agents/common/line-status.ts";
 import { omoSessionFolder } from "../agents/omo/omo.ts";
 import * as processEnv from "../platform/process-env.ts";
-import { foregroundChoice } from "../agents/claude/claude-selection.ts";
+import { foregroundChoice, unlessOvertaken } from "../agents/claude/claude-selection.ts";
 import * as piModule from "../agents/pi/pi.ts";
+import { heldToPiLookup, linearPiFound } from "../agents/pi/pi-lookup.fake.ts";
 import * as codexModule from "../agents/codex/codex.ts";
 import { inputLedger } from "../terminal/input-ledger.ts";
 import { CodexServers } from "../approvals/codex-servers.ts";
@@ -31,11 +32,13 @@ await mock.module("../agents/pi/pi.ts", () => ({
   piTranscriptPath: async (paneId: string, ...args: any[]) => {
     if (unavailablePiTranscripts.has(paneId)) return null;
     const path = fakePiTranscripts.get(paneId);
-    return path ? existsSync(path) ? { path } : { unwritten: { id: basename(path, ".jsonl"), path } }
-      : realPiTranscriptPath(paneId, ...args as Parameters<typeof realPiTranscriptPath> extends [string, ...infer Rest] ? Rest : never);
+    if (!path) return realPiTranscriptPath(paneId, ...args as Parameters<typeof realPiTranscriptPath> extends [string, ...infer Rest] ? Rest : never);
+    // held to what the real lookup refuses, with herdr's own record for the pane and the branch a linear Pi session selects
+    return heldToPiLookup(args[1] as piModule.PiTranscriptOptions | undefined, () => herdrClient.agentGet(paneId).catch(() => null), linearPiFound(path));
   },
 }));
 afterAll(async () => { await mock.module("../agents/pi/pi.ts", () => originalPi); });
+
 
 const fakeCodexTranscripts = new Map<string, string>();
 const realCodexHome = codexModule.paneCodexHomePlaced, realCodexRollout = codexModule.codexOpenRollout, realCodexTranscript = codexModule.codexTranscriptPath;
@@ -59,7 +62,7 @@ afterEach(() => {
 
 describe("resumable follow-up receipts (#2421)", () => {
   it.each(["sent", "discarded"] as const)("recovers a relayed Codex %s receipt without typing again or sharing it with another device", async (outcome) => {
-    const f = await setup("remote-codex-resume", "codex", "› Message\n", { bridgeToken: "fixture-bridge-token", machines: false });
+    const f = await setup("remote-codex-resume", "codex", "› Message\n", { token: "fixture-bridge-token", bridgeOnly: true, machines: false });
     const endpoint = MachineManager.prototype.endpoint;
     const remoteId = "receipt-test-remote";
     const remote = spyOn(MachineManager.prototype, "endpoint").mockImplementation(function (this: MachineManager, id: string) {
@@ -117,7 +120,7 @@ describe("resumable follow-up receipts (#2421)", () => {
   }, 25_000);
 
   it("retains a relayed Codex sent receipt for a closed owner after an explicit resend", async () => {
-    const f = await setup("remote-codex-closed-owner", "codex", "› Message\n", { bridgeToken: "fixture-bridge-token", machines: false });
+    const f = await setup("remote-codex-closed-owner", "codex", "› Message\n", { token: "fixture-bridge-token", bridgeOnly: true, machines: false });
     const endpoint = MachineManager.prototype.endpoint;
     const remoteId = "receipt-test-remote";
     const remote = spyOn(MachineManager.prototype, "endpoint").mockImplementation(function (this: MachineManager, id: string) {
@@ -331,20 +334,15 @@ describe("Ovis-origin Pi transcript receipts", () => {
     expect(settled.removed ?? []).toEqual([]);
   }, 20_000);
 
-  it("binds a production-shaped unwritten filename to its later header UUID", async () => {
+  // a write check needs the extension's branch, and a session with no message yet has none to prove (pi-ask.ts branchState)
+  it("holds a send to a production-shaped Pi session that has written nothing yet", async () => {
     const id = crypto.randomUUID();
     const transcript = join(root, `2026-10-24T01-34-00-000Z_${id}.jsonl`);
     const f = await setup("pi-unwritten", "pi", "› Message\n", {}, false, transcript);
+    const before = f.bytes();
     f.socket.send({ type: "submit", id: 900, pane_id: f.pane, text: "first", payload: "first", delivery: "immediate" });
-    expect((await f.socket.result(900)).ok).toBe(true);
-    const sent = await f.socket.wait((frame) => frame.type === "pending-messages"
-      && frame.messages.some((item: PendingMessage) => item.error?.code === "pi_transcript_pending" && item.text === "first"));
-    const receipt = sent.messages.find((item: PendingMessage) => item.error?.code === "pi_transcript_pending");
-    writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: root }) + "\n"
-      + piLine("u1", null, "user", "first"));
-    f.socket.send({ type: "conversation-watch", pane_id: f.pane, enabled: true });
-    await f.socket.wait((frame) => frame.type === "pending-messages"
-      && frame.removed?.some((item: any) => item.id === receipt.id && item.outcome === "consumed"));
+    expect(await f.socket.result(900)).toMatchObject({ ok: false, code: "input_not_ready" });
+    expect(f.bytes()).toBe(before);
   }, 20_000);
 
   it("recovers Pi's outstanding transcript confirmation for an offline follow-up", async () => {
@@ -396,15 +394,18 @@ describe("Ovis-origin Pi transcript receipts", () => {
     await f.queue(906, "/thinking high");
     await f.state("idle");
     await f.waitBytes(`${paste("/thinking high")}\r`);
+    // one that begins with the sign of its shell goes as words, behind a sign that nobody sees: Pi records that, so it has one
     f.socket.send({ type: "submit", id: 908, pane_id: f.pane, text: "!git status", payload: "!git status", delivery: "immediate" });
     expect((await f.socket.result(908)).ok).toBe(true);
-    await f.waitBytes(`${paste("!git status")}\r`);
+    await f.waitBytes(`${paste("\u200b!git status")}\r`);
+    await f.socket.wait((frame) => frame.type === "pending-messages" && frame.pane_id === f.pane
+      && frame.messages.some((item: PendingMessage) => item.request_id === 908 && item.text === "!git status" && item.error?.code === "pi_transcript_pending"), from);
     f.socket.send({ type: "submit", id: 907, pane_id: f.pane, text: "/not-a-pi-command", payload: "/not-a-pi-command", delivery: "immediate" });
     expect((await f.socket.result(907)).ok).toBe(true);
     await f.socket.wait((frame) => frame.type === "pending-messages" && frame.pane_id === f.pane
       && frame.messages.some((item: PendingMessage) => item.request_id === 907 && item.error?.code === "pi_transcript_pending"), from);
     const receipts = f.socket.seen.slice(from).flatMap((frame) => frame.type === "pending-messages" ? frame.messages as PendingMessage[] : []);
-    expect(receipts.filter((item) => ["/model", "/thinking high", "!git status"].includes(item.text) && item.error?.code?.includes("transcript"))).toEqual([]);
+    expect(receipts.filter((item) => ["/model", "/thinking high"].includes(item.text) && item.error?.code?.includes("transcript"))).toEqual([]);
   }, 20_000);
 
   it("confirms a receipt queued behind a Pi command once its record lands, each sent once and in order", async () => {
@@ -489,8 +490,10 @@ describe("Ovis-origin Pi transcript receipts", () => {
     expect(await f.socket.result(912)).toMatchObject({ ok: false, code: "pending_limit" });
     expect(f.bytes()).toBe(before);
 
+    // Pi moves to another session: its extension and herdr's own report both name the new file
     const replacement = piFile("pi-capacity-replacement");
     fakePiTranscripts.set(f.pane, replacement);
+    await herdrRpc("pane.report_agent_session", { pane_id: f.pane, source: "herdr:pi", agent: "pi", seq: 1_000_000, agent_session_path: replacement, session_start_source: "startup" });
     const mismatch = await f.another(true, true);
     await f.socket.wait((frame) => frame.type === "pending-messages" && frame.messages.some((item: PendingMessage) => item.text === "owner one" && item.error?.code === "pi_transcript_target_changed"));
     mismatch.send({ type: "ping", id: 9912 });
@@ -526,7 +529,9 @@ describe("Ovis-origin Pi transcript receipts", () => {
   }, 20_000);
 
   it("releases capacity for confirmation-unavailable receipts", async () => {
+    // a file Pi wrote without the session header a receipt anchors on: the send goes, its confirmation is unavailable
     const transcript = join(root, `not-a-production-session-${crypto.randomUUID()}.jsonl`);
+    writeFileSync(transcript, piLine("a0", null, "assistant", "working"));
     const f = await setup("pi-unconfirmed-capacity", "pi", "› Message\n", { piReceiptLimit: 1 }, false, transcript);
     f.socket.send({ type: "submit", id: 919, pane_id: f.pane, text: "unconfirmed", payload: "unconfirmed", delivery: "immediate" });
     expect((await f.socket.result(919)).ok).toBe(true);
@@ -789,7 +794,8 @@ describe("connection-owned pending input", () => {
     const record = readFileSync(path);
     if (!verified) {
       rmSync(path);
-      expect(await foregroundChoice(f.pane)).toBeNull();
+      // a roster read that saw the record may end during this one
+      expect(await unlessOvertaken(() => foregroundChoice(f.pane))).toBeNull();
     }
     const message = await f.queue(542, "session became known");
     if (!verified) writeFileSync(path, record);

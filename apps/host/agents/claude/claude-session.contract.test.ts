@@ -8,21 +8,24 @@ import { claudePaneSession } from "./transcript-claude.ts";
 import { selectedPane as paneGet } from "./claude-selection.ts";
 import { claudeProjectDir } from "./claude-store.ts";
 import { startFakePushService } from "../../services/notify/push.fake.ts";
-import { herdrRpc, workspaceClose, workspaceCreate } from "../../herdr/client.ts";
+import { herdrRpc, workspaceCreate } from "../../herdr/client.ts";
+import { privateTestHerdr } from "../../../../scripts/test-herdr.ts";
 import { pendingIdentity } from "../../core/composer.ts";
 import { samePendingIdentity } from "../../panes/pending-input.ts";
 import { selectionCurrent } from "../../panes/selection-current.ts";
 import type { ConversationResponse, HerdrPane, OmoActivity, PanePlan, ServerMessage, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 
-const root = mkdtempSync(join(tmpdir(), "herdr-claude-session-"));
+const root = mkdtempSync(join(tmpdir(), "claude-"));
 const originalHome = process.env["HOME"];
 const originalConfigDir = process.env["CLAUDE_CONFIG_DIR"];
 const NATIVE = process.platform === "linux" || process.platform === "darwin";
-const workspaces: string[] = [];
+const originalSocket = process.env["HERDR_SOCKET"];
+let herdr: Awaited<ReturnType<typeof privateTestHerdr>> | undefined;
 const FIRST = "8d8f7d39-6788-49f3-b071-e3ba985c163c";
 const SECOND = "f2f55dc4-50ad-478c-a641-bf21268a1bba";
 const NEXT = "9343d82a-890c-4a39-a4a7-33c017d496f1";
 const UNWRITTEN = "5b0c7f1e-3d2a-4c8b-9e6f-0a1b2c3d4e5f";
+const STREAMING = "b8ca4715-3668-41af-9683-bd87404c49e0";
 const project = join(root, ".claude", "projects", claudeProjectDir(root));
 let server: ReturnType<typeof createServer>;
 let first: { pane: string; pid: number };
@@ -93,7 +96,6 @@ function transcript(id: string, store = join(root, ".claude"), answer = `Answer 
 
 async function pane(id: string, configDir?: string): Promise<{ pane: string; pid: number }> {
   const created = await herdrRpc<Awaited<ReturnType<typeof workspaceCreate>>>("workspace.create", { cwd: root, label: "ovis-test-claude-session", focus: false });
-  workspaces.push(created.workspace.workspace_id);
   const paneId = created.root_pane.pane_id;
   let ready: (pid: number) => void = () => {};
   const signal = new Promise<number>((resolve) => { ready = resolve; });
@@ -117,6 +119,9 @@ async function pane(id: string, configDir?: string): Promise<{ pane: string; pid
 
 beforeAll(async () => {
   if (!NATIVE) return;
+  // Push subscriptions cover the whole session, including panes from concurrent test runs (#6655).
+  herdr = await privateTestHerdr(join(root, "h"));
+  process.env["HERDR_SOCKET"] = herdr.socket;
   delete process.env["CLAUDE_CONFIG_DIR"];
   forgetTranscriptState();
   const node = Bun.which("node");
@@ -141,6 +146,9 @@ fs.mkdirSync(store + "/sessions", { recursive: true });
 fs.writeFileSync(store + "/sessions/" + process.pid + ".json", JSON.stringify({
   pid: process.pid, sessionId, cwd: home, procStart, kind: "interactive",
 }));
+if (sessionId === "${STREAMING}") console.log(["❯ forecast", "● A cold front", "❯ next question",
+  "  ⎿  Queued · ctrl+enter to send now", "✻ Working… (5s · ↓ 75 tokens)",
+  "─".repeat(60), "❯ Press up to edit queued messages", "─".repeat(60), "  esc to interrupt"].join("\\n"));
 net.connect(Number(port), "127.0.0.1", function () { this.end(String(process.pid)); });
 process.stdin.resume();
 `);
@@ -152,15 +160,19 @@ process.stdin.resume();
 }, 15_000);
 
 afterAll(async () => {
-  await server?.stop();
-  forgetTranscriptState();
-  if (originalConfigDir === undefined) delete process.env["CLAUDE_CONFIG_DIR"];
-  else process.env["CLAUDE_CONFIG_DIR"] = originalConfigDir;
-  if (originalHome === undefined) delete process.env["HOME"];
-  else process.env["HOME"] = originalHome;
-  for (const workspace of workspaces) await workspaceClose(workspace);
-  rmSync(root, { recursive: true, force: true });
-});
+  try {
+    await server?.stop();
+  } finally {
+    forgetTranscriptState();
+    if (originalConfigDir === undefined) delete process.env["CLAUDE_CONFIG_DIR"];
+    else process.env["CLAUDE_CONFIG_DIR"] = originalConfigDir;
+    if (originalHome === undefined) delete process.env["HOME"];
+    else process.env["HOME"] = originalHome;
+    if (originalSocket === undefined) delete process.env["HERDR_SOCKET"];
+    else process.env["HERDR_SOCKET"] = originalSocket;
+    try { await herdr?.stop(); } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+}, 35_000);
 
 async function until(check: () => Promise<boolean>): Promise<void> {
   for (let attempt = 0; attempt < 100 && !(await check()); attempt++) await Bun.sleep(100);
@@ -172,6 +184,36 @@ async function read(paneId: string): Promise<ConversationResponse> {
   expect(response.status).toBe(200);
   return await response.json();
 }
+
+it.skipIf(!NATIVE)("previews a working Claude reply in detached Chat only until the transcript advances", async () => {
+  const path = join(project, `${STREAMING}.jsonl`);
+  writeFileSync(path, JSON.stringify({ type: "user", message: { content: "forecast" } }) + "\n");
+  const { pane: paneId } = await pane(STREAMING);
+  const frames = await Frames.connect(server.port);
+  try {
+    const baseline = await read(paneId);
+    expect(baseline.turns.at(-1)?.role).toBe("user");
+    frames.socket.send(JSON.stringify({ type: "conversation-watch", pane_id: paneId, enabled: true, detached: true }));
+    const preview = (frame: ServerMessage) => frame.type === "conversation-delta" && frame.pane_id === paneId && frame.claude_preview !== undefined;
+    expect(await frames.wait(preview, 0)).toMatchObject({
+      claude_preview: { text: "A cold front", history_id: baseline.history_id, transcript_bytes: baseline.transcript_bytes },
+    });
+    expect((await read(paneId)).turns).toEqual(baseline.turns);
+    const changed = (frame: ServerMessage) => frame.type === "conversation-changed" && frame.pane_id === paneId;
+    const before = frames.seen.length;
+    appendFileSync(path, JSON.stringify({ type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: "A cold front arrives." }] } }) + "\n");
+    await frames.wait(changed, before);
+    expect((await read(paneId)).turns.at(-1)?.parts).toMatchObject([{ text: "A cold front arrives." }]);
+    const after = frames.seen.length;
+    frames.socket.send(JSON.stringify({ type: "conversation-watch", pane_id: paneId, enabled: false, detached: true }));
+    frames.socket.send(JSON.stringify({ type: "conversation-watch", pane_id: paneId, enabled: true, detached: true }));
+    await frames.wait(changed, after);
+    const next = frames.seen.length;
+    appendFileSync(path, JSON.stringify({ type: "queue-operation", operation: "remove", content: "next question" }) + "\n");
+    await frames.wait(changed, next);
+    expect(frames.seen.slice(after).filter(preview)).toEqual([]);
+  } finally { frames.socket.close(); }
+}, 20_000);
 
 it.skipIf(!NATIVE)("reads each hookless Claude pane's own conversation in a shared cwd", async () => {
   const info = await herdrRpc<{ agent: { agent_session?: unknown } }>("agent.get", { target: first.pane });
@@ -512,7 +554,6 @@ function jobState(job: string, state: Record<string, unknown>): void {
  */
 async function attachPane(args: readonly string[], before?: (pane: string) => Promise<void>): Promise<{ pane: string; pid: number }> {
   const created = await herdrRpc<Awaited<ReturnType<typeof workspaceCreate>>>("workspace.create", { cwd: root, label: "ovis-test-claude-attach", focus: false });
-  workspaces.push(created.workspace.workspace_id);
   const paneId = created.root_pane.pane_id;
   await before?.(paneId);
   writeFileSync(join(root, "attach"), ATTACH_STAND_IN);

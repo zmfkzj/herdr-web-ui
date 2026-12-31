@@ -2,7 +2,6 @@ import { describe, expect, it } from "bun:test";
 
 import { AGENT_CATALOG, APPROVED_COMMANDS, CATALOG_PLATFORMS, catalogPlatform, commandProblems, meetsMinVersion, parseVersion, type AgentCatalogEntry, type InstallMethod } from "./agent-catalog.ts";
 import { COMMAND_TESTS } from "./agent-catalog-command-tests.ts";
-import { AGENT_DISPLAY_NAMES, agentDisplayName } from "./agent-names.ts";
 import { SUPPORTED_AGENT_KINDS } from "./supported-agents.ts";
 import type { UsageProviderId } from "./usage.ts";
 
@@ -14,12 +13,10 @@ const methods = (entry: AgentCatalogEntry): [string, InstallMethod][] => CATALOG
 });
 
 describe("agent catalog", () => {
-  it("has one entry for every agent Ovis supports, Command Code and Muse Code too", () => {
+  it("has one entry for every agent Ovis supports", () => {
     const ids = AGENT_CATALOG.map((entry) => entry.id);
     expect(new Set(ids).size).toBe(ids.length);
-    for (const kind of [...SUPPORTED_AGENT_KINDS, "cmd", "muse"]) expect(ids).toContain(kind);
-    expect(AGENT_DISPLAY_NAMES).toEqual(Object.fromEntries(AGENT_CATALOG.map((entry) => [entry.id, entry.name])));
-    for (const kind of ["constructor", "toString", "__proto__"]) expect(agentDisplayName(kind)).toBe(kind);
+    for (const kind of SUPPORTED_AGENT_KINDS) expect(ids).toContain(kind);
   });
 
   it("gives every entry the fields the install flow reads, in their shape", () => {
@@ -72,7 +69,6 @@ describe("agent catalog", () => {
     expect(parseVersion("codex-cli 0.163.0\n")).toBe("0.163.0");
     expect(parseVersion("omp/18.8.7\n")).toBe("18.8.7");
     expect(parseVersion("grok 1.0.67 (2fe064390d07) [stable]\n")).toBe("1.0.67");
-    expect(parseVersion("Muse Code 1.4.7 (1.4.7-R6101.1)\n")).toBe("1.4.7");
     expect(parseVersion("1.4.6\n")).toBe("1.4.6");
     expect(parseVersion("usage: tool [options]\n")).toBeNull();
     expect(meetsMinVersion("0.163.0", "0.157.0")).toBe(true);

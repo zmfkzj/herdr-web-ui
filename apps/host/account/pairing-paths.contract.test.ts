@@ -5,29 +5,11 @@
  */
 import { afterEach, expect, test } from "bun:test";
 import type { RelayDevice, RelayDeviceStore } from "../../../packages/mux/relay-device.ts";
-import { linkThisDevice, needsLink, pcAccountStatus } from "../../web/src/lib/account/join.ts";
+import { linkThisDevice } from "../../web/bridge/lib/account/link.ts";
 import { handleRequest } from "../routes/dispatch.ts";
 import { ask, ended, linkRecord, memberRow, pair, pairingPc, phone, sendLink, SERVER_ID, setUpFor, signedInWith, vouchFor, type Link, type Pc } from "./pairing.test-helpers.ts";
 
 const pcs: Pc[] = [];
-
-test("Linux relay phone pairing switches with this PC's binding, without restart", async () => {
-  const f = await pc({ server: { accountOpensAll: true, platform: "linux" } });
-  const phoneKey = await phone();
-  const code = f.devices.startPairing().code;
-  const first = await pair(f, code, phoneKey);
-  if ("error" in first) throw new Error(`Unbound phone pairing refused: ${first.error}`);
-  expect(f.app.context.services.localConfirms).toBeUndefined();
-  expect(f.devices.linkAccountKey(first.id, phoneKey.spki, phoneKey.spki, "acct_phone")).not.toBeNull();
-  expect(f.devices.account()).toBe("acct_phone");
-  expect(f.app.context.services.localConfirms).toBeDefined();
-  expect(await pair(f, f.devices.startPairing().code, await phone())).toEqual({ error: "unsupported_version" });
-  expect(f.devices.clearAccountBinding("unlisted", "account")).toBe(true);
-  expect(f.app.context.services.localConfirms).toBeUndefined();
-  expect(f.stored().find(row => row.id === first.id)).toMatchObject({ role: "drive", origin: { from: "remote", how: "code" } });
-  expect(f.stored().find(row => row.id === first.id)).not.toHaveProperty("account");
-  expect(await pair(f, f.devices.startPairing().code, await phone())).not.toHaveProperty("error");
-});
 afterEach(async () => { for (const pc of pcs.splice(0)) await pc.close(); });
 
 test("on an unbound PC a driving phone's fresh code may re-pair a locally revoked phone", async () => {
@@ -73,16 +55,11 @@ const pcFetch = (link: Link) => async (path: string, init?: RequestInit): Promis
 };
 
 for (const [where, account] of [["in an account", "acct_1"], ["in no account", undefined]] as const) {
-  test.each([false, true])(`on a Linux PC ${where}, a legacy client redeeming a local code follows the configured pairing mode (Step 2: %s)`, async accountOpensAll => {
+  test.each([false, true])(`on a Linux PC ${where}, redeeming a local code pairs directly as a driving device (Step 2: %s)`, async accountOpensAll => {
     const f = await pc({ server: { accountOpensAll, platform: "linux" }, rows: account === undefined ? [] : [(await memberRow(account)).row] });
     const code = await f.startedCode();
     const key = await phone();
     const made = await pair(f, code, key);
-    if (account !== undefined) {
-      expect(made).toEqual({ error: "unsupported_version" });
-      expect(f.stored().some(row => row.relay_public_key === key.spki)).toBe(false);
-      return;
-    }
     if ("error" in made) throw new Error(`The pairing was refused: ${made.error}`);
     expect(made.role).toBe("drive");
     // over the session that paired, with nothing more to do: a read only a device that drives gets
@@ -111,7 +88,8 @@ test("a signed-in app joins a PC set up for its account through the relay tab's 
   const saved = new SavedPairings();
   const device = await saved.update(SERVER_ID, () => ({ server_id: SERVER_ID, server_public_key: "", relay: "wss://relay.test", device_id: row.id, private_key: key.keys.privateKey, public_spki: key.spki, label: "Phone" }));
   const fetch = pcFetch(row.session);
-  expect(needsLink(await pcAccountStatus(fetch), device, "acct_1")).toBe(true);
+  const status = async (): Promise<unknown> => (await fetch("/api/account/status")).json();
+  expect(await status()).toMatchObject({ unlinked: [row.id] });
   const linked = await linkThisDevice({ fetch, device, key: { private_key: key.keys.privateKey, public_spki: key.spki }, account: "acct_1", store: saved });
   expect(linked.account).toBe("acct_1");
   // the app's account steps are these two calls, and no other came before the link
@@ -120,7 +98,7 @@ test("a signed-in app joins a PC set up for its account through the relay tab's 
   expect(await f.status()).toMatchObject({ account: "acct_1", members: 1, unlinked: [] });
   // the session that only paired ends; the one that linked goes on, with a read only a device that drives gets
   expect(await ended(row.pairing)).toBe("auth_changed");
-  expect(await pcAccountStatus(fetch)).toMatchObject({ account: "acct_1", unlinked: [] });
+  expect(await status()).toMatchObject({ account: "acct_1", unlinked: [] });
   // the code has done what it was for
   expect(f.devices.activePairing()).toBeNull();
 });

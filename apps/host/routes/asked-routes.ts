@@ -4,10 +4,13 @@ import { AGENT_CATALOG, catalogPlatform } from "../../../packages/protocol/agent
 import { handleAgentsRequest } from "./agents-routes.ts";
 import { handleAgentCatalogRequest } from "./agent-catalog-routes.ts";
 import { handleIntegrationsRequest } from "./integrations-routes.ts";
+import { handleAgentSkillsRequest } from "./agent-skills-routes.ts";
+import { appBuild } from "../services/updates/app-revision.ts";
+import { homedir } from "node:os";
 import { handleFileRequest } from "./file-routes.ts";
+import { machineFolder } from "../services/files/machine-files.ts";
 import { handleWorkspaceRequest } from "./workspace-routes.ts";
-import { defaultStateDir } from "../platform/update-state.ts";
-import type { FileSafetyScope } from "../services/files/file-view.ts";
+import { serverFileScope } from "../services/files/file-view.ts";
 import { handlePluginRequest } from "./plugin-routes.ts";
 import { handlePaneRequest } from "./pane-routes.ts";
 import { handleTasksRequest } from "./tasks-routes.ts";
@@ -20,6 +23,8 @@ import { ConversationNotStarted, ConversationUnavailable } from "../agents/commo
 import { catalogLocate, handleSideQuestionRequest } from "../panes/side-question.ts";
 import { paneContext } from "../agents/common/pane-context.ts";
 import { handleSessionHistoryRequest, handleSessionResumeRequest, SESSION_HISTORY_PATH, SESSION_RESUME_PATH } from "./session-history-routes.ts";
+import { handleStoppedSessionsRequest } from "./stopped-sessions-routes.ts";
+import { STOPPED_SESSIONS_PATH } from "../../../packages/protocol/stopped-sessions.ts";
 import { setRequestRoute } from "../platform/http.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
 import { handlePaneModelRequest } from "../panes/pane-model.ts";
@@ -38,7 +43,7 @@ function agentModelsHandler(detector: AgentDetector): ReturnType<typeof createAg
 
 /** The handlers asked in turn, each answering only the paths it knows, with the routes between them. */
 export async function askedRoutes(route: RouteRequest): Promise<RouteAnswer> {
-  const { request, url, pathname, ctx, access, bridgeAuthorized, forwarded, requestHost, client, readOnly } = route;
+  const { request, url, pathname, ctx, access, forwarded, requestHost, client, readOnly, permissions } = route;
   const { options, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, piReader, orderSequence } = ctx.services;
   const { serialize, settleAfterTyping, personTyped, machines, agents } = ctx.services.core;
   // A PC proxy sends its full token for watchers too, with an opt-out from profile refresh.
@@ -54,29 +59,34 @@ export async function askedRoutes(route: RouteRequest): Promise<RouteAnswer> {
   const integrationsResponse = await handleIntegrationsRequest(request, pathname);
   if (integrationsResponse) return integrationsResponse;
 
-  const fileScope: FileSafetyScope = {
-    stateDir: options.stateDir ?? defaultStateDir(),
-    ...(options.siblingStateDir ? { extraStateDirs: [options.siblingStateDir] } : {}),
-  };
+  const agentSkillsResponse = await handleAgentSkillsRequest(request, pathname, () => ({
+    ...options.agentSkillsUser ?? { home: homedir(), env: process.env }, version: appBuild.version(),
+  }));
+  if (agentSkillsResponse) return agentSkillsResponse;
 
-  const filesResponse = await handleFileRequest(request, url, pathname, { bridgeAuthorized, requestHost, forwarded, client, access }, fileScope);
+  const fileScope = serverFileScope(options);
+
+  const filesResponse = await handleFileRequest(request, url, pathname, { requestHost, forwarded, client, access }, fileScope, permissions.streamLifetime(ctx.services.devices));
   if (filesResponse) return filesResponse;
 
   const workspaceResponse = await handleWorkspaceRequest(request, url, pathname, ctx, ctx.services.core, () => {
     const receipt = orderSequence.moved();
     void machines?.refreshLocal();
     return receipt;
-  }, options.localFiles !== false, fileScope);
+  }, options.localFiles === false ? async (path) => options.machineFiles ? machineFolder(options.machineFiles(), path) : { path } : null, fileScope);
   if (workspaceResponse) return workspaceResponse;
 
   const pluginResponse = await handlePluginRequest(request, url, pathname, options);
   if (pluginResponse) return pluginResponse;
 
-  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals, serialize, settleAfterTyping, personTyped }, agents);
+  const paneResponse = await handlePaneRequest(request, url, pathname, {
+    ...options, approvals, serialize, settleAfterTyping, personTyped,
+    tellsAccount: (key) => ctx.services.usageAccounts.tells(key, ctx.services.preferences.get().settings),
+  }, agents);
   if (paneResponse) return paneResponse;
 
-  const { omo, gjc, claudeAgents, opencodeAgents, taskAgents, plans } = ctx.services.core.readPaneServices();
-  const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, gjc });
+  const { omo, claudeAgents, opencodeAgents, taskAgents, plans } = ctx.services.core.readPaneServices();
+  const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents });
   if (tasksResponse) return tasksResponse;
 
   // a GET a watching device may make on purpose: a subagent's prose and tool-call arguments (which can carry file
@@ -120,6 +130,11 @@ export async function askedRoutes(route: RouteRequest): Promise<RouteAnswer> {
     setRequestRoute(SESSION_RESUME_PATH);
     // agent.start can legitimately take a minute; Bun's default idle timeout is shorter
     return handleSessionResumeRequest(request, { readOnly, agents, stores: { codexHome: options.codexHome, opencodeDb: options.opencodeDb, hermesHome: options.hermesHome }, holdOpen: (seconds) => ctx.timeout(request, seconds) });
+  }
+
+  if (pathname === STOPPED_SESSIONS_PATH) {
+    setRequestRoute(STOPPED_SESSIONS_PATH);
+    return handleStoppedSessionsRequest(request, { readOnly, service: ctx.services.stoppedSessions, holdOpen: (seconds) => ctx.timeout(request, seconds) });
   }
 
   const interaction = agents.interaction({

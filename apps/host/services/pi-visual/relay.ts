@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { PI_INPUT_OPCODE, PI_VISUAL_PROTOCOL, type PiDesktopAvailability, type PiDesktopCommand, type PiDesktopTicket, type PiGuiViewers, type PiVisualBridge } from "../../../../packages/protocol/pi-visual.ts";
 import { jsonResponse } from "../../platform/http.ts";
 import { socketHandler } from "../../platform/socket-handler.ts";
+import { readCappedJson, REMOTE_LIMITS } from "../../platform/remote-json.ts";
 import { canSendSecret } from "../access/machine-security.ts";
 import { desktopBinding, instruction, InstructionParser, type DesktopWebSocket } from "./guacamole.ts";
 import type { Grant, GuiViewGrants } from "./grants.ts";
@@ -20,7 +21,7 @@ export interface DesktopMachines {
   endpoint(id: string): Endpoint | undefined;
   /** the pi-visual routes the PC's connected bridge serves, null without them */
   piVisual(id: string): PiVisualBridge | null | undefined;
-  /** Pi desktop viewing turned on for that PC here, and its bridge started so (MachineManager.setDesktop) */
+  /** Both the remote server's desktop switch and the owner's choice for this pairing (MachineManager.setDesktop). */
   piDesktop(id: string): boolean;
   /** called when the PC disconnects (SSH lost, disabled, removed, reconnected) */
   trackTerminal(id: string, close: () => void): () => void;
@@ -28,18 +29,18 @@ export interface DesktopMachines {
 interface RemoteTicket { machine: string; paneId: string; remote: string; binding: string; endpoint: Endpoint; expiresAt: number }
 
 const failure = (code: string, message: string, status: number) => jsonResponse({ error: { code, message } }, status, { "cache-control": "no-store" });
-export const BRIDGE_WITHOUT_PI_VISUAL = "This PC's bridge has no Pi visual tools (an upstream or older bundle). Build this branch's bundle for that PC on this web server (bun run build:remote linux-x64, for example: this server then installs it instead of the upstream release), then use Install Pi visual bridge. Terminals and chats keep working meanwhile.";
+export const BRIDGE_WITHOUT_PI_VISUAL = "This PC has no Pi visual tools. Run a self-built copy of this fork on that PC, then reconnect. Terminals and chats keep working meanwhile.";
 /** Why a PC's bridge cannot serve this server's pi-visual requests, or null when it can. */
 export function bridgeProblem(bridge: PiVisualBridge | null | undefined): string | null {
   if (!bridge) return BRIDGE_WITHOUT_PI_VISUAL;
-  if (bridge.protocol !== PI_VISUAL_PROTOCOL) return `This PC's bridge serves Pi visual tools of another version (${bridge.protocol}; this server uses ${PI_VISUAL_PROTOCOL}). Install this server's Pi visual bridge there. Terminals and chats keep working meanwhile.`;
+  if (bridge.protocol !== PI_VISUAL_PROTOCOL) return `This PC serves Pi visual tools of another version (${bridge.protocol}; this server uses ${PI_VISUAL_PROTOCOL}). Run matching builds on both PCs, then reconnect. Terminals and chats keep working meanwhile.`;
   return null;
 }
 /** This server's own desktop switch: it also decides for every PC it relays to. */
 export function localDesktopEnabled(): boolean { return process.env["HERDR_PI_GUACD_ENABLED"] === "1"; }
 export const LOCAL_DESKTOP_OFF: PiDesktopAvailability = { state: "disabled", message: "Desktop viewing is off on this web server, for this PC and the PCs it connects to. Start it with HERDR_PI_GUACD_ENABLED=1." };
 
-export const PC_DESKTOP_OFF: PiDesktopAvailability = { state: "disabled", action: "enable_pc", message: "Desktop viewing is off for this PC. Turn it on here: its bridge restarts with it (herdr sessions keep running)." };
+export const PC_DESKTOP_OFF: PiDesktopAvailability = { state: "disabled", action: "enable_pc", message: "Desktop viewing is off for this paired PC. Turn it on here to allow viewing its private desktops." };
 /**
  * A remote viewer list as this server lets the browser use it: its own switch comes first, then
  * the user's choice for that PC; the PC's own availability (its guacd) last.
@@ -67,11 +68,11 @@ async function boundedBody(request: Request): Promise<Uint8Array<ArrayBuffer>> {
 }
 
 /**
- * Private desktops of other PCs, through the SSH bridge this server already holds: the browser
+ * Private desktops of other PCs, through the paired PC's loopback forward: the browser
  * gets a ticket of this server's own (one use, 30 s, bound to its cookie/device like a local one,
- * to that PC and to the bridge connection it was issued on), and only this server ever holds the
- * bridge's bearer token and the bridge's ticket. guacd and krdp stay on the PC's loopback, behind
- * that PC's own DesktopTunnel (its input filter, session recheck and connection limit).
+ * to that PC and to the connection it was issued on). The forward exchanges its bearer for the PC's
+ * device credential. Neither that credential nor the PC's ticket goes to the browser. guacd and krdp
+ * stay behind that PC's own DesktopTunnel (its input filter, session recheck and connection limit).
  */
 export class RemoteDesktops {
   private tickets = new Map<string, RemoteTicket>();
@@ -123,7 +124,7 @@ export class RemoteDesktops {
             signal: AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]),
           });
         } catch { throw new VisualError("machine_unavailable", "The PC connection was interrupted; retry after reconnecting", 502); }
-        const answer: unknown = await response.json().catch(() => null);
+        const answer = await readCappedJson<unknown>(response, REMOTE_LIMITS.bridgeError).catch(() => null);
         if (!response.ok) {
           const error = (answer as { error?: { code?: unknown; message?: unknown } } | null)?.error;
           return failure(typeof error?.code === "string" ? error.code : "pi_visual_unavailable", typeof error?.message === "string" ? error.message.slice(0, 500) : "The PC refused the private desktop", response.status);
@@ -132,9 +133,11 @@ export class RemoteDesktops {
         if (typeof remote !== "string" || !/^[a-f0-9]{64}$/.test(remote)) throw new VisualError("pi_visual_unavailable", "The PC answered without a desktop ticket", 502);
         // a reconnect or another PC while the bridge answered: that ticket belongs to a connection that is gone
         if (this.machines.endpoint(machine) !== endpoint) throw new VisualError("machine_offline", "The PC reconnected; open the desktop again", 503);
+        if (!this.machines.piDesktop(machine)) throw new VisualError("pc_desktop_off", PC_DESKTOP_OFF.message, 409);
+        if (this.tickets.size >= MAX_TICKETS) throw new VisualError("desktop_busy", "Too many pending desktop connections", 429);
+        if (grant && !this.grants.take(grant)) throw new VisualError("gui_view_required", "Run /gui view again to open this desktop", 403);
         const ticket = randomBytes(32).toString("hex"), expiresAt = this.now() + TICKET_MS;
         this.tickets.set(ticket, { machine, paneId, remote, binding, endpoint, expiresAt });
-        if (grant) this.grants.take(grant);
         return jsonResponse({ ticket, expiresAt } satisfies PiDesktopTicket, 200, { "cache-control": "no-store" });
       } finally { body.fill(0); }
     } catch (error) {
@@ -147,8 +150,8 @@ export class RemoteDesktops {
     this.prune();
     const ticket = this.tickets.get(id);
     if (!ticket) return undefined;
-    this.tickets.delete(id);
     if (ticket.binding !== binding) throw new VisualError("desktop_ticket_expired", "Desktop ticket expired; reconnect", 403);
+    this.tickets.delete(id);
     return ticket;
   }
   /**
@@ -158,6 +161,7 @@ export class RemoteDesktops {
   async open(ticket: RemoteTicket, mayInteract: () => boolean = () => true): Promise<DesktopRelay> {
     if (this.relays.size >= MAX_RELAYS) throw new VisualError("desktop_busy", "Too many desktop connections", 429);
     if (this.machines.endpoint(ticket.machine) !== ticket.endpoint) throw new VisualError("machine_offline", "The PC reconnected; open the desktop again", 503);
+    if (!this.machines.piDesktop(ticket.machine)) throw new VisualError("pc_desktop_off", PC_DESKTOP_OFF.message, 409);
     const relay = new DesktopRelay(ticket.machine, ticket.paneId, ticket.endpoint, ticket.remote, (closed) => { this.relays.delete(closed); }, mayInteract);
     ticket.remote = "";
     this.relays.add(relay);
@@ -196,7 +200,7 @@ export class DesktopRelay {
     this.checkTimer.unref?.();
     // Bun's client takes headers and the subprotocol the bridge answers with (guacamole)
     const RuntimeSocket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string>; protocols: string[] }) => WebSocket;
-    this.upstream = new RuntimeSocket(`${endpoint.url.replace("http:", "ws:")}/ws?${new URLSearchParams({ pi_desktop_ticket: remoteTicket })}`, { headers: { authorization: `Bearer ${endpoint.token}` }, protocols: ["guacamole"] });
+    this.upstream = new RuntimeSocket(`${endpoint.url.replace(/^http/, "ws")}/ws?${new URLSearchParams({ pi_desktop_ticket: remoteTicket })}`, { headers: { authorization: `Bearer ${endpoint.token}` }, protocols: ["guacamole"] });
     // a throw in a handler ends this one desktop, never this PC's Ovis (apps/host/platform/socket-handler.ts)
     const failed = (): void => this.close("The PC's desktop connection failed");
     this.ready = new Promise((resolve, reject) => {

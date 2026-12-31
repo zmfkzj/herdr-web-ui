@@ -7,13 +7,8 @@ import { isWssOrigin } from "../mux/relay-offer.ts";
 import { GLOBAL_APP } from "../protocol/relay-regions.ts";
 import { ACCOUNT_PROVIDERS, type AccountLock, type AccountProvider, type AccountSession, type AccountStore, type Doorbell } from "./store.ts";
 
-/** How long a PC added to the account counts as new: its invitation lasts as long (myPcs.ts invitationEndsAt). */
+/** How long a PC added to the account counts as new: its invitation lasts as long. */
 export const NEW_PC_MS = 10 * 60_000;
-
-export interface PcApprovalRequest extends AccountAsker {
-  readonly request: string; readonly key: string; readonly server_id: string;
-  readonly label: string; readonly pc: string; readonly at: string;
-}
 
 /**
  * The account service this page signs in with, from `<meta name="ovis-account-service">`: an https
@@ -205,7 +200,7 @@ export interface DirectoryPc {
   readonly completed_at?: string | null;
   readonly invited_at?: string;
   readonly last_seen_at: string | null;
-  /** the PC's relay key (X25519, 64 hex) and relay, to compare digits with it; null from an entry without them */
+  /** the PC's relay key (X25519, 64 hex) and relay address for a device to open it. Older entries can omit both. */
   readonly public_key: string | null;
   readonly relay: string | null;
   /** When the PC was added in one press, or null. */

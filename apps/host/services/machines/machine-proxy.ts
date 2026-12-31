@@ -1,18 +1,19 @@
 import type { PanePromptResponse, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
+import { fromSdkCaller, SDK_CLIENT_HEADER } from "../../../../packages/protocol/delegation.ts";
+import { PI_SESSION_HEADER } from "../../../../packages/protocol/terminal-images.ts";
+import type { PiGuiViewers } from "../../../../packages/protocol/pi-visual.ts";
+import { relayedViewers } from "../pi-visual/relay.ts";
 import type { MachineManager } from "./machines.ts";
 import type { MachineEventDocument } from "./machine-events.ts";
 import { slowMachinePath, type ForwardKind } from "./machine-routing.ts";
-import { FILE_POLICY, pagePolicy } from "../files/file-view.ts";
+import { FILE_POLICY, pagePolicy, type UntilEnds } from "../files/file-view.ts";
 import { snapshotWithoutHiddenTokens } from "../../herdr-host/herdr-sidebar.ts";
-import { isJsonObject, jsonResponse, scrubAbsolutePaths } from "../../platform/http.ts";
+import { ending, isJsonObject, jsonResponse, scrubAbsolutePaths } from "../../platform/http.ts";
 import { parseJson, readCapped, REMOTE_LIMITS, RemoteResponseInvalid, RemoteResponseTooLarge } from "../../platform/remote-json.ts";
 import { answerCode, PC_UPDATE_REQUIRED, tooOldToMove } from "./remote-move.ts";
-import { PI_SESSION_HEADER } from "../../../../packages/protocol/terminal-images.ts";
 
 const fail = (code: string, message: string, status: number) => jsonResponse({ error: { code, message } }, status);
 const WATCH_ROSTER_UPDATE = "Update Ovis on that PC to watch its panes from this device.";
-/** Answer headers a PC's response keeps: a review image's sandbox and nosniff, and a terminal image's checked pi session, must not be lost on the way. */
-const KEPT_HEADERS = ["content-security-policy", "x-content-type-options", PI_SESSION_HEADER];
 
 /** Scrubs absolute paths from forwarded JSON error envelopes so legacy PC socket errors never leak across PCs. */
 function scrubForwardedErrorBody(body: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
@@ -54,15 +55,16 @@ interface ForwardRequest {
   readonly readOnly: boolean;
   readonly owner: boolean;
   readonly herdrSidebar: MachineEventDocument["herdrSidebar"];
+  /** the right of whoever asks: a file on its way through stops with it */
+  readonly until?: UntilEnds | undefined;
 }
 
 /** Forward a registered machine endpoint. Only an active request can hurry a disconnected PC's reconnect. */
-export async function forwardMachineRequest(manager: Pick<MachineManager, "endpoint" | "retryNow" | "trackTerminal" | "refreshAfterMove" | "moveOfferSoon" | "list">, input: ForwardRequest): Promise<Response> {
-  const { request, url, path, id, kind, readOnly, owner, herdrSidebar } = input;
+export async function forwardMachineRequest(manager: Pick<MachineManager, "endpoint" | "retryNow" | "trackTerminal" | "refreshAfterMove" | "moveOfferSoon" | "list"> & Partial<Pick<MachineManager, "piDesktop">>, input: ForwardRequest): Promise<Response> {
+  const { request, url, path, id, kind, readOnly, owner, herdrSidebar, until } = input;
+  if (path === "pane/pi-visual/desktop") return fail("not_found", "Desktop tickets must be issued here", 404);
   const movePath = kind === "move";
-  const accountPc = kind === "account-pc";
   const accountRecords = kind === "account-records";
-  const windowLinks = kind === "window-links";
   // A passive roster read (a watching device's, the passive route, or `?passive=1`) is asked of the PC's passive
   // route, which reads it without delivering queued input there. A PC without that route (0.5.16) answers it 404 and
   // gives no roster, never an active read; nor does a passive read or any read of a watcher hurry a disconnected
@@ -70,7 +72,9 @@ export async function forwardMachineRequest(manager: Pick<MachineManager, "endpo
   const passiveRoster = path === "session/passive" || (path === "session" && (readOnly || url.searchParams.get("passive") === "1"));
   const endpoint = manager.endpoint(id);
   if (!endpoint) {
-    if (!windowLinks && !readOnly && !passiveRoster) manager.retryNow(id);
+    // nor does a read of its browser panels, which a shown panel's control asks again every few seconds
+    const panelRead = request.method === "GET" && path.startsWith("browser-panels");
+    if (!readOnly && !passiveRoster && !panelRead) manager.retryNow(id);
     return fail("machine_offline", "This PC is disconnected", 503);
   }
   // Explicit header allowlist: cookies, browser Authorization, forwarded headers
@@ -80,17 +84,21 @@ export async function forwardMachineRequest(manager: Pick<MachineManager, "endpo
   if (contentType) headers.set("content-type", contentType);
   const ifNoneMatch = request.headers.get("if-none-match");
   if (ifNoneMatch) headers.set("if-none-match", ifNoneMatch);
+  // an SDK caller stays one on the receiving PC: a delegated pane's approvals there stay with its person
+  if (fromSdkCaller(request.headers)) headers.set(SDK_CLIENT_HEADER, request.headers.get(SDK_CLIENT_HEADER)!);
   // The receiver's app mutation markers; this server has already checked the caller.
-  if (movePath || accountPc) headers.set("x-herdr-update", "1");
-  if (accountRecords || accountPc) headers.set("x-herdr-machine", "1");
+  if (movePath) headers.set("x-herdr-update", "1");
+  if (accountRecords) headers.set("x-herdr-machine", "1");
   const abort = new AbortController();
   if (path === "fs/file") {
     // a file (a video, say) streams through, with its ranges, never held here; it can play for longer than any
-    // request timeout
+    // request timeout, but no longer than whoever asked for it may see it
     const range = request.headers.get("range");
     if (range) headers.set("range", range);
+    const release = until?.(() => abort.abort());
+    let streams = false;
     try {
-      const response = await fetch(`${endpoint.url}/api/${path}${url.search}`, { method: request.method, headers, redirect: "error", signal: request.signal });
+      const response = await fetch(`${endpoint.url}/api/${path}${url.search}`, { method: request.method, headers, redirect: "error", signal: AbortSignal.any([request.signal, abort.signal]) });
       const passed = new Headers({ "cache-control": "private, no-store", "x-content-type-options": "nosniff" });
       for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "content-disposition"]) {
         const value = response.headers.get(name);
@@ -115,42 +123,40 @@ export async function forwardMachineRequest(manager: Pick<MachineManager, "endpo
         passed.delete("content-length");
         return new Response(scrubbed, { status: response.status, headers: passed });
       }
-      return new Response(response.body, { status: response.status, headers: passed });
+      if (!release || !response.body) return new Response(response.body, { status: response.status, headers: passed });
+      streams = true;
+      return new Response(ending(response.body, release), { status: response.status, headers: passed });
     } catch (error) { return transportFailure(id, path, error); }
-  }
-  if (accountPc) {
-    // passed on as it comes, never held: `pair` is a stream of lines whose first, `waiting`, tells the person to approve
-    // on another device while that PC waits for a member's approval, up to 180 s there (machine-routing.ts machineRoute timeoutSeconds); held 200 s here
-    try {
-      const response = await fetch(`${endpoint.url}/api/${path}`, { method: "POST", headers, body: request.body, redirect: "error",
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(path.endsWith("/pair") ? 200_000 : 75_000)]) });
-      return new Response(response.body, { status: response.status, headers: {
-        "content-type": response.headers.get("content-type") ?? "application/json", "cache-control": "no-store", "x-accel-buffering": "no",
-        "x-content-type-options": "nosniff", "content-security-policy": "sandbox; default-src 'none'",
-      } });
-    } catch (error) { return transportFailure(id, path, error); }
+    finally { if (!streams) release?.(); }
   }
   // A watching device gets a plan card as the PC's screen shows it, never Claude's plan file:
   // the PC is asked for that (`plan=0`), and a PC that ignores the ask loses the file here.
   const watchedPrompt = readOnly && path === "pane/prompt";
   const target = new URL(`${endpoint.url}/api/${passiveRoster ? "session/passive" : path}${url.search}`);
   if (watchedPrompt) target.searchParams.set("plan", "0");
+  // nor a browser panel's page: only who holds it and what was done there (packages/protocol/browser-control.ts).
+  // An older PC knows only how to leave the picture out
+  if (readOnly && /^browser-panels\/[^/]+\/control$/.test(path)) {
+    target.searchParams.set("frame", "0");
+    target.searchParams.set("watches", "1");
+  }
   // nor has it the PC run its shell profile again: the PC sees this server's full token, not the watch
   if (readOnly && (path === "agent-catalog" || path === "agents")) {
     target.searchParams.delete("recheck");
     target.searchParams.set("profile-recheck", "0");
   }
+  if (readOnly && path === "usage/shared") target.searchParams.delete("refresh");
   // a read of that PC's account now only for a Disconnect, which waits for that PC's gap between reads; any other
   // fresh read would have it ask the account service at once, as often as asked (account/mailbox.ts freshen)
   if (path === "account/status" && target.searchParams.get("reason") !== "disconnect") target.searchParams.delete("fresh");
   let sent: ReadableStream | string | null = ["GET", "HEAD"].includes(request.method) ? null : request.body;
-  // an older PC (0.5.16) still raises `fap-on.` cards (an agent's start on another PC) and takes this PC's own
-  // credential as its owner's: only this PC's owner answers one through here, never a visitor who may drive its panes
+  // Older peers may interpret a named card as an owner-only action. For a visitor,
+  // forward only native prompt IDs (prompt-askings.ts).
   if (path === "pane/prompt/answer" && request.method === "POST" && !owner) {
     const text = await request.text();
     let answer: unknown = null;
     try { answer = JSON.parse(text); } catch { /* passed on: that PC answers a body it cannot read */ }
-    if (isJsonObject(answer) && typeof answer.prompt_id === "string" && answer.prompt_id.startsWith("fap-on.")) return fail("owner_only", "Only the owner may answer this card.", 403);
+    if (isJsonObject(answer) && typeof answer.prompt_id === "string" && !/^[0-9a-f]{12}(?:$|[.@])/.test(answer.prompt_id)) return fail("owner_only", "Only the owner may answer this card.", 403);
     sent = text;
   }
   const untrack = manager.trackTerminal(id, () => abort.abort());
@@ -165,10 +171,18 @@ export async function forwardMachineRequest(manager: Pick<MachineManager, "endpo
     if (movePath && request.method !== "GET" && response.ok) manager.moveOfferSoon(id);
     const etag = response.headers.get("etag");
     const serverTime = response.headers.get("x-server-time");
+    // A terminal image is shown only if its PC echoes the session it actually checked.
+    const piSession = path === "pane/conversation/image" ? response.headers.get(PI_SESSION_HEADER) : null;
     const retryAfter = response.status === 503 ? response.headers.get("retry-after") : null;
     // held whole before it is passed on (and parsed, for a watcher's prompt), so only up to a size
     let body: Uint8Array<ArrayBuffer> | null = response.status === 304 ? null : await readCapped(response, watchedPrompt ? REMOTE_LIMITS.watchedPrompt : REMOTE_LIMITS.proxy);
-    if (movePath && tooOldToMove(manager.list().find((machine) => machine.id === id)?.kind, response.status, answerCode(body))) return fail("pc_update_required", PC_UPDATE_REQUIRED, 409);
+    if (movePath && tooOldToMove(response.status, answerCode(body))) return fail("pc_update_required", PC_UPDATE_REQUIRED, 409);
+    if (path === "pane/pi-visual/viewers" && response.ok && body) {
+      // A PC reporting a ready gateway is not an opt-in here. Apply both switches before any browser sees it.
+      const answer = parseJson<PiGuiViewers>(body);
+      if (!Array.isArray(answer?.viewers) || typeof answer.desktop?.state !== "string") throw new RemoteResponseInvalid();
+      body = new TextEncoder().encode(JSON.stringify(relayedViewers(answer, manager.piDesktop?.(id) === true)));
+    }
     if (watchedPrompt && response.ok && body) {
       const answer = parseJson<PanePromptResponse>(body);
       if (answer.prompt?.plan_file !== undefined) {
@@ -190,12 +204,10 @@ export async function forwardMachineRequest(manager: Pick<MachineManager, "endpo
     if (!response.ok && body && body.byteLength > 0) {
       body = scrubForwardedErrorBody(body);
     }
-    const kept: Record<string, string> = {};
-    for (const name of KEPT_HEADERS) { const value = response.headers.get(name); if (value) kept[name] = value; }
     return new Response(body, { status: response.status, headers: {
-      "content-type": response.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...(etag ? { etag } : {}), ...kept,
-      // whatever type that PC names, its answer never runs as this app's origin (a kept policy of the PC's
-      // own, such as a review image's, gives way to this one, which allows no less)
+      "content-type": response.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...(etag ? { etag } : {}),
+      ...(piSession ? { [PI_SESSION_HEADER]: piSession } : {}),
+      // whatever type that PC names, its answer never runs as this app's origin
       "x-content-type-options": "nosniff", "content-security-policy": "sandbox; default-src 'none'",
       ...(retryAfter ? { "retry-after": retryAfter } : {}), ...(serverTime ? { "x-server-time": serverTime } : {}),
     } });

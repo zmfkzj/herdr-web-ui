@@ -16,10 +16,8 @@ const worktreesAsked: string[] = [];
 const faviconAsked: { search: string; authorization: string | null; cookie: string | null }[] = [];
 const textAsked: { method: string; body: string; authorization: string | null; contentType: string | null }[] = [];
 const diffAsked: { path: string; search: string; authorization: string | null; cookie: string | null; forwarded: string | null }[] = [];
-/** What a PC's conversation routes received, decoded as that PC's server decodes it. */
 const conversationAsked: { path: string; pane_id: string | null; ref: string | null; session: string | null; digest: string | null }[] = [];
 const catalogAsked: string[] = [];
-const summaryAsked: { search: string; authorization: string | null }[] = [];
 const statusAsked: { search: string; authorization: string | null; cookie: string | null }[] = [];
 const sessionAsked: string[] = [];
 const SESSION = { snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "w1:p1", workspace_id: "w1", tab_id: "t1", agent: "claude", tokens: { quota: "off · private", eta: "soon" } }], agents: [] } };
@@ -32,7 +30,6 @@ const remote = Bun.serve({
       conversationAsked.push({ path, pane_id: search.get("pane_id"), ref: search.get("ref"), session: search.get("session"), digest: search.get("digest") });
     }
     if (path === "/api/pane/conversation/image") {
-      // a bridge of this branch echoes the pi session it checked; an older one does not
       const session = new URL(request.url).searchParams.get("session");
       return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "content-type": "image/png", ...(session ? { "x-herdr-pi-session": session } : {}) } });
     }
@@ -73,7 +70,7 @@ const remote = Bun.serve({
     if (path === "/api/pane/commands" || path === "/api/agent/commands") {
       commandsAsked.push(path);
       if (new URL(request.url).searchParams.get("pane_id") === "busy") return Response.json({ error: { code: "file_busy", message: "the skill folders did not answer in time" } }, { status: 503, headers: { "retry-after": "1" } });
-      return Response.json({ commands: [{ name: "deploy", description: "SECRET", source: "custom", id: "/work/.commandcode/commands/deploy.md" }] });
+      return Response.json({ commands: [{ name: "deploy", description: "SECRET", source: "custom", id: "/work/.claude/commands/deploy.md" }] });
     }
     if (path === "/api/pane/files" || path === "/api/plugin/action" || path === "/api/pane/docs") {
       filesAsked.push(path);
@@ -94,10 +91,6 @@ const remote = Bun.serve({
       faviconAsked.push({ search: new URL(request.url).search, authorization: request.headers.get("authorization"), cookie: request.headers.get("cookie") });
       return Response.json({ icon: null });
     }
-    if (path === "/api/pane/summary") {
-      summaryAsked.push({ search: new URL(request.url).search, authorization: request.headers.get("authorization") });
-      return Response.json({ server_time: "2026-11-12T10:00:00.000Z", summaries: { "w1:p1": { role: "assistant", text: "Done.", at: "2026-11-12T09:59:00Z", asked_at: null } } }, { headers: { "cache-control": "no-store" } });
-    }
     if (path === "/api/account/status") {
       statusAsked.push({ search: new URL(request.url).search, authorization: request.headers.get("authorization"), cookie: request.headers.get("cookie") });
       return Response.json({ account: "acct_1", fresh: true });
@@ -114,7 +107,7 @@ const remote = Bun.serve({
         ? { ...PLAN_CARD, body: "4. The last step that fits the pane." }
         : { ...PLAN_CARD, id: `${PLAN_CARD.id}.0123abcd`, body: "1. A secret step from the plan file.", plan_file: "/home/u/.claude/plans/p.md" }, suggestion: null, restored: null });
     }
-    if (path.startsWith("/api/workspace/diff/") || path.startsWith("/api/workspace/git/")) {
+    if (path.startsWith("/api/workspace/diff/")) {
       diffAsked.push({ path, search: new URL(request.url).search, authorization: request.headers.get("authorization"), cookie: request.headers.get("cookie"), forwarded: request.headers.get("x-forwarded-for") });
       return Response.json({ files: [], total: 0, truncated: false }, { headers: { "set-cookie": "remote=1" } });
     }
@@ -157,19 +150,6 @@ describe("PC proxy", () => {
     expect(await unchanged.text()).toBe("");
     expect(asked).toEqual([null, "\"v1\""]);
   });
-});
-
-it("passes a pane summary request to the PC with its query, for a watching device too, and its answer back", async () => {
-  const url = "http://127.0.0.1/api/machines/pc1/pane/summary?pane_id=w1%3Ap1&pane_id=w1%3Ap2";
-  for (const readOnly of [false, true]) {
-    const response = await handleMachineRequest(new Request(url), manager, { readOnly });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ server_time: "2026-11-12T10:00:00.000Z", summaries: { "w1:p1": { role: "assistant", text: "Done.", at: "2026-11-12T09:59:00Z", asked_at: null } } });
-  }
-  expect(summaryAsked).toEqual([
-    { search: "?pane_id=w1%3Ap1&pane_id=w1%3Ap2", authorization: "Bearer remote-token" },
-    { search: "?pane_id=w1%3Ap1&pane_id=w1%3Ap2", authorization: "Bearer remote-token" },
-  ]);
 });
 
 it("suppresses profile refreshes for watching devices without suppressing them for drivers", async () => {
@@ -304,28 +284,20 @@ it("forwards conversation images and complete output, while rejecting arbitrary 
   expect((await handleMachineRequest(new Request(`${base}/unknown`), manager)).status).toBe(404);
 });
 
-it("keeps a PC's session check on a terminal image: the query goes up, the echo comes back", async () => {
-  const bound = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/pane/conversation/image?pane_id=w1:p1&ref=pi%3Acall-1%3A0&session=0190-a"), manager);
-  expect(bound.status).toBe(200);
-  expect(bound.headers.get("x-herdr-pi-session")).toBe("0190-a");
-  expect(bound.headers.get("cache-control")).toBe("no-store");
-  const unbound = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/pane/conversation/image?pane_id=w1:p1&ref=pi%3Acall-1%3A0"), manager);
-  expect(unbound.headers.get("x-herdr-pi-session")).toBeNull();
-});
-
-it("carries a provider-composite tool call id (call_…|fc_…) to the PC exactly, for the chat and a terminal marker", async () => {
+it("keeps the PC's checked Pi session and carries composite tool IDs to the PC exactly", async () => {
   const digest = "0123456789abcdef0123456789abcdef";
   for (const id of ["call_E2E|fc_0123abcd", "toolu_01E2EsyntheticAbCdEf|fc_0123abcd", `call_test|fc_(x)*!'"\\+/=%7C&?#`]) {
     conversationAsked.length = 0;
-    // the query as the browser builds it (URLSearchParams), through this server to the PC's
-    const query = (fields: Record<string, string>) => new URLSearchParams({ pane_id: "w1:p1", ...fields }).toString();
-    const bound = await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc1/pane/conversation/image?${query({ ref: `pi:${id}:0`, session: "0190-a", digest })}`), manager);
+    const ask = (path: string, fields: Record<string, string>) => handleMachineRequest(
+      new Request(`http://127.0.0.1/api/machines/pc1/pane/conversation/${path}?${new URLSearchParams({ pane_id: "w1:p1", ...fields })}`), manager);
+    const bound = await ask("image", { ref: `pi:${id}:0`, session: "0190-a", digest });
     expect(bound.status).toBe(200);
     expect(bound.headers.get("x-herdr-pi-session")).toBe("0190-a");
-    const chat = await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc1/pane/conversation/image?${query({ ref: `pi:${id}:1` })}`), manager);
+    expect(bound.headers.get("cache-control")).toBe("no-store");
+    const chat = await ask("image", { ref: `pi:${id}:1` });
     expect(chat.status).toBe(200);
-    const output = await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc1/pane/conversation/tool-output?${query({ ref: id })}`), manager);
-    expect(output.status).toBe(200);
+    expect(chat.headers.get("x-herdr-pi-session")).toBeNull();
+    expect((await ask("tool-output", { ref: id })).status).toBe(200);
     expect(conversationAsked).toEqual([
       { path: "/api/pane/conversation/image", pane_id: "w1:p1", ref: `pi:${id}:0`, session: "0190-a", digest },
       { path: "/api/pane/conversation/image", pane_id: "w1:p1", ref: `pi:${id}:1`, session: null, digest: null },
@@ -439,10 +411,10 @@ it("refuses a path with an empty segment instead of forwarding it as another rou
   expect(asked.length).toBe(before);
 });
 
-it("forwards a repository diff or history read with its query and the bridge's own credential, and nothing of the browser's", async () => {
+it("forwards a repository diff read with its query and the bridge's own credential, and nothing of the browser's", async () => {
   const before = diffAsked.length;
   const search = "?pane_id=w1%3Ap1&scope=commit&base=HEAD~1&path=dir%20with%20space%2Fa.txt";
-  const routes = ["diff/files", "diff/file", "diff/refs", "git/log", "git/branches", "git/show"];
+  const routes = ["diff/files", "diff/file", "diff/refs"];
   for (const route of routes) {
     const response = await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc1/workspace/${route}${search}`, {
       headers: { cookie: "ovis_token=browser-secret; ovis_device=device-secret", authorization: "Bearer browser-secret", "x-forwarded-for": "203.0.113.9" },
@@ -454,7 +426,7 @@ it("forwards a repository diff or history read with its query and the bridge's o
   }
   expect(diffAsked.slice(before)).toEqual(routes.map((route) => ({ path: `/api/workspace/${route}`, search, authorization: "Bearer remote-token", cookie: null, forwarded: null })));
   // only the three reads are routes: nothing else under that name reaches the PC
-  for (const path of ["workspace/diff", "workspace/diff/file/extra", "workspace/diff/apply", "workspace/diffs/file", "workspace/git", "workspace/git/log/extra", "workspace/git/checkout"]) {
+  for (const path of ["workspace/diff", "workspace/diff/file/extra", "workspace/diff/apply", "workspace/diffs/file", "workspace/git", "workspace/git/log", "workspace/git/checkout"]) {
     const response = await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc1/${path}${search}`), manager);
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: { code: "not_found" } });
@@ -550,7 +522,6 @@ it("has no watching device hurry a disconnected PC's reconnect for its roster, n
     retryNow: (id: string) => { retried.push(id); },
     verifySourceBoot: async (id: string) => { verified.push(id); return { refused: "unverified" }; },
     list: () => [],
-    ownWindowDrives: () => false,
     trackTerminal: () => () => undefined,
   } as unknown as MachineManager;
   const roster = "http://127.0.0.1/api/machines/pc1/session";

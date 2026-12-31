@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MachineEvent } from "../../packages/protocol/machines.ts";
+import type { Event } from "../../packages/wire/v1.ts";
 import { herdrRpc, workspaceCreate } from "./herdr/client.ts";
 import { createServer } from "./index.ts";
 import { authenticatedWebSocket } from "./platform/remote-websocket.ts";
@@ -74,12 +75,11 @@ it("carries a plugin's pane tokens and agent line to the browsers' roster, live,
 }, 60_000);
 
 // The snapshots a browser reads besides the roster (#2160): the session read, its local alias and the
-// /ws snapshot frame leave out the token values herdr's rows hide; another Ovis server reading this PC
-// with its bridge token gets them whole, as it applies its own rows.
+// /ws snapshot frame leave out the token values herdr's rows hide; a server another one starts for a machine of
+// its core (`bridgeOnly`) gives them whole, as that one applies its own rows.
 describe("a browser's own snapshots", () => {
   const stateDir = mkdtempSync(join(tmpdir(), "ovis-test-pane-tokens-"));
   const herdrConfigPath = join(stateDir, "config.toml");
-  const bridge = "b".repeat(64);
   let server: ReturnType<typeof createServer>;
   let workspaceId = "";
   let paneId = "";
@@ -91,7 +91,7 @@ describe("a browser's own snapshots", () => {
     const workspace = await workspaceCreate({ cwd: stateDir, label: "ovis-test-pane-tokens-snapshots" });
     workspaceId = workspace.workspace.workspace_id;
     paneId = workspace.root_pane.pane_id;
-    server = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "test-token", bridgeToken: bridge, tailscaleOwner: null, herdrConfigPath });
+    server = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "test-token", tailscaleOwner: null, herdrConfigPath });
     await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state: "idle" });
     await herdrRpc("pane.report_metadata", { pane_id: paneId, source: "plugin:quota", tokens: { quota: "off · private", eta: "soon" } });
   }, 60_000);
@@ -103,14 +103,30 @@ describe("a browser's own snapshots", () => {
     }
   });
 
-  it("leaves them out of a browser's session read and its local alias, not a bridge's", async () => {
-    const session = async (path: string, token: string) => {
-      const response = await fetch(`http://127.0.0.1:${server.port}${path}`, { headers: { authorization: `Bearer ${token}` } });
+  it("leaves them out of a browser's session read and its local alias", async () => {
+    const session = async (path: string) => {
+      const response = await fetch(`http://127.0.0.1:${server.port}${path}`, { headers: { authorization: "Bearer test-token" } });
       expect(response.status).toBe(200);
       return tokensIn(((await response.json()) as { snapshot: Snapshot }).snapshot);
     };
-    for (const path of ["/api/session", "/api/machines/local/session"]) expect(await session(path, "test-token")).toEqual({ eta: "soon" });
-    expect(await session("/api/session", bridge)).toEqual({ quota: "off · private", eta: "soon" });
+    for (const path of ["/api/session", "/api/machines/local/session"]) expect(await session(path)).toEqual({ eta: "soon" });
+  }, 60_000);
+
+  it("leaves them out of the list of the new screens, which has the others", async () => {
+    const abort = new AbortController(), response = await fetch(`http://127.0.0.1:${server.port}/v1/events`, { headers: { authorization: "Bearer test-token" }, signal: abort.signal });
+    expect(response.status).toBe(200);
+    try {
+      let buffer = "", notes: unknown;
+      for await (const part of response.body!.pipeThrough(new TextDecoderStream())) {
+        buffer += part;
+        const events = buffer.split("\n\n").slice(0, -1).flatMap((frame) => frame.startsWith("data: ") ? [JSON.parse(frame.slice(6)) as Event] : []);
+        const pane = events.flatMap((event) => event.type === "all" ? event.entities : []).find((one) => one.kind === "pane" && one.id === paneId);
+        if (pane?.kind === "pane") { notes = pane.notes; break; }
+      }
+      expect(notes).toEqual(["soon"]);
+    } finally {
+      abort.abort();
+    }
   }, 60_000);
 
   it("leaves them in every snapshot of a bridge this app starts on a PC, whose only client is its connection server", async () => {
@@ -137,16 +153,12 @@ describe("a browser's own snapshots", () => {
     }
   }, 60_000);
 
-  it("leaves them out of a browser's /ws snapshot frame, not a bridge's", async () => {
-    const firstSnapshot = async (token: string) => {
-      const socket = authenticatedWebSocket(`ws://127.0.0.1:${server.port}/ws`, token);
-      const frame = Promise.withResolvers<Snapshot>();
-      const deadline = setTimeout(() => frame.reject(new Error("timed out waiting for the snapshot frame")), 15_000);
-      socket.onmessage = (event) => { const message = JSON.parse(String(event.data)); if (message.type === "snapshot") frame.resolve(message.snapshot); };
-      socket.onerror = () => frame.reject(new Error("websocket error"));
-      try { return tokensIn(await frame.promise); } finally { clearTimeout(deadline); socket.close(); }
-    };
-    expect(await firstSnapshot("test-token")).toEqual({ eta: "soon" });
-    expect(await firstSnapshot(bridge)).toEqual({ quota: "off · private", eta: "soon" });
+  it("leaves them out of a browser's /ws snapshot frame", async () => {
+    const socket = authenticatedWebSocket(`ws://127.0.0.1:${server.port}/ws`, "test-token");
+    const frame = Promise.withResolvers<Snapshot>();
+    const deadline = setTimeout(() => frame.reject(new Error("timed out waiting for the snapshot frame")), 15_000);
+    socket.onmessage = (event) => { const message = JSON.parse(String(event.data)); if (message.type === "snapshot") frame.resolve(message.snapshot); };
+    socket.onerror = () => frame.reject(new Error("websocket error"));
+    try { expect(tokensIn(await frame.promise)).toEqual({ eta: "soon" }); } finally { clearTimeout(deadline); socket.close(); }
   }, 60_000);
 });

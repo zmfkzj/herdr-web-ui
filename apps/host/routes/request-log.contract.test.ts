@@ -6,33 +6,30 @@ import { join } from "node:path";
 import { createServer } from "../index.ts";
 import { DeviceStore } from "../services/access/devices.ts";
 import { MachineManager } from "../services/machines/machines.ts";
-import { PortalService } from "../services/access/portal.ts";
 import { fileInfo, fileResponse } from "../services/files/file-view.ts";
 import { staticSite } from "./static.ts";
 import { compressResponse } from "./compress.ts";
-import * as conversation from "../panes/conversation.ts";
 
 function records(root: string): Record<string, unknown>[] {
   const text = readFileSync(join(root, "http-requests.jsonl"), "utf8").trim();
   return text === "" ? [] : text.split("\n").map((line) => JSON.parse(line));
 }
 
-it("attributes reserved setup job lookups to the dispatch branch rather than a machine proxy", async () => {
+it("attributes reserved legacy relay PC lookups to the dispatch branch rather than a machine proxy", async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-request-route-dispatch-"));
   const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "", tailscaleOwner: null, sidecar: false });
   try {
-    for (const jobId of ["session", "agents", "settings", "events"]) {
-      const response = await fetch(`http://127.0.0.1:${app.port}/api/machines/setup/${jobId}`);
-      expect(response.status).toBe(404);
-      expect(await response.json()).toMatchObject({ error: { code: "job_not_found" } });
+    for (const pcId of ["session", "agents", "settings", "events"]) {
+      const response = await fetch(`http://127.0.0.1:${app.port}/api/machines/legacy-relay/${pcId}`);
+      expect(response.status).toBe(405);
+      expect(await response.json()).toMatchObject({ error: { code: "method_not_allowed" } });
       const rows = records(root).filter((row) => row.request_id === response.headers.get("x-request-id"));
       expect(rows).toHaveLength(1);
-      expect(rows[0]).toMatchObject({ route: "/api/machines/setup/:job_id", status: 404 });
+      expect(rows[0]).toMatchObject({ route: "/api/machines/legacy-relay/:id", status: 405 });
     }
     // Adjacent dispatch branches keep their own templates and never copy private segments.
     for (const [path, route, status] of [
       ["/api/machines/private-pc/pane/conversation", "/api/machines/:machine_id/pane/conversation", 503],
-      ["/api/machines/private-pc/pane/summary", "/api/machines/:machine_id/pane/summary", 503],
       ["/api/devices/private-label", "/api/devices/:device_id", 400],
       ["/api/fs/page-media/private-token", "/api/fs/page-media/:media_id", 404],
       ["/api/pane/private-pane", "unmatched", 404],
@@ -52,32 +49,6 @@ it("attributes reserved setup job lookups to the dispatch branch rather than a m
     await app.stop();
     rmSync(root, { recursive: true, force: true });
     console.log(`CLEANUP pid=${process.pid} ports=${app.port} removed=${root} sockets=closed readers=closed`);
-  }
-});
-
-it("answers a pane's summary through the dispatch: 401 without a session, 200 for a watching device", async () => {
-  const root = mkdtempSync(join(tmpdir(), "herdr-summary-dispatch-"));
-  const store = new DeviceStore(root);
-  const watch = store.pair(store.startPairing().code, "fictional-watch-label", "watch");
-  if (watch === null) throw new Error("Watch fixture did not pair");
-  store.match(watch.token);
-  const read = spyOn(conversation, "paneConversation").mockImplementation(async () => ({
-    source: "claude-transcript", cursor: null, history_id: "h", version: "v", metadata: { model: null, reasoning_effort: null },
-    turns: [{ role: "assistant", ts: "2026-11-12T10:00:00Z", parts: [{ kind: "text", text: "Done." }] }],
-  }));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "fictional-owner", tailscaleOwner: null, sidecar: false });
-  const url = `http://127.0.0.1:${app.port}/api/pane/summary?pane_id=w1%3Ap1`;
-  try {
-    const refused = await fetch(url);
-    expect(refused.status).toBe(401);
-    await refused.arrayBuffer();
-    const watched = await fetch(url, { headers: { cookie: `ovis_device=${watch.token}` } });
-    expect(watched.status).toBe(200);
-    expect((await watched.json() as { summaries: unknown }).summaries).toEqual({ "w1:p1": { role: "assistant", text: "Done.", at: "2026-11-12T10:00:00Z", asked_at: null } });
-    expect(read).toHaveBeenCalledTimes(1);
-  } finally {
-    await app.stop(); read.mockRestore();
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -223,31 +194,5 @@ it("records exactly one completion for HTTP responses, early refusals, streams a
     rmSync(root, { recursive: true, force: true });
     expect(existsSync(root)).toBe(false);
     console.log(`CLEANUP pid=${process.pid} ports=${app.port},${upstreamPort} removed=${root} sockets=closed readers=closed`);
-  }
-});
-
-for (const writable of [true, false]) it(`correlates portal startup failure with writable log ${writable}`, async () => {
-  const root = mkdtempSync(join(tmpdir(), "herdr-request-startup-"));
-  if (!writable) mkdirSync(join(root, "http-requests.jsonl"));
-  const portal = new PortalService({ stateDir: root });
-  const resume = spyOn(portal, "resume").mockRejectedValue(new Error("fictional-private-startup"));
-  const log = spyOn(console, "error").mockImplementation(() => {});
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "", tailscaleOwner: null, machines: false, sidecar: false, portal });
-  try {
-    const response = await fetch(`http://127.0.0.1:${app.port}/api/preferences`);
-    expect(response.status).toBe(500);
-    const id = response.headers.get("x-request-id");
-    expect(id).toMatch(/^[0-9a-f-]{36}$/);
-    expect(await response.json()).toMatchObject({ error: { message: `internal error (${id})` } });
-    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
-    if (writable) {
-      expect(records(root)).toHaveLength(1);
-      expect(records(root)[0]).toMatchObject({ request_id: id, status: 500, route: "startup" });
-    }
-  } finally {
-    await app.stop(); resume.mockRestore(); log.mockRestore();
-    rmSync(root, { recursive: true, force: true });
-    console.log(`CLEANUP pid=${process.pid} ports=${app.port} removed=${root} sockets=closed readers=closed`);
   }
 });

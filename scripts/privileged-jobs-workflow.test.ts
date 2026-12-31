@@ -34,10 +34,6 @@ const SETUP_CI_ACTIONS = [
 // the whole value is one expression with the reviewed prefix: no second `${{ }}` and no text around it
 const LABEL_FORM = /^\$\{\{ inputs\.hosted_only && '([^']+)' \|\| (?:(?!\$\{\{|\}\}).)+ \}\}$/s;
 const NO_CACHE_FORM = /^\$\{\{ inputs\.hosted_only && 'none' \|\| (?:(?!\$\{\{|\}\}).)+ \}\}$/s;
-const MAC_PULL_REQUEST = "${{ fromJSON(matrix.os == 'macos-15' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_MAC_LABELS || toJSON(matrix.os)) }}";
-// remote-bundles.yml's bundle-linux: CI_LIGHT_LABELS for this repository's pull requests alone, else ubuntu-24.04
-const LINUX_PULL_REQUEST = "${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_LIGHT_LABELS || '\"ubuntu-24.04\"') }}";
-const NOT_FOR_PULL_REQUESTS = [/^github\.event_name != 'pull_request'$/, /^startsWith\(github\.ref, 'refs\/tags\/[^']*'\)$/];
 
 type Permissions = Record<string, string> | "read-all" | "write-all";
 type Matrix = Record<string, unknown> & { include?: Record<string, unknown>[] };
@@ -170,13 +166,54 @@ function privilegeProblems(workflows: Workflows): string[] {
   );
 }
 
+/** Check every job reachable from a PR, including calls to local reusable workflows. */
+function pullRequestProblems(workflows: Workflows): string[] {
+  const problems: string[] = [];
+  const visited = new Set<string>();
+  function visit(file: string): void {
+    if (visited.has(file)) return;
+    visited.add(file);
+    const workflow = workflows[file]!;
+    for (const [id, job] of Object.entries(workflow.jobs)) {
+      const condition = job.if ?? "";
+      if (!mixedCondition(condition) && topLevelTerms(condition).includes("github.event_name != 'pull_request'")) continue;
+      const reasons = privileges(workflows, file, job);
+      if (job.secrets === "inherit") reasons.push("inherited secrets");
+      const called = calledFile(job);
+      if (called && workflows[called]) visit(called);
+      else if (job.uses) reasons.push("unverified workflow");
+      for (const step of job.steps ?? []) {
+        // Only literal matrix words may be pasted into shell source. Other values travel via env.
+        const rest = step.run?.replace(/\$\{\{\s*matrix\.([\w-]+)\s*\}\}/g, (expression: string, key: string) => {
+          const values = matrixValues(job.strategy?.matrix, key);
+          return values?.length && values.every(v => typeof v === "string" && /^[\w.-]+$/.test(v)) ? "" : expression;
+        });
+        if (rest?.includes("${{")) reasons.push("shell expression");
+      }
+      if (reasons.length) problems.push(`${file} ${id}: ${reasons.join(", ")}`);
+    }
+  }
+  for (const [file, workflow] of Object.entries(workflows)) {
+    const triggers = Object.keys(events(workflow.on)).map(name => name.toLowerCase());
+    if (triggers.includes("pull_request_target")) {
+      for (const [id, job] of Object.entries(workflow.jobs)) {
+        if (job.uses || job.steps?.some(step => step.run || (step.uses && (action(step.uses).startsWith("./") || actionRepo(step.uses) === "actions/checkout")))) {
+          problems.push(`${file} ${id}: keep checkout and code execution out of pull_request_target`);
+        }
+      }
+    }
+    if (triggers.includes("pull_request")) visit(file);
+  }
+  return problems;
+}
+
 function labelsOf(job: AnyJob): string[] {
   const runsOn = job["runs-on"];
   if (typeof runsOn !== "string") return [];
   if (!runsOn.includes("${{")) return [runsOn];
   const prefixed = LABEL_FORM.exec(runsOn);
   if (prefixed !== null) return [prefixed[1]!];
-  const axis = runsOn === MAC_PULL_REQUEST ? "os" : /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/.exec(runsOn)?.[1];
+  const axis = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/.exec(runsOn)?.[1];
   return ((axis === undefined ? null : matrixValues(job.strategy?.matrix, axis)) ?? []).filter((value): value is string => typeof value === "string");
 }
 
@@ -316,25 +353,13 @@ function privilegedJobProblems(workflows: Workflows): string[] {
   );
 }
 
-function pullRequestProblems(workflows: Workflows, root: string): string[] {
-  if (!Object.keys(events(workflows[root]!.on)).some((event) => event.toLowerCase() === "pull_request")) return [];
-  return runJobs(workflows, root)
-    .filter(({ file, job }) => privileges(workflows, file, job).length > 0)
-    .filter(({ job }) => job.if === undefined || mixedCondition(job.if) || !topLevelTerms(job.if).some((term) => NOT_FOR_PULL_REQUESTS.some((form) => form.test(term))))
-    .map(({ file, id }) => `${file} ${id}`);
-}
-
 function runProblems(workflows: Workflows, root: string): string[] {
   const problems = new Set<string>();
   for (const { file, id, job, hostedOnly } of runJobs(workflows, root)) {
     const where = `${root}: ${file} ${id}`;
     const runsOn = job["runs-on"];
     const prefixed = typeof runsOn === "string" ? LABEL_FORM.exec(runsOn) : null;
-    if (runsOn === MAC_PULL_REQUEST && hostedAxis(job, "os")) {
-      for (const privileged of pullRequestProblems(workflows, root)) problems.add(`${where}: runs-on the pull-request Mac form in a run where a pull request can run the privileged job ${privileged}`);
-    } else if (runsOn === LINUX_PULL_REQUEST) {
-      for (const privileged of pullRequestProblems(workflows, root)) problems.add(`${where}: runs-on the pull-request Linux form in a run where a pull request can run the privileged job ${privileged}`);
-    } else if (!hostedLiteral(job) && !(hostedOnly && prefixed !== null && GITHUB_HOSTED_LABELS.includes(prefixed[1]!))) {
+    if (!hostedLiteral(job) && !(hostedOnly && prefixed !== null && GITHUB_HOSTED_LABELS.includes(prefixed[1]!))) {
       problems.add(`${where}: runs-on ${JSON.stringify(runsOn)} is neither a listed hosted label nor the hosted_only form under a call that passes hosted_only: true`);
     }
     for (const problem of conditionProblems(job)) problems.add(`${where}: ${problem}`);
@@ -425,7 +450,7 @@ afterAll(() => {
 });
 const setupCi = Bun.YAML.parse(readFileSync(join(root, ".github/actions/setup-ci/action.yml"), "utf8")) as { inputs: { cache: { default: string } }; runs: { steps: AnyStep[] } };
 
-const LIGHT = "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(github.ref == 'refs/heads/main' && vars.CI_MAIN_SELF_HOSTED_LABELS || vars.CI_LIGHT_LABELS || vars.CI_SELF_HOSTED_LABELS || '[\"self-hosted\",\"self-hosted-ovis\"]') }}";
+const LIGHT = "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(vars.CI_SELF_HOSTED_LABELS || '\"ubuntu-24.04\"') }}";
 const VARIABLE = "${{ vars.CI_SELF_HOSTED_LABELS && fromJSON(vars.CI_SELF_HOSTED_LABELS) || 'ubuntu-24.04' }}";
 const HOSTED_ONLY = "${{ inputs.hosted_only && 'ubuntu-24.04' || fromJSON(vars.CI_SELF_HOSTED_LABELS) }}";
 const DEPLOY: AnyJob = { "runs-on": "ubuntu-24.04", permissions: { pages: "write", "id-token": "write" }, environment: "github-pages", steps: [{ uses: "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346" }] };
@@ -446,6 +471,38 @@ const HOSTED_JOB: AnyJob = { "runs-on": "ubuntu-24.04", steps: [{ uses: CHECKOUT
 const cacheIf = (condition: string): AnyJob => ({ "runs-on": HOSTED_ONLY, steps: [{ uses: CACHE, if: condition, with: { path: "x", key: "k" } }] });
 
 describe("jobs that hold a write permission, an environment or a secret", () => {
+  test("pull requests cannot reach write tokens, secrets, deployments or shell expressions from event data", () => {
+    expect(pullRequestProblems(repository)).toEqual([]);
+    const fromPR = (job: AnyJob): Workflows => ({
+      "pr.yml": { on: ["pull_request"], permissions: { contents: "read" }, jobs: { build: job } },
+    });
+    const guarded = { ...HOSTED_JOB, permissions: { "id-token": "write" }, if: "github.event_name != 'pull_request' && success()" };
+    expect(pullRequestProblems(fromPR(guarded))).toEqual([]);
+    for (const job of [
+      { ...guarded, if: "github.event_name != 'pull_request' || always()" },
+      { ...guarded, if: "${{ github.event_name != 'pull_request' }} && success()" },
+      { ...HOSTED_JOB, environment: "release" },
+      { ...HOSTED_JOB, env: { TOKEN: "${{ secrets.SERVICE }}" } },
+      { ...HOSTED_JOB, steps: [{ run: "echo ${{ github.event.pull_request.title }}" }] },
+      { ...HOSTED_JOB, steps: [{ run: "echo ${{ matrix.target }}" }], strategy: { matrix: { target: ["x", "${{ github.head_ref }}"] } } },
+    ]) expect(pullRequestProblems(fromPR(job))).toHaveLength(1);
+    const nested = called({}, { ...HOSTED_JOB, permissions: { contents: "write" } });
+    nested["caller.yml"]!.on = "pull_request";
+    expect(pullRequestProblems(nested)).toEqual(["called.yml job: contents: write"]);
+    nested["caller.yml"]!.jobs.call!.secrets = "inherit";
+    expect(pullRequestProblems(nested)).toContain("caller.yml call: inherited secrets");
+    nested["caller.yml"]!.on = { pull_request_target: null };
+    expect(pullRequestProblems(nested)).toHaveLength(1);
+    const metadata = fromPR(HOSTED_JOB);
+    metadata["pr.yml"]!.on = "pull_request_target";
+    expect(pullRequestProblems(metadata)).toHaveLength(1);
+    metadata["pr.yml"]!.jobs.build = { steps: [{ uses: "actions/labeler@v6" }] };
+    expect(pullRequestProblems(metadata)).toEqual([]);
+    expect(pullRequestProblems(fromPR({ ...HOSTED_JOB, steps: [
+      { env: { TITLE: "${{ github.event.pull_request.title }}" }, run: 'echo "$TITLE"' },
+    ] }))).toEqual([]);
+  });
+
   test("every workflow and action file GitHub loads ends in .yml, so these tests read it, and none is a symlink", () => {
     expect(workflowFileProblems()).toEqual([]);
     expect(unreadWorkflowFiles([
@@ -515,7 +572,7 @@ describe("jobs that hold a write permission, an environment or a secret", () => 
   test("the Pages deploy, the release's publish job and the desktop app's build count as privileged", () => {
     expect(privileges(repository, "pages.yml", repository["pages.yml"]!.jobs.deploy!)).toEqual(["pages: write", "id-token: write", "environment"]);
     expect(privileges(repository, "release.yml", repository["release.yml"]!.jobs.publish!)).toEqual(["contents: write"]);
-    // Release hands the desktop workflow the Mac and Windows signing secrets; its build reads them
+    // a release hands the desktop workflow what signs the app on a Mac and on Windows; its build reads them
     expect(repository["release.yml"]!.jobs.desktop!.secrets).toBeDefined();
     const build = privileges(repository, "desktop.yml", repository["desktop.yml"]!.jobs.build!);
     expect(build).toEqual(["secrets.MAC_NOTARY_KEY_P8", "secrets.MAC_DEVELOPER_ID_P12", "secrets.MAC_DEVELOPER_ID_P12_PASSWORD", "secrets.MAC_NOTARY_KEY_ID", "secrets.MAC_NOTARY_ISSUER", "secrets.WIN_CSC_LINK", "secrets.WIN_CSC_KEY_PASSWORD"]);
@@ -544,7 +601,7 @@ describe("jobs that hold a write permission, an environment or a secret", () => 
     ["refuses a called job that reads a secret its caller passes with secrets: inherit", called({ secrets: "inherit" }, { "runs-on": VARIABLE, permissions: { contents: "read" }, env: { KEY: "${{ secrets.KEY }}" } }), 1],
     ["refuses secrets.GITHUB_TOKEN with a write permission", one({ "runs-on": LIGHT, permissions: { contents: "write" }, env: { TOKEN: "${{ secrets.GITHUB_TOKEN }}" } }), 1],
     ["allows hosted labels written literally", one({ "runs-on": "ubuntu-24.04-arm", permissions: { contents: "write", "id-token": "write" }, environment: "production", env: { KEY: "${{ secrets.KEY }}" } }), 0],
-    ["allows a matrix of hosted labels only", one({ "runs-on": "${{ matrix.os }}", env: { KEY: "${{ secrets.KEY }}" }, strategy: { matrix: { os: ["windows-2025"], include: [{ os: "macos-15-intel" }, { os: "ubuntu-24.04" }] } } }), 0],
+    ["allows a matrix of hosted labels only", one({ "runs-on": "${{ matrix.os }}", env: { KEY: "${{ secrets.KEY }}" }, strategy: { matrix: { os: ["windows-2025"], include: [{ os: "macos-15" }, { os: "ubuntu-24.04" }] } } }), 0],
     ["allows any runner for a read-only job without a secret", one({ "runs-on": LIGHT, permissions: { contents: "read", actions: "read" }, env: { TOKEN: "${{ secrets.GITHUB_TOKEN }}", OUT: "${{ steps.secrets.outputs.x }}" } }), 0],
     ["lets a job's read-only permissions override its workflow's write token", one({ "runs-on": LIGHT, permissions: { contents: "read" } }, { contents: "write" }), 0],
     ["allows any runner for a called job whose caller grants only reads", called({ permissions: { contents: "read" } }, { "runs-on": VARIABLE }), 0],
@@ -792,7 +849,7 @@ describe("a whole-run run (a Pages run, or one whose privileged job takes an art
   });
 
   test("finds every whole-run run in the repository: Pages, and each run with a privileged job that takes an artifact", () => {
-    expect(wholeRunRoots(repository)).toEqual(["beta.yml", "desktop-rollout.yml", "desktop.yml", "pages.yml", "pty-sidecar-attach.yml", "pty-sidecar.yml", "release.yml", "remote-bundles.yml", "shell-preview.yml"]);
+    expect(wholeRunRoots(repository)).toEqual(["android-play.yml", "beta.yml", "desktop-rollout.yml", "desktop.yml", "ios-testflight.yml", "pages.yml", "pty-sidecar-attach.yml", "pty-sidecar.yml", "release.yml", "shell-preview.yml"]);
   });
 
   test("does not throw on a null environment", () => {
@@ -824,66 +881,6 @@ describe("a whole-run run (a Pages run, or one whose privileged job takes an art
       expect(wholeRunProblems(workflows)).toEqual(problems);
     });
   }
-
-  const MAC_MATRIX = { include: [{ os: "ubuntu-24.04" }, { os: "macos-15" }, { os: "macos-15-intel" }] };
-  const macBuild = (runsOn: string = MAC_PULL_REQUEST, matrix: Matrix = MAC_MATRIX): AnyJob => ({ "runs-on": runsOn, strategy: { matrix }, steps: [{ uses: CHECKOUT }] });
-  const macRun = (on: unknown, publish: AnyJob, build: AnyJob = macBuild()): Workflows => ({ "rel.yml": { on, permissions: { contents: "read" }, jobs: { build, publish } } });
-  const PULL_REQUEST = { pull_request: {}, push: { tags: ["v*"] } };
-  const MAC_IN_PR_RUN = (privileged: string): string => `rel.yml: rel.yml build: runs-on the pull-request Mac form in a run where a pull request can run the privileged job ${privileged}`;
-  const macCases: [string, Workflows, string[]][] = [
-    ["allows the pull-request Mac form where the publishing job never runs for a pull request", macRun(PULL_REQUEST, { ...PUBLISH, if: "github.event_name != 'pull_request' && always()" }), []],
-    ["allows it where the publishing job runs for a tag only", macRun(PULL_REQUEST, { ...PUBLISH, if: "startsWith(github.ref, 'refs/tags/remote-v')" }), []],
-    ["allows it in a run no pull request starts, whatever its publishing job's condition", macRun({ workflow_dispatch: {}, pull_request_target: {} }, PUBLISH), []],
-    ["refuses it where the publishing job has no condition", macRun(PULL_REQUEST, PUBLISH), [MAC_IN_PR_RUN("rel.yml publish")]],
-    ["refuses it where the pull request term is inside an ||", macRun(PULL_REQUEST, { ...PUBLISH, if: "github.event_name != 'pull_request' || always()" }), [MAC_IN_PR_RUN("rel.yml publish")]],
-    ["refuses it where the guard names a branch, which a pull request's merge ref is not either but nothing proves", macRun(PULL_REQUEST, { ...PUBLISH, if: "github.ref == 'refs/heads/main'" }), [MAC_IN_PR_RUN("rel.yml publish")]],
-    ["refuses it where the publishing job's condition mixes an expression with text", macRun(PULL_REQUEST, { ...PUBLISH, if: "${{ github.event_name != 'pull_request' }} && true" }), [MAC_IN_PR_RUN("rel.yml publish"), `rel.yml: rel.yml publish: job if "\${{ github.event_name != 'pull_request' }} && true" ${MIXED}`]],
-    ["refuses it where the trigger is written in another case", macRun({ Pull_Request: {} }, PUBLISH), [MAC_IN_PR_RUN("rel.yml publish")]],
-    ["refuses the form over a matrix one of whose labels is not hosted", macRun(PULL_REQUEST, { ...PUBLISH, if: "github.event_name != 'pull_request'" }, macBuild(MAC_PULL_REQUEST, { include: [{ os: "macos-15" }, { os: "self-hosted" }] })), [`rel.yml: rel.yml build: runs-on ${JSON.stringify(MAC_PULL_REQUEST)} ${RUNS_ON}`]],
-    ...[
-      MAC_PULL_REQUEST.replace(" && github.event.pull_request.head.repo.full_name == github.repository", ""),
-      MAC_PULL_REQUEST.replace("github.event_name == 'pull_request'", "github.event_name != 'workflow_call'"),
-      `${MAC_PULL_REQUEST}-x`,
-    ].map((runsOn): [string, Workflows, string[]] => [`refuses another form: ${runsOn}`, macRun({ workflow_dispatch: {} }, PUBLISH, macBuild(runsOn)), [`rel.yml: rel.yml build: runs-on ${JSON.stringify(runsOn)} ${RUNS_ON}`]]),
-  ];
-  for (const [name, workflows, problems] of macCases) {
-    test(name, () => {
-      expect(wholeRunProblems(workflows)).toEqual(problems);
-    });
-  }
-
-  const linuxRun = (on: unknown, publish: AnyJob, runsOn: string = LINUX_PULL_REQUEST): Workflows => macRun(on, publish, { "runs-on": runsOn, steps: [{ uses: CHECKOUT }] });
-  const LINUX_IN_PR_RUN = (privileged: string): string => `rel.yml: rel.yml build: runs-on the pull-request Linux form in a run where a pull request can run the privileged job ${privileged}`;
-  const linuxCases: [string, Workflows, string[]][] = [
-    ["allows the pull-request Linux form where the publishing job runs for a tag only", linuxRun(PULL_REQUEST, { ...PUBLISH, if: "startsWith(github.ref, 'refs/tags/remote-v')" }), []],
-    ["refuses it where the publishing job has no condition", linuxRun(PULL_REQUEST, PUBLISH), [LINUX_IN_PR_RUN("rel.yml publish")]],
-    ["refuses it where the pull request term is inside an ||", linuxRun(PULL_REQUEST, { ...PUBLISH, if: "github.event_name != 'pull_request' || always()" }), [LINUX_IN_PR_RUN("rel.yml publish")]],
-    ...[
-      LINUX_PULL_REQUEST.replace(" && github.event.pull_request.head.repo.full_name == github.repository", ""),
-      LINUX_PULL_REQUEST.replace("github.event_name == 'pull_request'", "github.event_name != 'workflow_call'"),
-      LINUX_PULL_REQUEST.replace("vars.CI_LIGHT_LABELS", "vars.CI_SELF_HOSTED_LABELS"),
-      `${LINUX_PULL_REQUEST}-x`,
-    ].map((runsOn): [string, Workflows, string[]] => [`refuses another Linux form: ${runsOn}`, linuxRun({ workflow_dispatch: {} }, PUBLISH, runsOn), [`rel.yml: rel.yml build: runs-on ${JSON.stringify(runsOn)} ${RUNS_ON}`]]),
-  ];
-  for (const [name, workflows, problems] of linuxCases) {
-    test(name, () => {
-      expect(wholeRunProblems(workflows)).toEqual(problems);
-    });
-  }
-
-  test("no privileged job may take the pull-request Mac form itself", () => {
-    expect(privilegeProblems(one({ ...macBuild(), permissions: { contents: "write" }, if: "github.event_name != 'pull_request'" }))).toEqual([`x.yml job: runs-on ${JSON.stringify(MAC_PULL_REQUEST)} with contents: write`]);
-  });
-
-  test("the remote bundles and the Rust PTY host take the pull-request Mac form, and their publishing jobs skip pull requests", () => {
-    expect(repository["remote-bundles.yml"]!.jobs.bundle!["runs-on"]).toBe(MAC_PULL_REQUEST);
-    expect(repository["remote-bundles-platforms.yml"]!.jobs.bundle!["runs-on"]).toBe(MAC_PULL_REQUEST);
-    expect(repository["pty-sidecar.yml"]!.jobs.build!["runs-on"]).toBe(MAC_PULL_REQUEST);
-    expect(pullRequestProblems(repository, "remote-bundles.yml")).toEqual([]);
-    expect(pullRequestProblems(repository, "remote-bundles-platforms.yml")).toEqual([]);
-    expect(Object.keys(repository["remote-bundles-platforms.yml"]!.on as object)).toEqual(["pull_request"]);
-    expect(pullRequestProblems(repository, "pty-sidecar.yml")).toEqual([]);
-  });
 
   test("a push to gh-pages shows none of the Pages signs; the privileged-job rule keeps it hosted", () => {
     expect(pagesRoots(release(HOSTED_JOB, GH_PAGES))).toEqual([]);

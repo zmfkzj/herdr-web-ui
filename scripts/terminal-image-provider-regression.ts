@@ -17,8 +17,8 @@
  *
  * What is simulated: the model (scripts/fixtures/responses-provider.ts: a loopback server speaking
  * the Responses streaming API with a dummy key, which asks for the reads with chosen `call_id`s and
- * item ids; no account, credential or network), and the SSH forward to the remote PC (loopback; not
- * real SSH). The pane drops every credential-looking variable before pi starts.
+ * item ids; no account, credential or outside network). The other PC is a paired loopback server.
+ * The pane drops every credential-looking variable before pi starts.
  *
  * Checked: the browser is on the terminal before pi reads anything; each picture is drawn at its
  * markers with its own pixels, here and through the remote PC, its image asked for by its composite
@@ -31,16 +31,12 @@
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { connect as tcpConnect, createServer as tcpServer, type Server, type AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium, type Page } from "playwright-core";
-import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type Machine } from "../packages/protocol/machines.ts";
+import { imageTestPCs } from "./terminal-image-attach-probe.ts";
 import type { ConversationResponse } from "../packages/protocol/protocol.ts";
-import { createServer } from "../apps/host/index.ts";
 import { agentGet, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
-import { socketPath } from "../apps/host/services/machines/bridge.ts";
-import { SshConnection } from "../apps/host/services/machines/ssh.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRow } from "./shown-rows.ts";
@@ -97,15 +93,13 @@ const PICTURES: Record<string, (fx: number, fy: number) => readonly number[]> = 
 
 let workspaceId: string | undefined;
 let failurePage: Page | undefined;
-const stops: (() => void)[] = [];
-// the prototype's own methods, put back as they were (never called off it)
-const real = Object.getOwnPropertyDescriptors(SshConnection.prototype);
+const stops: (() => unknown)[] = [];
 const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
-const result: Record<string, unknown> = { mode, package: pkg, umbrella, integration, punctuation, actual: "pi, its Responses client and read/bash tools, the images extension as a package and after /reload, herdr's integration, herdr, this build, Chromium", simulated: "the model (loopback Responses server, dummy key) and the SSH forward (loopback)" };
+const result: Record<string, unknown> = { mode, package: pkg, umbrella, integration, punctuation, actual: "pi, its Responses client and read/bash tools, the images extension as a package and after /reload, herdr's integration, herdr, local and paired loopback Ovis, Chromium", simulated: "the model (loopback Responses server, dummy key)" };
 
 try {
   const browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
-  stops.unshift(() => void browser.close());
+  stops.unshift(() => browser.close());
   const context = await appContext(browser, { viewport: { width: 1600, height: 1400 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   failurePage = page;
@@ -146,37 +140,9 @@ try {
     "",
   ].join("\n"));
 
-  // this PC and a remote PC's bridge, as in scripts/terminal-image-regression.ts; both serve the test herdr
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  const bridgeToken = "d".repeat(64);
-  const bridge = createServer({ port: 0, hostname: "127.0.0.1", token: bridgeToken, machines: false, stateDir: join(root, "bridge"), tailscaleOwner: null });
-  stops.push(() => { void bridge.stop(); });
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "local"), tailscaleOwner: null });
-  stops.push(() => { void server.stop(); });
-  const descriptor = { pid: process.pid, port: bridge.port, token: bridgeToken, socket_path: socketPath(), managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION };
-  const proxies: Server[] = [];
-  stops.push(() => { for (const proxy of proxies) proxy.close(); });
-  SshConnection.prototype.start = async () => {};
-  SshConnection.prototype.close = () => {};
-  SshConnection.prototype.run = async (script: string) => {
-    if (script.includes("uname")) return `Linux\nx86_64\n${root}\n${root}/.config\n/usr/bin/herdr\nbundle-ready\n${JSON.stringify(descriptor)}\n`;
-    if (script.includes("socket=")) return descriptor.socket_path;
-    if (script.includes("--version")) return "herdr 0.9.5";
-    if (script.includes("kill -0")) return "live";
-    if (script.includes('for f in "$HOME/.config/herdr-web-ui/bridges/"')) return JSON.stringify(descriptor);
-    throw new Error(`the fixture host runs nothing else: ${script.slice(0, 80)}`);
-  };
-  SshConnection.prototype.forward = async () => {
-    const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
-    await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
-    proxies.push(proxy);
-    return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
-  };
-  const base = `http://127.0.0.1:${server.port}`;
-  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...Object.fromEntries(new Headers(init.headers).entries()) } });
-  const job = await (await api("/api/machines/setup", { method: "POST", body: JSON.stringify({ destination: "fixture-remote-pc", name: "Fixture remote PC" }) })).json() as { machine_id: string };
-  const remoteId = job.machine_id;
-  await until(async () => ((await (await api("/api/machines")).json()) as { machines: Machine[] }).machines.find((machine) => machine.id === remoteId)?.state === "connected", "the remote PC connects through the fake SSH");
+  const { base, remoteId, far, close } = await imageTestPCs(root);
+  stops.push(close);
 
   const created = await workspaceCreate({ cwd: project, label: "herdr-web-ui-test-provider-image" });
   workspaceId = created.workspace.workspace_id;
@@ -191,14 +157,14 @@ try {
     const url = new URL(response.url());
     imageAnswers.push({ url: url.pathname + url.search, status: response.status(), session: response.headers()["x-herdr-pi-session"] ?? null });
   });
-  await page.addInitScript((id) => {
-    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    localStorage.setItem(`ovis:view:${id}`, "terminal");
-  }, pane);
+  await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
+  const show = async (address = "") => {
+    await page.goto(`${base}${address}/pane/${encodeURIComponent(pane)}/terminal`);
+    await page.locator(".pane-terminal[data-renderer=ghostty] .xterm-screen").first().waitFor();
+  };
 
   /** what the image layer draws, read against the terminal's own text rows */
   const drawn = () => page.evaluate((selector) => {
-    // the rows the pane shows: libghostty's while it draws the pane, where xterm's are hidden and left blank
     const rows = [...document.querySelectorAll(selector)].map((row) => Array.from(row.textContent ?? ""));
     return [...document.querySelectorAll<HTMLElement>(".pane-terminal .terminal-image")].map((box) => {
       const [left, top, cols, height, firstRow, lastRow] = box.dataset["cells"]!.split(",").map(Number) as [number, number, number, number, number, number];
@@ -291,8 +257,7 @@ try {
   await paneSendKeys(pane, ["Enter"]);
   await until(async () => (await sessionSnapshot()).panes.find((candidate) => candidate.pane_id === pane)?.agent === "pi", "herdr sees pi in the pane");
   await until(async () => typeof (await agentGet(pane).catch(() => null))?.agent_session?.value === "string", "the pane's pi session is reported");
-  await page.goto(`${base}/?pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  await show();
   await page.getByText("fixture-vision").first().waitFor({ timeout: 30_000 });
   assert.equal((await drawn()).length, 0, "nothing is drawn before pi reads");
 
@@ -345,14 +310,12 @@ try {
 
   // 4. the remote PC's terminal: same pane and session through its bridge; asked of that PC
   const remotePrefix = `/api/machines/${encodeURIComponent(remoteId)}/pane/conversation/image?`;
-  await page.goto(`${base}/?machine=${encodeURIComponent(remoteId)}&pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  await show(far);
   await verify("2-remote", roundOne);
   for (const call of [CALLS.png, CALLS.jpeg]) assert.ok(askedFor(call, remotePrefix).some((answer) => answer.status === 200 && answer.session === SESSION), `${refOf(call)} is asked of the remote PC and answered with its session`);
 
   // 5. /reload: the extension is loaded anew and indexes the session file; pi redraws the transcript
-  await page.goto(`${base}/?pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  await show();
   await paneSendText(pane, "/reload");
   await paneSendKeys(pane, ["Enter"]);
   await page.getByText("Reloaded keybindings").first().waitFor({ timeout: 30_000 });
@@ -364,8 +327,7 @@ try {
   await page.getByText(ROUND_TWO.done).first().waitFor({ timeout: 60_000 });
   await verify("4-local-after-reload", [refOf(CALLS.later)]);
   assert.ok(askedFor(CALLS.later, "/api/pane/conversation/image?").some((answer) => answer.status === 200), "the read after /reload is asked of this PC and answered");
-  await page.goto(`${base}/?machine=${encodeURIComponent(remoteId)}&pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  await show(far);
   await verify("5-remote-after-reload", [refOf(CALLS.later), ...roundOne]);
   assert.ok(askedFor(CALLS.later, remotePrefix).some((answer) => answer.status === 200), "and of the remote PC");
 
@@ -393,8 +355,7 @@ try {
   writeFileSync(join(evidence, "result.json"), JSON.stringify(result, null, 2));
   throw error;
 } finally {
-  for (const stop of stops) { try { stop(); } catch { /* already gone */ } }
-  Object.defineProperties(SshConnection.prototype, { start: real.start!, run: real.run!, close: real.close!, forward: real.forward! });
+  for (const stop of stops) { try { await stop(); } catch { /* already gone */ } }
   if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"]; else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
   if (workspaceId) await workspaceClose(workspaceId).catch(() => {});
 }

@@ -205,7 +205,7 @@ const npmName = (spec: string): string => spec.startsWith("@") ? `@${spec.slice(
  * Every command the catalog may hold, as "platform|command", byte for byte. A command is accepted
  * only when it is in this list exactly: nothing parses shell, so nothing can be added before or
  * after it, and no version, argument or space can change. Changing or adding a command means
- * changing it here too, after reading the vendor's page (docs/agent-catalog.md).
+ * changing it here too, after reading the vendor's page.
  */
 export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "macos|curl -fsSL https://claude.ai/install.sh | bash",
@@ -225,14 +225,6 @@ export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "linux|npm install -g @openai/codex",
   "windows|powershell -ExecutionPolicy ByPass -c \"irm https://chatgpt.com/codex/install.ps1 | iex\"",
   "windows|npm install -g @openai/codex",
-  "macos|curl -fsSL https://gh.io/copilot-install | bash",
-  "macos|brew install copilot-cli",
-  "macos|npm install -g @github/copilot",
-  "linux|curl -fsSL https://gh.io/copilot-install | bash",
-  "linux|brew install copilot-cli",
-  "linux|npm install -g @github/copilot",
-  "windows|winget install GitHub.Copilot",
-  "windows|npm install -g @github/copilot",
   "macos|curl -fsSL https://opencode.ai/v2/install | bash",
   "macos|brew install anomalyco/tap/opencode-v2",
   "macos|npm i -g @opencode/cli@latest",
@@ -256,9 +248,6 @@ export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "linux|npm install -g @google/gemini-cli",
   "linux|brew install gemini-cli",
   "windows|npm install -g @google/gemini-cli",
-  "macos|curl -fsSL https://cli.kiro.dev/install | bash",
-  "linux|curl -fsSL https://cli.kiro.dev/install | bash",
-  "windows|irm 'https://cli.kiro.dev/install.ps1' | iex",
   "macos|curl -fsSL https://omp.sh/install | sh",
   "linux|curl -fsSL https://omp.sh/install | sh",
   "windows|irm https://omp.sh/install.ps1 | iex",
@@ -279,9 +268,6 @@ export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "linux|pipx install letta",
   "windows|npm install -g @letta-ai/letta-code",
   "windows|uv tool install letta",
-  "macos|npm i -g command-code",
-  "linux|npm i -g command-code",
-  "windows|npm i -g command-code",
   "macos|curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
   "linux|curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
   "windows|iex (irm https://hermes-agent.nousresearch.com/install.ps1)",

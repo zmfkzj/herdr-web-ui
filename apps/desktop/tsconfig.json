@@ -1,16 +1,12 @@
 {
+  "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "target": "ES2022",
-    "lib": ["ES2022", "DOM"],
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "noUnusedLocals": true,
-    "skipLibCheck": true,
-    "types": ["bun"],
-    "allowImportingTsExtensions": true,
-    "noEmit": true
+    "target": "ES2024",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": ["bun"]
   },
-  "include": ["src", "scripts"]
+  "files": ["../host/integrations/pi-ai.d.ts"],
+  "include": ["src", "scripts"],
+  "exclude": ["dist", "out"],
+  "references": []
 }

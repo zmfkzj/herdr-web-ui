@@ -14,24 +14,26 @@ import type { GuiViews } from "./gui-view.ts";
 import type { TelemetryIngress, TelemetrySurface } from "../../../packages/protocol/telemetry.ts";
 import type { Machine, MachineEvent } from "../../../packages/protocol/machines.ts";
 
-/** Whoever owns a socket in the core's place: it is handed the socket, each message and the close. Another PC's relay is one; an agent link session (services/fap) is another. */
+/** Whoever owns a socket in the core's place: it is handed the socket, each message and the close. Another PC's relay is one. */
 export interface SocketOwner {
   bind(client: ReturnType<typeof relayClient>): void;
   message(raw: string | Buffer): void;
   close(code?: number, reason?: string): void;
   /** the browser behind it went away for now (its relay carrier suspended): no typing lease granted further on reaches it until it asks again */
   retireLeases?(): void;
+  /** whoever is behind it has no sign-in here: nothing that they say is a person who looks at Ovis */
+  readonly stranger?: true;
 }
 
 export interface SocketData extends Partial<SocketGrant> {
-  /** a private desktop socket: this PC's guacd tunnel, or a relay to another PC's bridge */
+  /** A private desktop socket: this PC's guacd tunnel, or a relay to another PC's bridge. */
   desktop?: { bind(web: DesktopWebSocket): void; message(raw: string): void };
-  /** ends `desktop` and frees its place */
   desktopRelease?: () => void;
-  /** the browser's cookie/device binding (desktopBinding), for its `/gui view` grants */
+  /** The browser's cookie/device binding (desktopBinding), for its `/gui view` grants. */
   binding?: string;
-  /** the keys this connection typed into its panes, for `/gui view` typed into a terminal */
   guiTyping?: GuiViewTyping;
+  /** Only a live, admitted connection may report one of its own confirmed Enters. */
+  piDelivered?: (paneId: string, at: number, submitted?: string) => void;
   /** Only the connection server grants this document; remote terminal relays do not. */
   machineEvents?: MachineEventDocument;
   provedKey?: string;
@@ -41,15 +43,14 @@ export interface SocketData extends Partial<SocketGrant> {
    * pane back for another client, and a stop resets its stream instead of closing it.
    */
   away?: boolean;
-  bridge?: boolean;
-  /** A managed machine's own bearer can correlate submissions; it grants no bridge-only API access. */
+  /** A managed machine's own bearer can correlate submissions. */
   managedReceipts?: boolean;
   commandBrowser?: string;
   surface?: TelemetrySurface | undefined;
   ingress?: TelemetryIngress | undefined;
   connectionId: string;
   /** A fresh claim per attach lifetime; deleting it invalidates queued terminal keys. */
-  attached: Map<string, { keepSize: boolean; visibleCards?: boolean; receiptResumeId?: string | undefined; fitGrid?: { cols: number; rows: number; drives: boolean }; /** the input ledger's number in the pane's last output frame to this connection */ writesThrough?: number }>;
+  attached: Map<string, { keepSize: boolean; receiptResumeId?: string | undefined; fitGrid?: { cols: number; rows: number; drives: boolean }; /** the input ledger's number in the pane's last output frame to this connection */ writesThrough?: number }>;
   conversationInterests: Set<string>;
   conversationWatches: Set<string>;
   promptWatches: Set<string>;
@@ -72,7 +73,6 @@ interface ConnectionState {
   unwatchDevice?: () => void;
   unwatchGate?: () => void;
   unwatchLock?: () => void;
-  recheck?: ReturnType<typeof setTimeout>;
   excused?: { frames: ExcusedFrame[]; last: number } | undefined;
 }
 
@@ -87,8 +87,8 @@ function stateOf(client: Client): ConnectionState {
   return state;
 }
 
-/** The data for a connection's upgrade: it starts to interact unless its access is read-only. A private desktop's socket carries its `desktop`. */
-export function connectionData(fields: Pick<SocketData, "binding" | "desktop" | "desktopRelease"> & { machineEvents?: MachineEventDocument; relay?: SocketOwner; deviceId: string | undefined; provedKey?: string; readOnly: boolean; open?: boolean; bridge?: boolean; managedReceipts?: boolean; commandBrowser?: string; surface?: TelemetrySurface; ingress?: TelemetryIngress; recheckMs?: number; untilLock?: (close: () => void) => () => void }): SocketData {
+/** The data for a connection's upgrade: it starts to interact unless its access is read-only. */
+export function connectionData(fields: Pick<SocketData, "binding" | "desktop" | "desktopRelease"> & { machineEvents?: MachineEventDocument; relay?: SocketOwner; deviceId: string | undefined; provedKey?: string; readOnly: boolean; open?: boolean; managedReceipts?: boolean; commandBrowser?: string; surface?: TelemetrySurface; ingress?: TelemetryIngress; untilLock?: (close: () => void) => () => void }): SocketData {
   const data: SocketData = { connectionId: crypto.randomUUID(), attached: new Map<string, { keepSize: boolean }>(), conversationInterests: new Set<string>(), conversationWatches: new Set<string>(), promptWatches: new Set<string>(), output: new Map(), ...fields };
   states.set(data, { closing: false, revoked: false, mode: fields.readOnly ? "observe" : "interact", roles: 0, watches: new Map<string, PaneView>(), waiting: new Map() });
   return data;
@@ -197,7 +197,8 @@ export function setMachineEvents(client: Client, enabled: boolean, wire: RosterW
     }
     notice();
   };
-  stop = subscribeMachineEvents(machineEvents, tell);
+  // a client that did not say it reads the browser panels again on `browser-panels` is never sent one: it would not know it
+  stop = subscribeMachineEvents(wire.browserPanels ? machineEvents : { ...machineEvents, browserPanels: undefined }, tell);
   if (notify) { const unsubscribe = stop; stop = () => { unsubscribe(); state.pendingNotice = undefined; clearTimeout(quiet); quiet = undefined; }; }
   if (state.closing) stop();
   else if (overflowed) end();
@@ -273,11 +274,11 @@ export function broadcastMessage(recipients: Iterable<Client>, message: ServerMe
   }
 }
 
-export function relayClient(client: Client): { send(raw: string): number; getBufferedAmount(): number; large(): number; close(code?: number, reason?: string): void } {
+export function relayClient(client: Client): { send(raw: string | Uint8Array): number; getBufferedAmount(): number; large(): number; close(code?: number, reason?: string): void } {
   return { send: (raw) => sendEncoded(client, raw), getBufferedAmount: () => backlog(client), large: () => excusedBytes(client), close: (code, reason) => client.close(code, reason) };
 }
 
-function sendEncoded(client: Client, encoded: string, overflow?: () => void): number {
+export function sendEncoded(client: Client, encoded: string | Uint8Array, overflow?: () => void): number {
   const state = stateOf(client);
   if (state.closing) return 0;
   try {
@@ -293,7 +294,8 @@ function sendEncoded(client: Client, encoded: string, overflow?: () => void): nu
       return 0;
     }
     // -1 means ALREADY queued. Never retry that frame, or terminal bytes repeat.
-    const result = client.send(encoded);
+    // a socket of Bun and one of the relay both take bytes, which only the new Ovis sends (packages/api/terminals.ts)
+    const result = (client as { send(data: string | Uint8Array): number }).send(encoded);
     if (result === 0) { if (overflow) overflow(); else client.close(OUTPUT_STALLED_CLOSE_CODE, "output delivery failed"); }
     else {
       if (state.excused) { state.excused.last += bytes; excusedBytes(client); }
@@ -336,15 +338,14 @@ interface PaneView {
   next?: { cols: number; rows: number } | undefined;
 }
 
-export function createConnections({ clients, present, pending, devices, detachClaimed, dropClaims, gui = { revoked() {}, closed() {} }, startWatch = (options) => new PaneWatch(options) }: {
+export function createConnections({ clients, present, pending, devices, detachClaimed, dropClaims, gui, startWatch = (options) => new PaneWatch(options) }: {
   clients: Set<Client>;
   present: Set<Client>;
   pending: Pick<PendingInputs<Client, unknown>, "close">;
   devices: DeviceStore;
   detachClaimed: (client: Client) => void;
   dropClaims: (client: Client) => void;
-  /** `/gui view` (gui-view.ts): a revoked device's grants and a closed connection's Enters are forgotten; none without the Pi visual tools */
-  gui?: Pick<GuiViews, "revoked" | "closed">;
+  gui?: Pick<GuiViews, "revoked" | "closed" | "entered" | "submitted">;
   startWatch?: (options: PaneWatchOptions) => Pick<PaneWatch, "kill" | "exited">;
 }) {
   function mayType(client: Client): boolean {
@@ -379,14 +380,25 @@ export function createConnections({ clients, present, pending, devices, detachCl
       state.unwatchLock = client.data.untilLock(() => end(client, "revoked"));
       if (state.revoked) return false;
     }
-    if (client.data.recheckMs !== undefined) state.recheck = setTimeout(() => client.close(1000, "Portal sign-in check"), client.data.recheckMs);
+    // Keep desktop authority with the socket, not the delivery queue. A late receipt
+    // from a previous owner, even for a still-live pane, must never create a grant.
+    if (gui && !client.data.readOnly && !client.data.relay && !client.data.desktop) {
+      client.data.piDelivered = (paneId, at, submitted) => {
+        if (!mayType(client) || state.mode !== "interact") return;
+        gui.entered(client, paneId, at);
+        if (submitted !== undefined) gui.submitted(client, paneId, submitted);
+      };
+    }
     return true;
   }
 
   function setRole(client: Client, mode: ClientRole): void {
     const state = stateOf(client);
-    // the line typed so far was typed in the other role: `/gui view` no longer follows it
-    if (state.mode !== mode) { state.roles++; client.data.guiTyping?.reset(); }
+    if (state.mode !== mode) {
+      state.roles++;
+      client.data.guiTyping?.reset();
+      if (mode === "observe") gui?.closed(client);
+    }
     state.mode = mode;
   }
 
@@ -478,9 +490,10 @@ export function createConnections({ clients, present, pending, devices, detachCl
     waiting.clear();
   }
 
-  function end(client: Client, reason: "stalled" | "revoked" | "gated" | "closed"): void {
+  function end(client: Client, reason: "stalled" | "revoked" | "gated" | "closed", code?: number): void {
     const state = stateOf(client);
     state.stopMachineEvents?.(); state.stopMachineEvents = undefined;
+    delete client.data.piDelivered;
     switch (reason) {
       case "stalled": {
         if (state.closing) return;
@@ -498,10 +511,9 @@ export function createConnections({ clients, present, pending, devices, detachCl
         const why = reason === "gated" ? "Pairing required" : "Device access revoked";
         if (reason === "gated") state.gated = true;
         state.revoked = true;
-        // a private desktop ends with its device, and what this device ran opens nothing any more
-        client.data.desktopRelease?.();
-        gui.revoked(client);
         state.closing = true;
+        client.data.desktopRelease?.();
+        gui?.revoked(client);
         killWatches(client);
         clients.delete(client);
         present.delete(client);
@@ -517,14 +529,14 @@ export function createConnections({ clients, present, pending, devices, detachCl
         state.unwatchDevice?.();
         state.unwatchGate?.();
         state.unwatchLock?.();
-        clearTimeout(state.recheck);
         state.closing = true;
         present.delete(client);
         if (client.data.desktop) { client.data.desktopRelease?.(); return; }
-        if (client.data.relay) { client.data.relay.close(); return; }
+        // 1000 is one the other end is done with; without a code it was lost
+        if (client.data.relay) { client.data.relay.close(code === 1000 ? code : undefined); return; }
+        gui?.closed(client);
         killWatches(client);
         pending.close(client);
-        gui.closed(client);
         clients.delete(client);
         detachClaimed(client);
         dropClaims(client);
@@ -533,14 +545,5 @@ export function createConnections({ clients, present, pending, devices, detachCl
     }
   }
 
-  /** Only a foreground Chat can answer. Background transcript and prompt subscriptions cannot. */
-  function chatConnected(paneId: string): boolean {
-    for (const client of clients) {
-      if (client.readyState === WebSocket.OPEN && mayType(client) && client.data.conversationInterests.has(paneId)
-        && client.data.attached.get(paneId)?.visibleCards === true) return true;
-    }
-    return false;
-  }
-
-  return { mayType, chatConnected, authorizeSocket, admit, setRole, watchPane, unwatchPane, killWatches, end };
+  return { mayType, authorizeSocket, admit, setRole, watchPane, unwatchPane, killWatches, end };
 }

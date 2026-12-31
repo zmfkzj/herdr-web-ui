@@ -1,7 +1,6 @@
 // `bun scripts/bench/run.ts [--only <dimension>[,<dimension>]] [--base <tree>] [--runs 30] [--out <folder>] [--max-load <n>]`
-// measures how close this tree is to the Ovis the definition describes (docs/benchmark.md). It writes result.json and
-// summary.md into the folder and prints both. `--base` names a checkout with its dependencies installed: speed is then
-// measured on both trees in turns, and the differences are what counts. Exit 0: every asked dimension ran to its end.
+// measures how close this tree is to the Ovis scripts/bench/definition.ts describes. It writes result.json and
+// summary.md into the folder and prints both. How fast the screens are is measured by next-client.ts. Exit 0: every asked dimension ran to its end.
 // Exit 1: one failed. Exit 4: the machine was busier than `--max-load` allows, so the numbers are no measurement.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,26 +8,26 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { definitionOf, DIMENSIONS, type Dimension, type DimensionRecord, type DimensionResult } from "./definition.ts";
 import { dimensionEnv, parseDimension, type DimensionOptions } from "./dimension.ts";
-import { busyNow, load1, loadRecord, overLoaded, readCommit, readMachine, repo } from "./machine.ts";
+import { busyNow, cleanRevision, load1, loadRecord, overLoaded, readCommit, readMachine, repo } from "./machine.ts";
 import { summaryMarkdown, type BenchResult } from "./report.ts";
 
 /** Each dimension's scripts, run one after another as processes of their own: one that fails or changes its environment touches no other. */
-const SCRIPTS: Readonly<Record<Dimension, readonly string[]>> = {
+const SCRIPTS: Readonly<Partial<Record<Dimension, readonly string[]>>> = {
   correctness: ["correctness.ts", "approvals.ts"],
   chat: ["chat.ts"],
-  speed: ["speed.ts"],
-  calm: ["calm.ts"],
 };
+/** Speed and calm were measured on the screens of 0.5.19, and their scripts went with those. What the screens of now take is measured by next-client.ts. */
+const MEASURED = DIMENSIONS.filter((dimension) => SCRIPTS[dimension] !== undefined);
 const SCRIPT_LIMIT_MS = 45 * 60_000;
 
 export const EXIT = { ok: 0, failed: 1, loaded: 4 } as const;
 
 export function parseOnly(only: string | undefined): Dimension[] {
-  if (only === undefined) return [...DIMENSIONS];
+  if (only === undefined) return MEASURED;
   const asked = only.split(",").map((name) => name.trim()).filter(Boolean);
-  const unknown = asked.filter((name) => !DIMENSIONS.some((dimension) => dimension === name));
-  if (unknown.length > 0 || asked.length === 0) throw new Error(`--only takes ${DIMENSIONS.join(", ")}; not ${only}`);
-  return DIMENSIONS.filter((dimension) => asked.includes(dimension));
+  const unknown = asked.filter((name) => !MEASURED.some((dimension) => dimension === name));
+  if (unknown.length > 0 || asked.length === 0) throw new Error(`--only takes ${MEASURED.join(", ")}; not ${only}`);
+  return MEASURED.filter((dimension) => asked.includes(dimension));
 }
 
 /** The run's exit code: a loaded machine outranks a failed dimension, since nothing measured there counts. */
@@ -71,7 +70,7 @@ async function runDimension(dimension: Dimension, options: DimensionOptions): Pr
   const seconds = (): number => Math.round((performance.now() - started) / 100) / 10;
   const parts: DimensionResult[] = [];
   try {
-    for (const script of SCRIPTS[dimension]) parts.push(await runScript(script, options));
+    for (const script of SCRIPTS[dimension] ?? []) parts.push(await runScript(script, options));
   } catch (error) {
     // a script that failed costs the dimension its "ok", not the measurements the earlier scripts finished
     parts.push({ metrics: {}, unmeasured: [], failed: [{ id: dimension, reason: error instanceof Error ? error.message : String(error) }] });
@@ -94,6 +93,8 @@ async function main(): Promise<number> {
   mkdirSync(out, { recursive: true });
   const options: DimensionOptions = { runs, out, shotsBaseline: values["shots-baseline"] ?? null, base: values.base === undefined ? null : resolve(values.base) };
   const startedAt = new Date().toISOString();
+  const commit = readCommit();
+  const sameRevision = options.base !== null && cleanRevision(repo) === commit.sha && cleanRevision(options.base) === commit.sha;
   const averageBefore = load1();
   const first = await busyNow();
   const readings = [first.busy];
@@ -109,7 +110,7 @@ async function main(): Promise<number> {
     console.error(`[bench] ${dimension}: ${dimensions[dimension].status} in ${dimensions[dimension].seconds}s, ${first.measure} ${readings.at(-1)}`);
   }
   const result: BenchResult = {
-    schema: 1, startedAt, finishedAt: new Date().toISOString(), commit: readCommit(), machine: readMachine(),
+    schema: 1, startedAt, finishedAt: new Date().toISOString(), commit, machine: readMachine(), sameRevision,
     load: loadRecord(first.measure, limit, readings, { before: averageBefore, after: load1() }), options: { only, runs: options.runs, base: options.base }, dimensions,
   };
   const summary = summaryMarkdown(result);

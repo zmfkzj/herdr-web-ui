@@ -2,7 +2,6 @@ import { jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
 import { forgetPageMedia } from "../services/files/file-page.ts";
 import { handleAuthRequest } from "../services/access/auth.ts";
-import { handlePendingRequest } from "../account/pending-routes.ts";
 import { handleJoinSeen, JOIN_SEEN_PATH } from "../services/access/join-notices.ts";
 import { handleTailnetNodeRequest } from "../services/access/tailnet-nodes.ts";
 import { handleDeviceRequest } from "../services/access/device-requests.ts";
@@ -10,7 +9,7 @@ import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.t
 
 /** Signing in and out, and the devices of this PC: waiting ones, joins seen, tailnet nodes and the paired ones. */
 export function deviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer> {
-  const { request, pathname, ctx, relayPeer, access, funnel, client, pairedDevice, ownWindow, joinViewer, authenticated } = route;
+  const { request, pathname, ctx, relayPeer, access, funnel, client, pairedDevice, tailnetNode, ownWindow, joinViewer, authenticated } = route;
   const { token, devices } = ctx.services;
   const { push, logPushError } = ctx.services.core;
   if (pathname === "/api/auth") {
@@ -24,10 +23,6 @@ export function deviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAn
       forgetPageMedia({ client });
     }
     return handleAuthRequest(request, token, client);
-  }
-  if (pathname === "/api/devices/pending" || pathname.startsWith("/api/devices/pending/")) {
-    const pendingRedemptions = ctx.services.pendingRedemptions;
-    if (pendingRedemptions !== undefined) return handlePendingRequest(request, pathname, pendingRedemptions, access);
   }
   if (pathname === JOIN_SEEN_PATH) return handleJoinSeen(request, ctx.services.joins, access, joinViewer);
   if (pathname === "/api/devices/tailnet-nodes" || pathname.startsWith("/api/devices/tailnet-nodes/")) return (async () => {
@@ -48,7 +43,8 @@ export function deviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAn
           // and every page media address its renders were given
           forgetPageMedia({ device: id });
         }
-      }, ctx.lanHttps === true, { list: () => ctx.services.relay.connections(), check: (ms) => ctx.services.relay.checkConnections(ms) }, ownWindow && !funnel);
+      }, ctx.lanHttps === true, { list: () => ctx.services.relay.connections(), check: (ms) => ctx.services.relay.checkConnections(ms) }, ownWindow && !funnel,
+      () => tailnetNode === null ? !ctx.services.tailnetNodes.anyBlocked() : !ctx.services.tailnetNodes.isBlocked(tailnetNode));
     } catch (error) { return errorResponse(error); }
   })();
   return NO_ROUTE;

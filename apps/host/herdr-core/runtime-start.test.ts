@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { FakeHcCore } from "../../../packages/hc/core.fake.ts";
 import { capabilities, HERDR, HERDR_CORE } from "../runtime/capabilities.ts";
-import { coreIdentity, CoreStartFailed, NoHerdrCoreError, runtime, type RuntimeAgents, setRuntime, startRuntime } from "./runtime.ts";
+import { coreComesUp, coreIdentity, CoreStartFailed, NoHerdrCoreError, runtime, type RuntimeAgents, setRuntime, startRuntime } from "./runtime.ts";
 import { StateFolderRefusal } from "../platform/state-folder.ts";
 import type { RuntimeChoice } from "./runtime-choice.ts";
-import { startChosenRuntime } from "./runtime-start.ts";
+import { retryCore, startChosenRuntime } from "./runtime-start.ts";
 
 const SAVED_ENV = ["HERDR_SOCKET", "HC_SOCKET", "OVIS_HC_ENV"] as const;
 const savedEnv = Object.fromEntries(SAVED_ENV.map((name) => [name, process.env[name]]));
@@ -140,6 +140,39 @@ function bridgingHc(dir: string, socket: string): string {
   writeFileSync(bin, `#!/bin/sh\nif [ "$1" = --version ]; then echo 'hc 0.1.23'; exit 0; fi\nexec '${process.execPath}' '${bridge}'\n`, { mode: 0o700 });
   return bin;
 }
+
+it.each(["saved", "detected", "env"] as const)("does not start an outdated executable or change the %s runtime", async (source) => {
+  const state = join(scratch(), "state");
+  const start = realStart(state, noAgents, async () => ({ bin: "/nonexistent/old-hc", version: "0.1.22" }));
+  await expect(startChosenRuntime(core(source), start)).rejects.toThrow("herdr-core 0.1.23 or newer");
+  expect(runtime()).toBe("herdr-core");
+  expect(process.env["HERDR_SOCKET"]).toBe(savedEnv["HERDR_SOCKET"]);
+});
+
+it.skipIf(process.platform === "win32")("leaves an older running core alone, releases its locks and retries after an update", async () => {
+  const dir = scratch("/tmp");
+  const socket = join(dir, "hc.sock");
+  const old = new FakeHcCore({ pid: 42, version: "0.1.22" });
+  const listener = await old.listen(socket);
+  const bin = bridgingHc(dir, socket);
+  process.env["HC_SOCKET"] = socket;
+  delete process.env["OVIS_HC_ENV"];
+  const state = join(dir, "state");
+  const start = realStart(state, noAgents, async () => ({ bin, version: "0.1.23" }));
+  try {
+    await expect(startChosenRuntime(core("saved"), start)).rejects.toThrow("herdr-core 0.1.23 or newer");
+    expect(runtime()).toBe("herdr-core");
+    expect(process.env["HERDR_SOCKET"]).toBe(savedEnv["HERDR_SOCKET"]);
+    expect(old.calls().filter(({ method }) => method !== "hello")).toEqual([]);
+  } finally { await listener.close(); }
+  const current = await new FakeHcCore({ pid: 43 }).listen(socket);
+  cleanups.push(() => current.close());
+  const started = await startChosenRuntime(core("saved"), start);
+  try {
+    expect(started.served).not.toBeNull();
+    expect(coreIdentity()?.pid).toBe(43);
+  } finally { await started.served?.stop(); }
+});
 
 it.skipIf(process.platform === "win32")("fails as CoreStartFailed and falls back to herdr when hc answers --version but the core never answers", async () => {
   const dir = scratch("/tmp");
@@ -292,4 +325,42 @@ it.skipIf(process.platform === "win32")("fails as CoreStartFailed when hc connec
   const error = await rejection(startChosenRuntime(core("env"), hanging));
   expect(error).toBeInstanceOf(CoreStartFailed);
   expect((error as Error).message).toContain("timed out");
+});
+
+/** a whole retry begun now, with a longer wait than the one under test: a wrong further ask of that one comes before it ends */
+const laterRetry = () => new Promise<void>((done) => { retryCore(async () => true, done, [5]); });
+
+it("asks a herdr-core that failed to start again until it answers, then restarts once", async () => {
+  const answers = [false, false, true];
+  let asked = 0, restarts = 0;
+  const up = Promise.withResolvers<void>();
+  retryCore(async () => { const now = answers[asked++]; if (now === undefined) throw new Error("asked after it answered"); return now; }, () => { restarts += 1; up.resolve(); }, [1]);
+  await up.promise;
+  await laterRetry();
+  expect([asked, restarts]).toEqual([3, 1]);
+});
+
+it("restarts nothing once stopped, an ask still out included", async () => {
+  const answer = Promise.withResolvers<boolean>(), asked = Promise.withResolvers<void>();
+  let restarts = 0;
+  const stop = retryCore(() => { asked.resolve(); return answer.promise; }, () => { restarts += 1; }, [1]);
+  await asked.promise;
+  stop();
+  answer.resolve(true);
+  await laterRetry();
+  expect(restarts).toBe(0);
+});
+
+it.skipIf(process.platform === "win32")("coreComesUp tells a silent core from one that answers", async () => {
+  const dir = scratch("/tmp");
+  process.env["HC_SOCKET"] = join(dir, "hc.sock");
+  delete process.env["OVIS_HC_ENV"];
+  const silent = () => {
+    const done = Promise.withResolvers<void>();
+    return { readable: new ReadableStream<Uint8Array>(), write() {}, exited: done.promise, kill: () => done.resolve() };
+  };
+  expect(await coreComesUp(standIn, noLogin, { connect: silent, reachedTimeoutMs: 50 })).toBe(false);
+  const fake = new FakeHcCore();
+  expect(await coreComesUp(standIn, noLogin, { connect: () => fake.transport() })).toBe(true);
+  expect(await coreComesUp(async () => null, noLogin)).toBe(false);
 });

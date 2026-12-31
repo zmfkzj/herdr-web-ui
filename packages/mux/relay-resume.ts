@@ -11,10 +11,34 @@
  * waited in a pane go out.
  */
 import type { ResumeAnswer, ResumeClient, ResumeAttempt, ResumeLane, ResumeRefusalCode, ResumeTrafficKeys } from "../crypto/resume-keys.ts";
-import { parseResumeAnswer, RESUME_UNKNOWN_SESSION } from "../crypto/resume-keys.ts";
 import { MUX_FLIGHT } from "./relay-mux-engine.ts";
 import type { MuxClock, MuxEngine } from "./relay-mux-engine.ts";
 import { decodeFrame, encodeFrame, FrameType } from "./relay-mux.ts";
+import {
+  relayHintOf,
+  RESUME_UNKNOWN_SESSION_CODE,
+  type AttemptReport,
+  type DirectLaneState,
+  type LaneEnd,
+  type LaneReport,
+  type RelayHint,
+} from "./relay-resume-policy.ts";
+export {
+  attemptCut,
+  attemptMissed,
+  attemptReached,
+  nextResumeStep,
+  relayHintOf,
+  releaseQueuedKeys,
+  unknownSession,
+  type AttemptReport,
+  type DirectLaneState,
+  type LaneEnd,
+  type LaneReport,
+  type RelayHint,
+  type ResumeStep,
+  type SuspensionUse,
+} from "./relay-resume-policy.ts";
 
 /** One attempt of the client, its answer and its proof together, from one reading of its clock. */
 export const RESUME_ANSWER_MS = 5_000;
@@ -23,7 +47,7 @@ export const RESUME_CONFIRM_MS = 5_000;
 /** On thaw every pending timer of the session gets at least this much of its time left. */
 export const RESUME_TIMER_GRACE_MS = 10_000;
 /** The PC's resume window by default (WELCOME `resume_window_ms`). */
-export const RESUME_WINDOW_MS = 60_000;
+export const RESUME_WINDOW_MS = 300_000;
 /**
  * The most frames the adapter keeps for one direction. A resume sends them again at once, and the peer's engine takes
  * at most its frame bucket's burst in one go (relay-mux-engine.ts, `frameBucket`: 4096 a second, 8192 at once), with
@@ -32,136 +56,6 @@ export const RESUME_WINDOW_MS = 60_000;
 export const RESUME_MAX_FRAMES = 8_192 - 2;
 
 type CancelTimer = () => void;
-
-
-/** How far a direct lane got: the factory was asked, the app named the socket, it read the carrier's `assigned`, or it failed. */
-export type DirectLaneState = "asked" | "dialled" | "open" | "failed";
-
-/** How one lane of an attempt ended. */
-export type LaneEnd =
-  | { readonly kind: "proven" }
-  | { readonly kind: "answered" }
-  | { readonly kind: "refused"; readonly code: ResumeRefusalCode }
-  | { readonly kind: "closed" };
-
-export interface LaneReport {
-  readonly route: "relay" | "direct";
-  readonly end: LaneEnd;
-  /** A direct lane's furthest state. */
-  readonly direct?: DirectLaneState;
-}
-
-/** What one attempt saw, as the attempt rule reads it. */
-export interface AttemptReport {
-  /** On every lane, or the recovery attempt on the direct lanes alone. */
-  readonly kind: "every" | "direct";
-  readonly lanes: readonly LaneReport[];
-  /** A relay's `assigned` said `pc_online: true` on a lane of this attempt. */
-  readonly pcOnline: boolean;
-  readonly proven: boolean;
-}
-
-/** What a suspension has used so far. */
-export interface SuspensionUse {
-  readonly misses: number;
-  /** The suspension made its one recovery attempt. */
-  readonly recovery: boolean;
-}
-
-export type ResumeStep = "every" | "direct" | "hello";
-
-/** What a relay's `assigned` said of the PC: there, absent, or nothing (an older relay gives no `pc_online`). */
-export type RelayHint = "online" | "absent" | "unknown";
-
-/**
- * What the relays said of the PC so far (`was`), with one more `assigned`: a relay that has the PC outweighs one that has
- * not, and a relay that has not outweighs an older relay's silence.
- */
-export function relayHintOf(was: RelayHint | undefined, pcOnline: boolean | undefined): RelayHint {
-  const said: RelayHint = pcOnline === true ? "online" : pcOnline === false ? "absent" : "unknown";
-  const weight = { unknown: 0, absent: 1, online: 2 } as const;
-  return was !== undefined && weight[was] >= weight[said] ? was : said;
-}
-
-const answered = (lane: LaneReport): boolean => lane.end.kind === "answered" || lane.end.kind === "proven";
-const opened = (report: AttemptReport): boolean => report.lanes.some((lane) => lane.route === "direct" && lane.direct === "open");
-/** A lane the PC heard on: its answer, its refusal, or a direct carrier's `assigned`. */
-const reachedPc = (lane: LaneReport): boolean => answered(lane) || lane.end.kind === "refused" || lane.route === "direct" && lane.direct === "open";
-/**
- * Every lane that reached the PC got 4011, and one did: the PC knows no such session, and step 1 gives the hello. A lane
- * that never reached it says nothing. The transport's pause after an attempt that reached nothing is skipped only for this.
- */
-export const unknownSession = (report: AttemptReport): boolean => {
-  const reached = report.lanes.filter(reachedPc);
-  return reached.length > 0 && reached.every((lane) => lane.end.kind === "refused" && lane.end.code === RESUME_UNKNOWN_SESSION);
-};
-
-/** The attempt reached the PC: the relay's hint, a direct lane that read its `assigned`, or an answer that passed its checks. */
-export function attemptReached(report: AttemptReport): boolean {
-  return report.pcOnline || opened(report) || report.lanes.some(answered);
-}
-
-/** The attempt reached the PC and did not resume the session. */
-export function attemptMissed(report: AttemptReport): boolean {
-  return !report.proven && attemptReached(report);
-}
-
-/** A miss in which a direct lane was asked for or dialled and had neither opened nor failed when the attempt ended. */
-export function attemptCut(report: AttemptReport): boolean {
-  return attemptMissed(report) && report.lanes.some((lane) => lane.route === "direct" && (lane.direct === "asked" || lane.direct === "dialled"));
-}
-
-/**
- * The rule the client runs before every attempt, its seven steps in order: what comes after `last` (none before a
- * suspension's first attempt), given what the suspension used and the three facts of step 2. Returns the step and what
- * the suspension has used once that step is taken.
- */
-export function nextResumeStep(input: {
-  readonly last?: AttemptReport;
-  readonly used: SuspensionUse;
-  readonly windowOver: boolean;
-  readonly genLeft: boolean;
-  readonly mayResume: boolean;
-}): { readonly step: ResumeStep; readonly used: SuspensionUse } {
-  const { last } = input;
-  const missed = last !== undefined && attemptMissed(last);
-  const misses = input.used.misses + (missed ? 1 : 0);
-  const hello = { step: "hello" as const, used: { misses, recovery: input.used.recovery } };
-  const recover = { step: "direct" as const, used: { misses, recovery: true } };
-  // 1. every lane that reached the PC said 4011, and at least one did: the PC knows no such session on any path
-  if (last !== undefined && unknownSession(last)) return hello;
-  // 2. the window is over, no generation is left, or the application says no
-  if (input.windowOver || !input.genLeft || !input.mayResume) return hello;
-  // 3. the recovery attempt is a suspension's last
-  if (last?.kind === "direct") return hello;
-  // 4. a miss in which a direct lane opened
-  if (missed && opened(last) && !input.used.recovery) return recover;
-  // 5. the second miss, and it cut a direct open
-  if (misses >= 2 && last !== undefined && attemptCut(last) && !input.used.recovery) return recover;
-  // 6. two misses
-  if (misses >= 2) return hello;
-  // 7. an attempt on every lane
-  return { step: "every", used: { misses, recovery: input.used.recovery } };
-}
-
-
-/**
- * Whether the keys a pane held while a carrier was provisional go out: only in the one flush that the proof of the
- * list's own attempt starts, while the input gate is open, at a reading of the attempt's clock before its deadline.
- * Anything else holds, and the pane puts the keys in its held draft.
- */
-export function releaseQueuedKeys(input: {
-  /** The attempt the list waited for, and whether its one flush already ran. */
-  readonly list: { readonly attempt: number; readonly flushed: boolean };
-  /** The attempt whose proof starts this flush, and that attempt's deadline. */
-  readonly proven: { readonly attempt: number; readonly deadline: number };
-  readonly gateOpen: boolean;
-  /** A reading of the clock the deadline was set on, taken before anything is sent. */
-  readonly now: number;
-}): "go" | "hold" {
-  return !input.list.flushed && input.list.attempt === input.proven.attempt && input.gateOpen && input.now < input.proven.deadline
-    ? "go" : "hold";
-}
 
 
 /**
@@ -328,6 +222,8 @@ export class ResumeAdapter {
     const written = carrier.send(bytes.slice().buffer);
     if (!this.keeping) return written;
     return written.catch(() => {
+      // a newer carrier is live: its resume sent this frame again, or the peer had it, and nothing would release a wait
+      if (this.carrier && this.carrier !== carrier) return;
       if (!this.keeping) throw new Error("Relay carrier send failed");
       if (this.carrier === carrier) this.lost();
       return this.park();
@@ -476,8 +372,13 @@ export class ClientResumeLane {
   private failedSocket = false;
   private requested: ResumeLane | undefined;
   private refusal: ResumeRefusalCode | undefined;
+  /** The relay said it has nobody for the PC: the request waits there. */
+  private absent = false;
 
   constructor(readonly attempt: ClientResumeAttempt, readonly route: "relay" | "direct") {}
+
+  /** This lane only waits for a PC its relay does not have. */
+  get waits(): boolean { return this.role === "lane" && this.absent; }
 
   /** The code of the refusal this lane read, if it read one. */
   get refusedWith(): ResumeRefusalCode | undefined { return this.refusal; }
@@ -516,15 +417,12 @@ export class ClientResumeLane {
     }
     this.assignedRead = true;
     if (this.route === "relay" && pcOnline === true) this.attempt.pcOnline = true;
+    this.absent = this.route === "relay" && pcOnline === false;
+    if (this.absent && this.attempt.sessionUnknown) { this.leave(); return null; }
     if (this.route === "direct") this.openedInTime = true;
     if (this.attempt.phase !== "open") return null;
     this.requested = this.attempt.keys.lane(this.attempt.counts());
     return this.requested.request;
-  }
-
-  /** A relay this lane races assigned its socket, before the race picked one: only what it says of the PC is taken. */
-  raced(pcOnline: boolean | undefined): void {
-    if (this.owns("lane")) this.attempt.heard("relay", pcOnline);
   }
 
   /**
@@ -543,7 +441,7 @@ export class ClientResumeLane {
       return { kind: "end" };
     }
     this.attempt.took(this, result.keys);
-    return { kind: "taken", keys: result.keys, peer: parseResumeAnswer(text)! };
+    return { kind: "taken", keys: result.keys, peer: result.answer };
   }
 
   /** An `e2ee_resume_refused` on this lane's socket: that lane ends, and nothing else. False when it was not this lane's to read. */
@@ -553,6 +451,10 @@ export class ClientResumeLane {
     // told before the lane leaves: on the attempt's last lane, leaving ends the attempt and its listeners with it
     this.attempt.pcAnswered = true;
     this.attempt.found();
+    if (code === RESUME_UNKNOWN_SESSION_CODE) {
+      this.attempt.sessionUnknown = true;
+      for (const lane of this.attempt.lanes) if (lane.waits) lane.detach();
+    }
     this.leave();
     return true;
   }
@@ -697,35 +599,56 @@ export class ClientResume {
 }
 
 /**
- * One attempt: one generation, its lanes, and one deadline for the answer and the proof. Settles `report` once it is
- * over: proven, a miss, or ended before it reached the PC.
+ * One attempt: one generation, its lanes, and one deadline for the answer and the proof. An attempt with no answer yet
+ * may move that deadline (`mayWait`); one with an answer never does. Settles `report` once it is over: proven, a miss, or
+ * ended before it reached the PC.
  */
 export class ClientResumeAttempt {
   phase: "open" | "provisional" | "over" = "open";
   readonly lanes: ClientResumeLane[] = [];
   pcOnline = false;
-  /** What the relays' `assigned` said of the PC, a raced relay's too (relayHintOf). */
+  /** What the relay's `assigned` said of the PC (relayHintOf). */
   relayHint: RelayHint | undefined;
   /** A direct lane read its `assigned`, which the PC itself sends, whatever the deadline then decided. */
   directAssigned = false;
   /** A lane of this attempt read the PC's response to its request: an answer taken, or a refusal. */
   pcAnswered = false;
+  /** A lane read 4011: the PC is there, so a lane that only waits for it to come to a relay would hold up the hello. */
+  sessionUnknown = false;
   taken: { readonly lane: ClientResumeLane; readonly keys: ResumeTrafficKeys } | undefined;
   readonly report: Promise<AttemptReport>;
+  /**
+   * Asked at the deadline while no answer was taken: true gives the attempt another RESUME_ANSWER_MS. Only its owner knows
+   * that the PC is away and that nothing which must not take effect late waits for it (docs/relay.md, "Attempts and the wait").
+   */
+  mayWait: (() => boolean) | undefined;
+  /** The attempt went past its first deadline, waiting for a PC that is away. */
+  waited = false;
   private readonly settle: (report: AttemptReport) => void;
-  private readonly cancelTimer: CancelTimer;
+  private cancelTimer: CancelTimer;
   private success = false;
   private readonly overHooks: (() => void)[] = [];
   private readonly foundHooks: (() => void)[] = [];
   /** Lanes the caller scheduled and has not registered yet: the attempt is not over while one is held. */
   private reserved = 0;
 
-  constructor(readonly session: ClientResume, readonly keys: ResumeAttempt, readonly kind: "every" | "direct", readonly deadline: number) {
+  constructor(readonly session: ClientResume, readonly keys: ResumeAttempt, readonly kind: "every" | "direct", public deadline: number) {
     const settled = Promise.withResolvers<AttemptReport>();
     this.report = settled.promise;
     this.settle = settled.resolve;
-    // the cleanup when nothing arrives: the deadline itself is read where an answer and a first record are handled
-    this.cancelTimer = session.clock.setTimeout(() => { if (this.current) this.over(); }, Math.max(0, deadline - session.clock.now()));
+    this.cancelTimer = this.arm();
+  }
+
+  /** The cleanup when nothing arrives: the deadline itself is read where an answer and a first record are handled. */
+  private arm(): CancelTimer {
+    const { clock } = this.session;
+    return clock.setTimeout(() => {
+      if (!this.current) return;
+      if (this.phase !== "open" || this.mayWait?.() !== true) { this.over(); return; }
+      this.waited = true;
+      this.deadline = clock.now() + RESUME_ANSWER_MS;
+      this.cancelTimer = this.arm();
+    }, Math.max(0, this.deadline - clock.now()));
   }
 
   get gen(): number { return this.keys.gen; }
@@ -761,7 +684,7 @@ export class ClientResumeAttempt {
       if (!held) return;
       held = false;
       this.reserved--;
-      if (this.lanes.length > 0) this.laneEnded();
+      this.laneEnded();
     };
   }
 
@@ -771,7 +694,7 @@ export class ClientResumeAttempt {
     else this.overHooks.push(hook);
   }
 
-  /** Runs each time a lane's `assigned` (a raced relay's too) or the PC's response, an answer taken or a refusal, says where the PC is (`relayHint`, `directAssigned`, `pcAnswered`). */
+  /** Runs each time a lane's `assigned` or the PC's response, an answer taken or a refusal, says where the PC is (`relayHint`, `directAssigned`, `pcAnswered`). */
   onFound(hook: () => void): void {
     if (this.phase !== "over") this.foundHooks.push(hook);
   }

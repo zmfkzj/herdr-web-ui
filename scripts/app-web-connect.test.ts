@@ -1,10 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
+import { writePages } from "../apps/mobile/scripts/pages.ts";
 import { chromePath } from "./chrome-path.ts";
 
-/** The phone app's own page (apps/mobile/web), served as the app serves it. */
-const WEB = new URL("../apps/mobile/web/", import.meta.url);
+/** The phone app's own pages as the app carries them (apps/mobile/scripts/pages.ts), served as the app serves them. */
+let www = "";
 // skipped, not failed, on a machine with no browser to drive (the browser lane always has one)
 const noBrowser = !existsSync(chromePath());
 // a page's own waits are 5 s each, and a test may wait twice
@@ -14,13 +17,13 @@ let browser: Browser;
 let page: Page;
 /** what the page threw: none, in every test */
 let thrown: string[] = [];
-beforeAll(async () => { if (!noBrowser) browser = await chromium.launch({ executablePath: chromePath(), args: ["--no-sandbox", "--disable-dev-shm-usage"] }); });
+beforeAll(async () => { if (noBrowser) return; www = mkdtempSync(join(tmpdir(), "app-web-connect-")); await writePages(www); browser = await chromium.launch({ executablePath: chromePath(), args: ["--no-sandbox", "--disable-dev-shm-usage"] }); });
 afterEach(async () => {
   await page?.close();
   expect(thrown).toEqual([]);
   thrown = [];
 });
-afterAll(async () => { await browser?.close(); });
+afterAll(async () => { await browser?.close(); if (www !== "") rmSync(www, { recursive: true, force: true }); });
 
 const SCOPE = "https://app.ovis.sh/s/0123456789abcdef0123456789abcdef/";
 const SSH_PC = { origin: "http://127.0.0.1:47320", label: "me@studio", user: "me", host: "studio.lan", port: 22, auth: "phone-key", keyType: "", hostKeyAlgorithm: "ssh-ed25519", fingerprint: "SHA256:abc" };
@@ -66,7 +69,7 @@ async function chooser(saved: string[], options: Options = {}) {
     // the account service names its sign-ins (GET /v1/providers): two of the three
     if (url.hostname !== "chooser.test") return route.fulfill({ json: { providers: ["github", "apple"], device: ["github"] } });
     if (url.pathname === "/demo/index.html") return route.fulfill({ contentType: "text/html", body: "<title>demo</title>" });
-    const file = Bun.file(new URL(`.${url.pathname}`, WEB));
+    const file = Bun.file(join(www, url.pathname));
     if (!(await file.exists())) return route.fulfill({ status: 404 });
     let text = await file.text();
     if (url.pathname === "/shell.js") {
@@ -109,10 +112,23 @@ describe("standing in for the hosted screen (a hosted-home build)", () => {
     const rows = await page.locator("#pcs > li:not(.manage-row) .pc-name").allTextContents();
     expect(rows).toEqual(["Studio PC", "desk", "192.168.0.12:7421", "me@studio"]);
     expect(await page.locator("#pcs .pc-tag").allTextContents()).toEqual(["Relay", "Tailscale", "Address", "SSH"]);
-    // Forget where it is today, Manage on the SSH PC
-    expect(await page.getByRole("button", { name: "Forget desk", exact: true }).count()).toBe(1);
-    expect(await page.getByRole("button", { name: "Forget Studio PC", exact: true }).count()).toBe(1);
+    // Forget stands behind the three points of a PC, where no tap for the PC lands on it, and so does Manage of the SSH PC
+    expect(await page.getByRole("button", { name: "Forget desk", exact: true }).count()).toBe(0);
+    for (const name of ["desk", "Studio PC"]) {
+      await page.getByRole("button", { name: `Actions for ${name}`, exact: true }).click();
+      expect(await page.getByRole("button", { name: `Forget ${name}`, exact: true }).count()).toBe(1);
+    }
+    expect(await called("HerdrShell.forget", () => page.getByRole("button", { name: "Forget desk", exact: true }).click())).toContain('"url":"https://desk.example.ts.net"');
     expect(await page.getByRole("button", { name: "Manage me@studio", exact: true }).count()).toBe(1);
+  });
+
+  test.skipIf(noBrowser)("names the three points of a PC by what stands behind them: Manage over SSH, Actions for any other, in Korean too", async () => {
+    for (const [locale, names] of [["en-US", ["Actions for Studio PC", "Actions for desk", "Actions for 192.168.0.12:7421", "Actions for not an address", "Manage me@studio"]], ["ko-KR", ["Studio PC 작업", "desk 작업", "192.168.0.12:7421 작업", "not an address 작업", "me@studio 관리"]]] as const) {
+      await chooser([SCOPE, "https://desk.example.ts.net", "http://192.168.0.12:7421", "not an address", SSH_PC.origin], { state: { names: { [SCOPE]: "Studio PC" } }, ssh: [SSH_PC], locale });
+      await page.locator("#pcs li").first().waitFor({ timeout: 5_000 });
+      expect(await page.locator("#pcs > li > button.more").evaluateAll((all) => all.map((one) => one.getAttribute("aria-label")))).toEqual([...names]);
+      await page.close();
+    }
   });
 
   test.skipIf(noBrowser)("says it cannot reach the internet, and Try again asks for the hosted screen", async () => {
@@ -129,7 +145,7 @@ describe("standing in for the hosted screen (a hosted-home build)", () => {
     await page.locator("#offline").waitFor({ state: "visible", timeout: 5_000 });
     expect(await page.locator("#offline-title").textContent()).toBe("인터넷에 연결할 수 없어요");
     expect(await page.locator("#try-home").textContent()).toBe("다시 시도");
-    expect(await page.locator("#direct-label").textContent()).toBe("주소로 직접 연결");
+    expect(await page.locator("#direct-label").textContent()).toBe("주소");
     expect(await page.locator("#ssh-way .way-title").textContent()).toBe("SSH로 연결");
   });
 
@@ -151,7 +167,7 @@ describe("standing in for the hosted screen (a hosted-home build)", () => {
   test.skipIf(noBrowser)("keeps the scan of a QR code, which works on a home network with no internet", async () => {
     await chooser([], { state: { fallback: true } });
     expect(await page.locator("[data-scan]").count()).toBe(1);
-    expect(await page.locator("[data-scan] .way-title").textContent()).toBe("Scan a QR code");
+    expect(await page.locator("[data-scan] .way-title").textContent()).toBe("Scan QR");
   });
 
   test.skipIf(noBrowser)("leads its SSH row to the SSH field, which opens the SSH setup with the login typed", async () => {
@@ -252,9 +268,12 @@ describe("standing in for the hosted screen (a hosted-home build)", () => {
     expect(await asked(() => off.getByRole("button", { name: "Open Tailscale", exact: true }).click())).toBe("asked:openTailscale");
   });
 
-  test.skipIf(noBrowser)("says Tailscale is off at once where a PC on Tailscale is listed", async () => {
-    await chooser(["https://desk.tail1234.ts.net"], { state: { fallback: true }, platform: "android", answers: { tailscale: { on: false } } });
+  test.skipIf(noBrowser)("keeps a saved Tailscale PC accessible alongside the hint in the column", async () => {
+    const pc = "https://desk.tail1234.ts.net";
+    await chooser([pc], { state: { fallback: true }, platform: "android", answers: { tailscale: { on: false } } });
     await page.locator("#tailscale-off").waitFor({ state: "visible", timeout: 5_000 });
+    const row = page.getByRole("button", { name: "Open desk", exact: true });
+    expect(await called("HerdrShell.open ", () => row.click())).toContain(JSON.stringify({ url: `${pc}/`, check: true }));
   });
 
   test.skipIf(noBrowser)("a broken saved address does not prevent opening a later saved public HTTP PC", async () => {
@@ -279,6 +298,17 @@ describe("a build without the account that still opens the hosted screen first",
 });
 
 describe("a bundled-home build's first screen", () => {
+  test.skipIf(noBrowser)("keeps saved PCs, address entry and QR usable when Android sees no Tailscale interface", async () => {
+    const pc = "https://desk.tail1234.ts.net";
+    await chooser([pc], { home: "bundled", platform: "android", answers: { tailscale: { on: false } } });
+    await page.locator("#tab-tailscale").click();
+    await page.locator("#tailscale-off").waitFor({ state: "visible", timeout: 5_000 });
+    expect(await page.locator("#tailnet-address").isVisible()).toBe(true);
+    expect(await page.locator("#panel-tailscale [data-scan]").isVisible()).toBe(true);
+    const row = page.getByRole("button", { name: "Open desk", exact: true });
+    expect(await called("HerdrShell.open ", () => row.click())).toContain(JSON.stringify({ url: `${pc}/`, check: true }));
+  });
+
   test.skipIf(noBrowser)("names its sign-ins in the hosted screen's Korean", async () => {
     await chooser([], { home: "bundled", locale: "ko-KR" });
     await page.getByRole("button", { name: "Apple로 계속하기", exact: true }).waitFor({ state: "visible", timeout: 5_000 });
@@ -344,8 +374,9 @@ async function errorPage(state: Record<string, unknown>, locale = "en-US") {
   }, state);
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
-    const file = Bun.file(new URL(`.${url.pathname}`, WEB));
-    if (url.hostname !== "chooser.test" || !(await file.exists())) return route.fulfill({ status: 404 });
+    const file = Bun.file(join(www, url.pathname));
+    // alone, as Android serves it while a PC is open: a file beside it would be missing there
+    if (url.href !== "https://chooser.test/error.html") return route.fulfill({ status: 404 });
     return route.fulfill({ contentType: file.type, body: await file.text() });
   });
   await page.goto("https://chooser.test/error.html");
@@ -404,6 +435,22 @@ describe("the error page", () => {
       await page.close();
     }
   });
+
+  // a test each, as each loads a page of its own: in one test, 18 loads on a busy machine outlast it, and bun then ends
+  // the browser under the tests after it
+  for (const [host, shown] of [
+    ["192.168.0.10", ["network"]], ["172.31.0.1", ["network"]], ["169.254.1.2", ["network"]], ["[fd00::1]", ["network"]], ["[fe80::1]", ["network"]], ["studio", ["network"]], ["pc.home.arpa", ["network"]],
+    ["100.64.0.1", ["tailscale", "network"]], ["[fd7a:115c:a1e0::1]", ["tailscale", "network"]], ["desk.tail1234.ts.net", ["tailscale", "network"]],
+    ["localhost", ["loopback", "network"]], ["127.1.2.3", ["loopback", "network"]], ["[::1]", ["loopback", "network"]],
+    ["172.32.0.1", ["public"]], ["100.128.0.1", ["public"]], ["[2001:db8::1]", ["public"]], ["local.example.com", ["public"]], ["127.example.com", ["public"]],
+  ] as const) {
+    test.skipIf(noBrowser)(`tells a home address, a Tailscale one, this phone itself and a public server apart when none answers: ${host}`, async () => {
+      const pc = `http://${host}:7317`;
+      await errorPage({ last: pc, current: pc, failure: "net::ERR_CONNECTION_TIMED_OUT", kind: "timeout", app: HOSTED });
+      const visible = await page.evaluate(() => ["tailscale", "refused", "loopback", "network", "public", "relay", "check"].filter((id) => !document.getElementById(id)!.hidden));
+      expect(visible).toEqual([...shown]);
+    });
+  }
 
   test.skipIf(noBrowser)("does not call the hosted app a PC when it is what did not open", async () => {
     await errorPage({ last: HOSTED, current: HOSTED, failure: "HTTP 502 Bad Gateway", kind: "", app: HOSTED });

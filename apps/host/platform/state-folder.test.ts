@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeHcCore } from "../../../packages/hc/core.fake.ts";
 import { type RuntimeAgents, setRuntime, startRuntime } from "../herdr-core/runtime.ts";
-import { guardLibrary, pinFolder } from "./owner-guard.ts";
-import { claimStateFolder, holdStateFolder, StateFolderRefusal, stateFolderRefusal } from "./state-folder.ts";
+import { claimServerState } from "../services/machines/machine-profile.ts";
+import { Telemetry } from "../services/telemetry.ts";
+import { guardLibrary, holdForLife, pinFolder } from "./owner-guard.ts";
+import { claimStateFolder, holdStateFolder, StateFolderRefusal, stateFolderRefusal, stateSubfolder } from "./state-folder.ts";
 
 let cleanup = () => {};
 /** herdr-core's start points HERDR_SOCKET at its adapter: put back for the files that run after these */
@@ -207,6 +209,88 @@ it.skipIf(process.platform === "win32")("lets this server's own herdr-core hold 
   } finally { held(); }
 });
 
+it.skipIf(process.platform === "win32")("stops collecting after startup if the held state folder moves", async () => {
+  const stateDir = join(scratch(), "state");
+  const stateFolderHold = claimStateFolder(stateDir, { heldHere: false });
+  try {
+    const telemetry = new Telemetry({ stateDir, stateFolderHold, version: "1.0.0", env: {}, fetch });
+    renameSync(stateDir, `${stateDir}.held`);
+    mkdirSync(stateDir, { mode: 0o700 });
+    await telemetry.report();
+    await telemetry.active([]);
+    expect(telemetry.counting()).toBe(false);
+    expect(telemetry.status().enabled).toBe(false);
+    expect(readdirSync(stateDir)).toEqual([]);
+  } finally { stateFolderHold(); }
+});
+
+it.skipIf(process.platform === "win32")("releases serve.own when the machine profile loses its folder after locking", () => {
+  const state = join(scratch(), "state");
+  mkdirSync(state, { mode: 0o700 });
+  const moved = `${state}.held`;
+  guardLibrary.posix = (calls) => ({ ...calls, flock: (fd, operation) => {
+    const result = calls.flock(fd, operation);
+    if (result === 0 && operation === 6) {
+      delete guardLibrary.posix;
+      renameSync(state, moved);
+      mkdirSync(state, { mode: 0o700 });
+    }
+    return result;
+  } });
+  try {
+    expect(() => claimServerState(state)).toThrow(StateFolderRefusal);
+    expect(readdirSync(state)).toEqual([]);
+    expect(existsSync(join(moved, "serve.own"))).toBe(true);
+    holdForLife(join(moved, "serve.own"), "exclusive")();
+  } finally { delete guardLibrary.posix; }
+});
+
+it.skipIf(process.platform !== "linux")("opens telemetry's lock in the held folder even if it moves at the open", () => {
+  const stateDir = join(scratch(), "state");
+  const stateFolderHold = claimStateFolder(stateDir, { heldHere: false });
+  const moved = `${stateDir}.held`;
+  const open = fs.openSync;
+  let locked: string[] = [];
+  const swap = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+    if (!String(path).endsWith("/telemetry.lock")) return open(path, flags, mode);
+    renameSync(stateDir, moved);
+    mkdirSync(stateDir, { mode: 0o700 });
+    const fd = open(path, flags, mode);
+    locked = readdirSync(moved);
+    return fd;
+  });
+  try {
+    expect(() => new Telemetry({ stateDir, stateFolderHold, version: "1.0.0", env: {}, fetch })).toThrow(StateFolderRefusal);
+    expect(locked).toEqual(["telemetry.lock"]);
+    expect(readdirSync(stateDir)).toEqual([]);
+  } finally { swap.mockRestore(); stateFolderHold(); }
+});
+
+it.skipIf(process.platform === "win32")("never binds herdr-core's presence in a replacement folder after taking the hold", async () => {
+  const state = join(scratch(), "state");
+  mkdirSync(state, { mode: 0o700 });
+  guardLibrary.posix = (calls) => ({ ...calls, flock: (fd, operation) => {
+    const result = calls.flock(fd, operation);
+    if (guardLibrary.posix && result === 0) {
+      delete guardLibrary.posix;
+      // After the synchronous check of the hold, while the runtime awaits its socket probe.
+      queueMicrotask(() => {
+        renameSync(state, `${state}.held`);
+        mkdirSync(state, { mode: 0o700 });
+      });
+    }
+    return result;
+  } });
+  try {
+    const core = await startCore(state).catch((error: unknown) => error instanceof StateFolderRefusal ? null : Promise.reject(error));
+    try {
+      expect(existsSync(`${state}.held`)).toBe(true);
+      expect(readdirSync(state)).toEqual([]);
+      expect(core).toBeNull();
+    } finally { await core?.stop(); }
+  } finally { delete guardLibrary.posix; }
+});
+
 it.skipIf(process.platform === "win32")("changes no mode of a folder another Ovis serving herdr-core holds when its own start is refused", async () => {
   const state = join(scratch(), "state");
   mkdirSync(state, { mode: 0o700 });
@@ -338,4 +422,15 @@ it.skipIf(process.platform !== "win32")("on Windows this server's own herdr-core
     symlinkSync(other, above, "junction");
     expect(() => claimStateFolder(join(above, "state"), { heldHere: held })).toThrow(StateFolderRefusal);
   } finally { held(); }
+});
+
+it("stateSubfolder rejects colons, path separators and dot segments, and makes plain subfolders", () => {
+  const parent = join(scratch(), "state");
+  mkdirSync(parent, { mode: 0o700 });
+  for (const bad of ["", ".", "..", "a/b", "a\\b", "net:0123456789abcdef", "c:drive", "foo:stream"]) {
+    expect(() => stateSubfolder(parent, bad)).toThrow(StateFolderRefusal);
+  }
+  const ok = stateSubfolder(parent, "core-abc_123");
+  expect(ok).toBe(join(parent, "core-abc_123"));
+  expect(statSync(ok).isDirectory()).toBe(true);
 });

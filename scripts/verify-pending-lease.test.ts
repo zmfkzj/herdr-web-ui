@@ -6,6 +6,7 @@ import {
   CALLER_PATTERNS,
   computePendingLeasePins,
   diffPendingLeasePins,
+  extractClaudeLiveBoxLeaseSlice,
   extractCodexWriteSlice,
   extractComposerLeaseSlice,
   extractConnectionsLeaseSlice,
@@ -18,17 +19,7 @@ import {
   PENDING_LEASE_PINS_PATH,
 } from "./verify-pending-lease.ts";
 
-/** What to do when the pin fails, whole: the one place the procedure is written, so it reaches whoever changed the code. */
-const PROCEDURE = [
-  "The pending-lease code that .claude/skills/verify-pending-lease/pins.json pins changed, in the slices listed below: a lease, typing-guard or attachment step, a connection's end, a first message's ask, a write to herdr or to Codex's server, or a caller of them (computePendingLeasePins in scripts/verify-pending-lease.ts). The TLA+ model .claude/skills/verify-pending-lease/PendingLease.tla describes that code, one action per stretch of code without an `await` on I/O, each naming its code; view.ts beside it gives each action its words for /statechart.",
-  "1. If your change moved, added or removed a step, first change the actions of PendingLease.tla that stand for it. A new event that takes the pane or the right to type from a connection calls Lose, a new way to type a pending message goes through Write, and a new action of Next needs its case in view.ts (a test below checks that).",
-  "2. Run TLC on PendingLease.cfg and on every broken-*.cfg, each with its own -metadir, in a copy of the folder outside the repository, as TLC writes beside the model (in a subshell so step 4 stays at the repository root):",
-  "     mkdir -p ~/.cache/ovis-tmp && dir=$(mktemp -d ~/.cache/ovis-tmp/pending-lease.XXXXXX) && cp -r .claude/skills/verify-pending-lease/. \"$dir\"",
-  "     (cd \"$dir\" && for cfg in PendingLease.cfg broken-*.cfg; do java -cp <path to tla2tools.jar> tlc2.TLC -workers 8 -config \"$cfg\" -metadir \"meta-${cfg%.cfg}\" PendingLease.tla > \"${cfg%.cfg}.log\" 2>&1; done)",
-  "   The pstack /statechart skill installs Java and TLC where mise is on the PATH and, given a config and view.ts, tells the path of a break in words.",
-  "3. It holds when \"$dir/PendingLease.log\" says \"Model checking completed. No error has been found.\" (its eight invariants and no deadlock, about 8.9 million distinct states) and each \"$dir\"/broken-*.log says \"Invariant <rule> is violated.\" for the one invariant its .cfg names. A break of PendingLease.cfg, or a broken-*.cfg that no longer breaks, is your change or a wrong model: .claude/skills/verify-pending-lease/README.md says how to tell them apart, what the model assumes and what it leaves out.",
-  "4. Then record the pins and commit pins.json with your change: bun scripts/verify-pending-lease.ts --record. Never record only to make this test quiet.",
-].join("\n");
+const PROCEDURE = "Check changed steps against the pending-lease model, then run bun scripts/verify-pending-lease.ts --record.";
 
 describe("verify-pending-lease enforcement", () => {
   it("keeps the targeted pending-lease AST pins in sync with the TLA+ model", () => {
@@ -105,10 +96,11 @@ describe("verify-pending-lease enforcement", () => {
     const composer = read("apps/host/core/composer.ts");
     expect(extractComposerLeaseSlice(composer.replace("TYPED_LINE_MAX = 200", "TYPED_LINE_MAX = 250")))
       .toBe(extractComposerLeaseSlice(composer));
-    const unguardedEsc = composer.replace('inputController.sendKeys(esc.writer, paneId, ["esc"], { guard: allowed, ',
+    const claudeLiveBox = read("apps/host/core/claude-live-box.ts");
+    const unguardedEsc = claudeLiveBox.replace('inputController.sendKeys(esc.writer, paneId, ["esc"], { guard: allowed, ',
       'inputController.sendKeys(esc.writer, paneId, ["esc"], { ');
-    expect(unguardedEsc).not.toBe(composer);
-    expect(extractComposerLeaseSlice(unguardedEsc)).not.toBe(extractComposerLeaseSlice(composer));
+    expect(unguardedEsc).not.toBe(claudeLiveBox);
+    expect(extractClaudeLiveBoxLeaseSlice(unguardedEsc)).not.toBe(extractClaudeLiveBoxLeaseSlice(claudeLiveBox));
 
     const skillAttach = read("apps/host/agents/opencode/opencode-skill-attach.ts");
     expect(extractSkillAttachLeaseSlice(skillAttach.replace("if (!allowed()) throw new HerdrError", "if (false) throw new HerdrError")))
@@ -152,7 +144,7 @@ describe("verify-pending-lease enforcement", () => {
       dispatchCaller.wholeDecls,
     )).not.toBe(extractLeaseCallerSlice(DISPATCH, dispatchCode, dispatchCaller.pattern, dispatchCaller.wholeDecls));
     // the typing guard answering yes when its check throws, and the refusal that holds the pane never holding it
-    const allowedBody = dispatchCode.slice(dispatchCode.indexOf("      const allowed = (): boolean => {"));
+    const allowedBody = dispatchCode.slice(dispatchCode.indexOf("      const allowed = (claudeHolds?: boolean): boolean => {"));
     const lenient = dispatchCode.replace(allowedBody, allowedBody.replace(/return false;/u, "return true;"));
     expect(lenient).not.toBe(dispatchCode);
     const neverHolds = dispatchCode.replace("const unannounced = !wrote && error instanceof CodexOwnScreenRefusal;", "const unannounced = false;");
@@ -213,7 +205,7 @@ describe("verify-pending-lease enforcement", () => {
 
     const routesCaller = CALLER_PATTERNS.find((entry) => entry.file === "apps/host/routes/workspace-routes.ts")!;
     const routes = read("apps/host/routes/workspace-routes.ts");
-    expect(extractLeaseCallerSlice("apps/host/routes/workspace-routes.ts", `${routes}\nfunction extraGitRoute() { return "/api/workspace/git/log"; }\n`, routesCaller.pattern))
+    expect(extractLeaseCallerSlice("apps/host/routes/workspace-routes.ts", `${routes}\nfunction extraGitRoute() { return "/api/workspace/other"; }\n`, routesCaller.pattern))
       .toBe(extractLeaseCallerSlice("apps/host/routes/workspace-routes.ts", routes, routesCaller.pattern));
     expect(extractLeaseCallerSlice(routesCaller.file, routes.replace("ask: askFirstMessage", "ask: wrongPage"), routesCaller.pattern))
       .not.toBe(extractLeaseCallerSlice(routesCaller.file, routes, routesCaller.pattern));

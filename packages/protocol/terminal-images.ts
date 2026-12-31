@@ -25,7 +25,10 @@ export const PI_SESSION_ID = /^(?=.{1,128}$)[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z
  * TERMINAL_IMAGE_URI_MAX once encoded.
  */
 export const PI_TOOL_CALL_ID_MAX = 1024;
-const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
+const TOOL_CALL_ID = String.raw`[\x21-\x7e]{1,${PI_TOOL_CALL_ID_MAX}}`;
+const TOOL_CALL_ID_ONLY = new RegExp(`^${TOOL_CALL_ID}$`);
+/** The chat and terminal use the same whole id and final image ordinal. */
+export const PI_IMAGE_REF = new RegExp(String.raw`^pi:(${TOOL_CALL_ID}):(\d{1,3})$`);
 
 /**
  * A pi tool call id, as the chat, the image endpoint and a marker name it: 1 to 1024 printable
@@ -33,7 +36,7 @@ const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
  * whole, never split, decoded or used as a path.
  */
 export function isPiToolCallId(value: string): boolean {
-  return value.length >= 1 && value.length <= PI_TOOL_CALL_ID_MAX && PRINTABLE_ASCII.test(value);
+  return TOOL_CALL_ID_ONLY.test(value);
 }
 
 /**
@@ -42,15 +45,18 @@ export function isPiToolCallId(value: string): boolean {
  * anything else.
  */
 export function parsePiImageRef(ref: string): { toolCallId: string; index: number } | null {
-  if (!ref.startsWith("pi:")) return null;
-  const colon = ref.lastIndexOf(":");
-  const toolCallId = ref.slice(3, colon), index = ref.slice(colon + 1);
-  if (colon <= 3 || !/^\d{1,3}$/.test(index) || !isPiToolCallId(toolCallId)) return null;
-  return { toolCallId, index: Number(index) };
+  const match = PI_IMAGE_REF.exec(ref);
+  return match === null ? null : { toolCallId: match[1]!, index: Number(match[2]) };
 }
 
 /** The longest image file path a `file:` ref names. */
 export const PI_FILE_REF_PATH_MAX = 1024;
+
+/** A C0 control character or DEL anywhere in `text` (each is one UTF-16 unit). */
+function hasControl(text: string): boolean {
+  for (let index = 0; index < text.length; index++) { const code = text.charCodeAt(index); if (code < 0x20 || code === 0x7f) return true; }
+  return false;
+}
 
 /**
  * The image endpoint's file ref, `file:<absolute path>`: an image pi drew from a file rather than a
@@ -58,12 +64,6 @@ export const PI_FILE_REF_PATH_MAX = 1024;
  * Windows drive `C:\…`), at most 1024 characters, no control character and no `.`/`..` segment.
  * Served only for a terminal marker's session-and-digest-bound read, never by ref alone.
  */
-/** A C0 control character or DEL anywhere in `text` (each is one UTF-16 unit). */
-function hasControl(text: string): boolean {
-  for (let index = 0; index < text.length; index++) { const code = text.charCodeAt(index); if (code < 0x20 || code === 0x7f) return true; }
-  return false;
-}
-
 export function parsePiFileRef(ref: string): { path: string } | null {
   if (!ref.startsWith("file:")) return null;
   const path = ref.slice(5);
@@ -73,7 +73,7 @@ export function parsePiFileRef(ref: string): { path: string } | null {
   return { path };
 }
 
-const DIGEST = /^[0-9a-f]{32}$/;
+export const PI_IMAGE_DIGEST = /^[0-9a-f]{32}$/;
 const COUNT = /^(?:0|[1-9]\d{0,3})$/;
 const KEYS = ["s", "ref", "h", "c", "r", "y"] as const;
 
@@ -112,7 +112,7 @@ export function parseTerminalImageMarker(uri: string): TerminalImageMarker | nul
   }
   if (values.size !== KEYS.length) return null;
   const [session, ref, digest, c, r, y] = KEYS.map((key) => values.get(key)!);
-  if (!PI_SESSION_ID.test(session!) || (parsePiImageRef(ref!) === null && parsePiFileRef(ref!) === null) || !DIGEST.test(digest!)) return null;
+  if (!PI_SESSION_ID.test(session!) || (parsePiImageRef(ref!) === null && parsePiFileRef(ref!) === null) || !PI_IMAGE_DIGEST.test(digest!)) return null;
   if (!COUNT.test(c!) || !COUNT.test(r!) || !COUNT.test(y!)) return null;
   const cols = Number(c), rows = Number(r), row = Number(y);
   if (cols < 1 || rows < 1 || cols > TERMINAL_IMAGE_MAX_CELLS || rows > TERMINAL_IMAGE_MAX_CELLS || row >= rows) return null;

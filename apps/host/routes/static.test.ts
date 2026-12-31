@@ -1,16 +1,15 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { withTempDir } from "../../../packages/protocol/fs-test-helpers.ts";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { accountServiceUrl } from "../account/mailbox.ts";
-import { pagePolicy } from "../../../packages/protocol/web-policy.ts";
-import { accountServiceOrigin, accountShell, appName, CONTENT_SECURITY_POLICY, contentSecurityPolicy, manifestBody, parseFrameAncestors, renameManifest, renameShell, requestOrigin, serveStatic, shellContentSecurityPolicy, staticSite } from "./static.ts";
+import { accountServiceOrigin, accountShell, appName, CONTENT_SECURITY_POLICY, contentSecurityPolicy, manifestBody, parseFrameAncestors, renameManifest, renameShell, requestOrigin, shellContentSecurityPolicy, staticSite } from "./static.ts";
 
 // The sources Vite builds from: apps/web/public/ is copied into dist/ as it is, and the meta survives the build.
 const root = join(import.meta.dir, "../../..");
 const manifest = readFileSync(join(root, "apps", "web", "public", "manifest.webmanifest"), "utf8");
-const shell = readFileSync(join(root, "apps", "web", "index.html"), "utf8");
+const shell = readFileSync(join(root, "apps/web/client/index.html"), "utf8");
 
 describe("OVIS_APP_NAME", () => {
   const previous = process.env["OVIS_APP_NAME"];
@@ -67,14 +66,14 @@ describe("OVIS_APP_NAME", () => {
   });
 
   it("frames the other ports of the request's own host and no other host", () => {
-    expect(contentSecurityPolicy("http://100.123.228.51:7317")).toContain("frame-src 'self' http://100.123.228.51:* https://100.123.228.51:*;");
-    expect(contentSecurityPolicy("https://pc.tailnet.ts.net")).toContain("frame-src 'self' http://pc.tailnet.ts.net:* https://pc.tailnet.ts.net:*;");
-    expect(contentSecurityPolicy("http://[::1]:7317")).toContain("frame-src 'self' http://[::1]:* https://[::1]:*;");
-    expect(contentSecurityPolicy("http://100.123.228.51:7317").replace(/ http:\/\/\S+ https:\/\/\S+;/, ";")).toBe(contentSecurityPolicy());
+    expect(contentSecurityPolicy("http://100.123.228.51:7317")).toContain("frame-src 'self' http://100.123.228.51:* https://100.123.228.51:* blob:;");
+    expect(contentSecurityPolicy("https://pc.tailnet.ts.net")).toContain("frame-src 'self' http://pc.tailnet.ts.net:* https://pc.tailnet.ts.net:* blob:;");
+    expect(contentSecurityPolicy("http://[::1]:7317")).toContain("frame-src 'self' http://[::1]:* https://[::1]:* blob:;");
+    expect(contentSecurityPolicy("http://100.123.228.51:7317").replace(/ http:\/\/\S+ https:\/\/\S+/, "")).toBe(contentSecurityPolicy());
   });
 
-  it("keeps frame-src to itself without an origin or with a host that is no host name", () => {
-    expect(contentSecurityPolicy()).toContain("frame-src 'self';");
+  it("keeps frame-src to itself (and blob: while the account service is enabled) without an origin or with a host that is no host name", () => {
+    expect(contentSecurityPolicy()).toContain("frame-src 'self' blob:;");
     expect(contentSecurityPolicy("not a url")).toBe(contentSecurityPolicy());
     expect(contentSecurityPolicy("http://a_b;script-src *")).toBe(contentSecurityPolicy());
     expect(CONTENT_SECURITY_POLICY).toContain("frame-src 'self';");
@@ -87,6 +86,7 @@ describe("OVIS_APP_NAME", () => {
   it("escapes the name in the shell", () => {
     const renamed = renameShell(shell, `a"b<c>&$1 $&`);
     expect(renamed).toContain('content="a&quot;b&lt;c&gt;&amp;$1 $&amp;"');
+    expect(renameShell(shell, "O's")).toContain('content="O&#x27;s"');
   });
 });
 
@@ -114,21 +114,37 @@ describe("the hosted shell's policy", () => {
 
 describe("the PC's own pages and the account service", () => {
   const connect = () => contentSecurityPolicy().split("; ").find((directive) => directive.startsWith("connect-src "));
+  const frame = () => contentSecurityPolicy().split("; ").find((directive) => directive.startsWith("frame-src "));
   const saved = process.env["OVIS_ACCOUNT_SERVICE_URL"];
   const restore = () => { if (saved === undefined) delete process.env["OVIS_ACCOUNT_SERVICE_URL"]; else process.env["OVIS_ACCOUNT_SERVICE_URL"] = saved; };
 
-  it("may reach account.ovis.sh by default, exactly the https origin OVIS_ACCOUNT_SERVICE_URL names, and nothing when it is off or not https", () => {
+  it("allows browser relay origins even when the account service is off, and allows the account origin only when enabled", () => {
+    const prior = process.env["OVIS_RELAY_URL"];
     try {
       delete process.env["OVIS_ACCOUNT_SERVICE_URL"];
-      expect(connect()).toBe("connect-src 'self' https://account.ovis.sh");
+      delete process.env["OVIS_RELAY_URL"];
+      expect(connect()).toBe("connect-src 'self' https://account.ovis.sh wss://relay.ovis.sh wss://relay-ap.ovis.sh");
+      expect(frame()).toBe("frame-src 'self' blob:");
+      process.env["OVIS_RELAY_URL"] = "wss://relay.example.com:8443";
+      expect(connect()).toEndWith(" wss://relay.example.com:8443");
+      process.env["OVIS_RELAY_URL"] = "wss://*.example.com";
       process.env["OVIS_ACCOUNT_SERVICE_URL"] = "https://account.example.com/some/path";
-      expect(connect()).toBe("connect-src 'self' https://account.example.com");
+      expect(connect()).toBe("connect-src 'self' https://account.example.com wss://relay.ovis.sh wss://relay-ap.ovis.sh");
+      expect(frame()).toBe("frame-src 'self' blob:");
       process.env["OVIS_ACCOUNT_SERVICE_URL"] = "off";
-      expect(connect()).toBe("connect-src 'self'");
+      expect(connect()).toBe("connect-src 'self' wss://relay.ovis.sh wss://relay-ap.ovis.sh");
+      expect(frame()).toBe("frame-src 'self'");
+      process.env["OVIS_RELAY_URL"] = "wss://relay.example.com:8443";
+      expect(connect()).toBe("connect-src 'self' wss://relay.ovis.sh wss://relay-ap.ovis.sh wss://relay.example.com:8443");
+      delete process.env["OVIS_RELAY_URL"];
       process.env["OVIS_ACCOUNT_SERVICE_URL"] = "http://127.0.0.1:8787";
-      expect(connect()).toBe("connect-src 'self'");
+      expect(connect()).toBe("connect-src 'self' wss://relay.ovis.sh wss://relay-ap.ovis.sh");
+      expect(frame()).toBe("frame-src 'self'");
       expect(accountServiceOrigin("https://bad host")).toBeNull();
-    } finally { restore(); }
+    } finally {
+      restore();
+      if (prior === undefined) delete process.env["OVIS_RELAY_URL"]; else process.env["OVIS_RELAY_URL"] = prior;
+    }
   });
 
   it("names the same service in the shell's own meta as its policy admits, and none when it is off or not https", () => {
@@ -154,18 +170,6 @@ describe("the PC's own pages and the account service", () => {
       expect(() => accountServiceUrl()).toThrow("turned off");
       expect(() => accountServiceUrl(" OFF ")).toThrow("turned off");
     } finally { restore(); }
-  });
-});
-
-describe("a PC's render host for the desktop app's window", () => {
-  const id = "0123456789abcdef0123456789abcdef";
-  it("answers /s/<id>/~render with the render host under the page's own sandboxed policy, and nothing else", async () => {
-    const host = await serveStatic(`/s/${id}/~render`);
-    expect(host.headers.get("content-security-policy")).toBe(pagePolicy(null));
-    expect(await host.text()).toContain("ovis-render");
-    for (const path of [`/s/${id}/`, `/s/${id}/~render/x`, "/s/not-a-pc/~render", "/~render"]) {
-      expect((await serveStatic(path)).headers.get("content-security-policy")).not.toBe(pagePolicy(null));
-    }
   });
 });
 
@@ -228,17 +232,13 @@ describe("OVIS_FRAME_ANCESTORS", () => {
     } finally { warn.mockRestore(); }
   });
 
-  it("keeps /callback and the render host out of OVIS_FRAME_ANCESTORS", async () => {
+  it("keeps /callback out of OVIS_FRAME_ANCESTORS", () => {
     process.env["OVIS_FRAME_ANCESTORS"] = "https://dashboard.example.ts.net";
-    const id = "0123456789abcdef0123456789abcdef";
-    const render = await serveStatic(`/s/${id}/~render`);
-    expect(render.headers.get("content-security-policy")).toBe(pagePolicy(null));
     expect(frameAncestors(undefined, { allowFrameAncestors: false })).toBe("frame-ancestors 'none'");
   });
 });
 
-it("serves a build named by a relative path from where the server started", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "ovis-static-site-"));
+it("serves a build named by a relative path from where the server started", () => withTempDir("ovis-static-site-", async (parent) => {
   mkdirSync(join(parent, "fixture-dist"));
   writeFileSync(join(parent, "fixture-dist", "index.html"), "<html>fixture shell</html>");
   writeFileSync(join(parent, "fixture-dist", "sw.js"), "// fixture worker\n");
@@ -246,7 +246,65 @@ it("serves a build named by a relative path from where the server started", asyn
   process.chdir(parent);
   let site: ReturnType<typeof staticSite>;
   try { site = staticSite("./fixture-dist"); } finally { process.chdir(started); }
+  expect(await (await site("/sw.js")).text()).toBe("// fixture worker\n");
+}));
+
+it("serves static assets with expected Content-Type headers", () => withTempDir("ovis-static-mime-", async (dir) => {
+  mkdirSync(join(dir, "assets"), { recursive: true });
+  writeFileSync(join(dir, "index.html"), "<html></html>");
+  writeFileSync(join(dir, "sw.js"), "// sw\n");
+  writeFileSync(join(dir, "assets", "a.css"), "body{}");
+  writeFileSync(join(dir, "data.json"), "{}");
+  writeFileSync(join(dir, "notes.md"), "# hi");
+  writeFileSync(join(dir, "manifest.webmanifest"), '{"name":"Ovis"}');
+  writeFileSync(join(dir, "icon.svg"), "<svg/>");
+  writeFileSync(join(dir, "assets", "mod.wasm"), "");
+  writeFileSync(join(dir, "raw"), "bytes");
+  const site = staticSite(dir);
+  expect((await site("/sw.js")).headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+  expect((await site("/assets/a.css")).headers.get("content-type")).toBe("text/css; charset=utf-8");
+  expect((await site("/data.json")).headers.get("content-type")).toBe("application/json; charset=utf-8");
+  expect((await site("/notes.md")).headers.get("content-type")).toBe("text/plain; charset=utf-8");
+  expect((await site("/manifest.webmanifest")).headers.get("content-type")).toBe("application/manifest+json; charset=utf-8");
+  expect((await site("/icon.svg")).headers.get("content-type")).toBe("image/svg+xml");
+  expect((await site("/assets/mod.wasm")).headers.get("content-type")).toBe("application/wasm");
+  expect((await site("/raw")).headers.get("content-type")).toBe("application/octet-stream");
+}));
+
+it("serves the client's page for every address of a screen, also of those from before, and no page for a file that is gone", () => withTempDir("next-client-", async (dir) => {
+  mkdirSync(join(dir, "next", "assets"), { recursive: true });
+  for (const at of [dir, join(dir, "next")]) writeFileSync(join(at, "index.html"), "new");
+  const site = staticSite(dir);
+  const text = async (path: string) => (await site(path)).text();
+  writeFileSync(join(dir, "next", "assets", "a.js"), "code");
+  expect(await Promise.all(["/next", "/next/", "/next/pane/p", "/next/assets/a.js", "/nextcloud", "/"].map(text))).toEqual(["new", "new", "new", "code", "new", "new"]);
+  expect([(await site("/next/pane/p")).headers.get("cache-control"), (await site("/next/assets/b.js")).status]).toEqual(["no-cache", 404]);
+  const before = process.env["OVIS_APP_NAME"];
   try {
-    expect(await (await site("/sw.js")).text()).toBe("// fixture worker\n");
-  } finally { rmSync(parent, { recursive: true, force: true }); }
-});
+    process.env["OVIS_APP_NAME"] = "laptop";
+    writeFileSync(join(dir, "index.html"), '<meta name="apple-mobile-web-app-title" content="Ovis" />');
+    expect(await text("/next/")).toBe('<meta name="apple-mobile-web-app-title" content="laptop" />');
+  } finally { if (before === undefined) delete process.env["OVIS_APP_NAME"]; else process.env["OVIS_APP_NAME"] = before; }
+}));
+
+it("tells every page where the account service is", () => withTempDir("new-account-", async (dir) => {
+  const site = staticSite(dir);
+  writeFileSync(join(dir, "index.html"), "<head><title>Ovis</title></head>");
+  for (const path of ["/", "/settings/devices", "/callback"]) expect(await (await site(path)).text()).toContain('<meta name="ovis-pc-account-service"');
+}));
+
+it("gives a worker of 0.5.19 a page it does not keep in the place of its own", () => withTempDir("not-kept-", async (dir) => {
+  const site = staticSite(dir);
+  writeFileSync(join(dir, "index.html"), "<head></head><body>new</body>");
+  // it looks for the files of a page this way, and keeps none of which one is not to be had (v0.5.19:apps/web/public/sw.js shellFiles, keepShell)
+  const [named] = [...(await (await site("/pane/p")).text()).matchAll(/<(?:script|link)\b[^>]*?\s(?:src|href)="(\/assets\/[^"?#]+\.(?:js|css))"/g)].map(([, file]) => file);
+  expect((await site(named!)).status).toBe(404);
+}));
+
+it("says of its page that it is of these screens, before the first script, and keeps the return of a sign-in from every cache and frame", () => withTempDir("page-", async (dir) => {
+  const site = staticSite(dir);
+  writeFileSync(join(dir, "index.html"), "<head><title>Ovis</title><script src=first.js></script></head>");
+  for (const path of ["/", "/index.html", "/pane/p", "/next/pane/p", "/callback"]) expect(await (await site(path)).text()).toMatch(/<\/title>\s*<meta name="ovis-new-first"[^>]*><script/);
+  const { headers } = await site("/callback", null, "http://pc");
+  expect([headers.get("cache-control"), headers.get("content-security-policy")]).toEqual(["no-store", expect.stringContaining("frame-ancestors 'none'")]);
+}));

@@ -1,0 +1,19 @@
+{
+ "question": {
+  "text": "Submit these answers?",
+  "sends": true,
+  "many": false,
+  "write": false,
+  "about": "● 单元格内容\n  → 允许结构化单元格\n● 输出类型\n  → 允许结构化单元格",
+  "back": "left",
+  "options": [
+   {
+    "id": "1",
+    "label": "Submit answers",
+    "detail": null
+   }
+  ]
+ },
+ "input": null,
+ "suggestion": null
+}

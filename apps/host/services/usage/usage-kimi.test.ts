@@ -177,14 +177,15 @@ describe("kimi usage provider", () => {
     } finally { console.warn = warn; }
   });
 
-  it("names Kimi only to a client that lists it in ?providers=, as a phone app from before it does not", async () => {
+  it("leaves Kimi out for a client that lists its providers without it, as an app from before it does", async () => {
     signInKimi();
     replies.set(KIMI_USAGE, usageReply());
     replies.set(KIMI_ME, { status: 404 });
     const service = new UsageService(context(), [kimiUsage]);
     const ids = async (path: string) => ((await (await handleUsageRequest(new Request(`http://localhost${path}`), new URL(`http://localhost${path}`), service)).json()) as { providers: { id: string }[] }).providers.map((usage) => usage.id);
     expect(await ids("/api/usage?providers=claude,kimi")).toEqual(["kimi"]);
-    expect(await ids("/api/usage")).toEqual([]);
+    expect(await ids("/api/usage")).toEqual(["kimi"]);
+    expect(await ids("/api/usage?providers=claude,codex")).toEqual([]);
   });
 
   it("reports an expired token without asking the API", async () => {
@@ -242,29 +243,14 @@ describe("kimi usage provider", () => {
     expect(recovered.providers[0]!.windows).toHaveLength(4);
   });
 
-  it("keeps the account's identity and fresh /usages numbers when the profile request fails transiently after identity is known", async () => {
+  it.each([401, 403, 408, 500])("keeps the account's identity and fresh /usages numbers when /me is refused with %i after identity is known", async (status) => {
     signInKimi();
     replies.set(KIMI_USAGE, usageReply());
     replies.set(KIMI_ME, { body: { user_id: "u-1", nickname: "Kimi Fan" } });
     const service = new UsageService(context(), [kimiUsage]);
     const first = await service.report();
     expect(first.providers[0]).toMatchObject({ key: "kimi:u-1", account: "Kimi Fan", problem: null });
-    now += 6 * 60_000; // past FRESH_MS: the sign-in is read anew with higher usage while /me returns 500
-    replies.set(KIMI_USAGE, { body: { usages: { limit_5h: { used_ratio: 0.55 } } } });
-    replies.set(KIMI_ME, { status: 500 });
-    const recovered = await service.report();
-    expect(recovered.providers[0]).toMatchObject({ id: "kimi", key: "kimi:u-1", account: "Kimi Fan", problem: null });
-    expect(recovered.providers[0]!.windows[0]?.used_percent).toBe(55);
-  });
-
-  it.each([401, 403, 408])("keeps the account's identity and fresh /usages numbers when /me is refused with %i after identity is known", async (status) => {
-    signInKimi();
-    replies.set(KIMI_USAGE, usageReply());
-    replies.set(KIMI_ME, { body: { user_id: "u-1", nickname: "Kimi Fan" } });
-    const service = new UsageService(context(), [kimiUsage]);
-    const first = await service.report();
-    expect(first.providers[0]).toMatchObject({ key: "kimi:u-1", account: "Kimi Fan", problem: null });
-    now += 6 * 60_000;
+    now += 6 * 60_000; // past FRESH_MS
     replies.set(KIMI_USAGE, { body: { usages: { limit_5h: { used_ratio: 0.72 } } } });
     replies.set(KIMI_ME, { status });
     const recovered = await service.report();

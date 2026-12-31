@@ -3,34 +3,16 @@ import {
   OVIS_SDK_SURFACE,
   createOvisClient,
   filterSurfaceEntries,
-  type OvisClient,
   type OvisClientHttpOptions,
-  type OvisWebSocketLike,
 } from "../../packages/sdk/index.ts";
-
-const EXPECTED_PASSIVE_READ_ONLY_TOOLS = [
-  "agents.harnesses",
-  "agents.list",
-  "agents.read",
-  "files.search_conversation",
-  "machines.list",
-  "sessions.list",
-  "sessions.read",
-  "terminals.list",
-  "terminals.read",
-  "workspaces.list",
-  "workspaces.worktrees_list",
-];
-
-/** Drive-only file tools exposed in driving mode and withheld in --read-only mode. */
-const HOST_FILE_TOOLS = ["files.stat", "files.read", "files.text"];
-const UNEXPOSED_FILE_TOOLS = ["files.diff"];
+import { EXPECTED_PASSIVE_READ_ONLY_TOOLS, makeFakeClient } from "../../packages/sdk/client.fixture.ts";
 import {
   LOOPBACK_HOST,
   MCP_SERVER_NAME,
   createMcpHandler,
   isAllowedLoopbackHost,
   isLoopbackOrigin,
+  mcpCaller,
   parseMcpArgs,
   runMcpCommand,
   serveMcpStdio,
@@ -38,42 +20,13 @@ import {
   timingSafeBearerMatch,
   type JsonRpcErrorResponse,
   type JsonRpcSuccessResponse,
+  type McpCommandDeps,
   type McpHttpServer,
 } from "./mcp-server.ts";
 
-function makeFakeClient(
-  handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
-  onClose?: () => void,
-): OvisClient {
-  const client = createOvisClient({
-    url: "http://127.0.0.1:17421",
-    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      return handler(url, init);
-    }) as typeof fetch,
-    WebSocketImpl: class FakeWs {
-      readonly CONNECTING = 0 as const;
-      readonly OPEN = 1 as const;
-      readonly CLOSING = 2 as const;
-      readonly CLOSED = 3 as const;
-      readyState = 3;
-      onopen = null;
-      onmessage = null;
-      onclose = null;
-      onerror = null;
-      send(): void {}
-      close(): void {}
-    } as unknown as new (url: string, options?: unknown) => OvisWebSocketLike,
-  });
-  const originalClose = client.close.bind(client);
-  return {
-    ...client,
-    async close() {
-      onClose?.();
-      await originalClose();
-    },
-  };
-}
+/** Drive-only file tools exposed in driving mode and withheld in --read-only mode. */
+const HOST_FILE_TOOLS = ["files.stat", "files.read", "files.text"];
+const UNEXPOSED_FILE_TOOLS = ["files.diff"];
 
 describe("MCP security primitives & arg validation", () => {
   it("allows only 127.0.0.1 as HTTP bind host", () => {
@@ -112,13 +65,16 @@ describe("MCP security primitives & arg validation", () => {
     expect(() => parseMcpArgs(["--http", "--port", "0", "--token-env", "MCP_TOKEN"], {})).toThrow(/unset or empty/);
     expect(() => parseMcpArgs(["--http", "--port", "0", "--token-env", "MCP_TOKEN"], { MCP_TOKEN: "   " })).toThrow(/unset or empty/);
     expect(() => parseMcpArgs(["--http", "--token-env", "MCP_TOKEN"], { MCP_TOKEN: "ok" })).toThrow(/--port/);
+    expect(() => parseMcpArgs(["--restart-wait", "soon"], {})).toThrow(/--restart-wait/);
+    expect(parseMcpArgs(["--restart-wait", "0"], {}).restartWaitMs).toBe(0);
+    expect(parseMcpArgs([], {})).not.toHaveProperty("restartWaitMs");
     expect(() =>
       parseMcpArgs(["--http", "--port", "0", "--host", "0.0.0.0", "--token-env", "MCP_TOKEN"], { MCP_TOKEN: "ok" }),
     ).toThrow(/non-loopback/);
     expect(() => parseMcpArgs(["--stdio", "--http", "--port", "0", "--token-env", "MCP_TOKEN"], { MCP_TOKEN: "ok" })).toThrow(/at most one/);
 
     const ok = parseMcpArgs(
-      ["--http", "--port", "0", "--token-env", "MCP_TOKEN", "--read-only", "--only", "agents.*,terminals.read"],
+      ["--http", "--port", "0", "--token-env", "MCP_TOKEN", "--read-only", "--only", "sessions.*,terminals.read"],
       { MCP_TOKEN: "secret-token", OVIS_URL: "http://127.0.0.1:4190" },
     );
     expect(ok.mode).toBe("http");
@@ -126,7 +82,34 @@ describe("MCP security primitives & arg validation", () => {
     expect(ok.port).toBe(0);
     expect(ok.httpToken).toBe("secret-token");
     expect(ok.connection.url).toBe("http://127.0.0.1:4190");
-    expect(ok.filter).toEqual({ readOnly: true, only: ["agents.*", "terminals.read"] });
+    expect(ok.filter).toEqual({ readOnly: true, only: ["sessions.*", "terminals.read"] });
+  });
+
+  it("takes --flag=value as well as --flag value, and names the first unknown word or misused flag", () => {
+    const inline = parseMcpArgs(
+      ["--http", "--port=0", "--token-env=MCP_TOKEN", "--host=127.0.0.1", "--only=sessions.*", "--exclude=sessions.prompt", "--url=http://127.0.0.1:4190"],
+      { MCP_TOKEN: "secret-token" },
+    );
+    expect(inline).toMatchObject({ mode: "http", host: LOOPBACK_HOST, port: 0, httpToken: "secret-token", filter: { readOnly: false, only: ["sessions.*"], exclude: ["sessions.prompt"] } });
+    expect(inline.connection.url).toBe("http://127.0.0.1:4190");
+    // `=` passes a flag-shaped value; --only and --exclude add up
+    expect(parseMcpArgs(["--only=--odd", "--only", "a,b"], {}).filter).toEqual({ readOnly: false, only: ["--odd", "a", "b"] });
+
+    const unknown: [string[], string][] = [
+      [["--bogus"], "--bogus"],
+      [["--only=a", "--bogus=1"], "--bogus=1"],
+      [["--stdio", "stray"], "stray"],
+      [["-hx"], "-hx"],
+      [["--", "--stdio"], "--"],
+      [["--codex-statusline"], "--codex-statusline"],
+    ];
+    for (const [argv, word] of unknown) expect(() => parseMcpArgs(argv, {})).toThrow(`Unknown argument "${word}" for ovis mcp.`);
+    expect(() => parseMcpArgs(["--stdio=1"], {})).toThrow("--stdio does not take a value.");
+    expect(() => parseMcpArgs(["--no-read-only="], {})).toThrow("--no-read-only does not take a value.");
+    expect(() => parseMcpArgs(["--read-only=maybe"], {})).toThrow('--read-only expects a boolean value or no value, got "maybe".');
+    expect(() => parseMcpArgs(["--url"], {})).toThrow("Flag --url requires a value.");
+    expect(() => parseMcpArgs(["--url", "--stdio"], {})).toThrow('Flag --url requires a value (got option "--stdio"). Use --url=--stdio for a literal flag-shaped value.');
+    expect(() => parseMcpArgs(["--only="], {})).toThrow("--only requires at least one non-empty tool name or prefix pattern.");
   });
 
   it("rejects missing option values before --read-only and conflicting read-only flags before creating a client", async () => {
@@ -162,22 +145,91 @@ describe("MCP security primitives & arg validation", () => {
     expect(clientCreated).toBe(false);
     expect(stderr).toContain("missing_argument");
 
-    // --read-only passes fapMode: "read" to createClient.
-    let seenClientOpts: OvisClientHttpOptions | undefined;
     async function* emptyStdin(): AsyncGenerator<string> {}
     const roExit = await runMcpCommand(["--stdio", "--read-only"], {
       stdin: emptyStdin(),
-      createClient: (opts) => {
-        seenClientOpts = opts;
+      createClient: () => {
         return makeFakeClient(() => Response.json({}));
       },
     });
     expect(roExit).toBe(0);
-    expect(seenClientOpts?.fapMode).toBe("read");
+  });
+
+  it("asks the command's own Ovis only where neither --url nor OVIS_URL names a host", async () => {
+    const urls: string[] = [];
+    let asked = 0;
+    async function* emptyStdin(): AsyncGenerator<string> {}
+    const run = (argv: string[], ownHost: NonNullable<McpCommandDeps["ownHost"]>, env: Record<string, string> = {}) => runMcpCommand(argv, {
+      env,
+      stdin: emptyStdin(),
+      ownHost,
+      createClient: (opts) => {
+        urls.push(opts.url);
+        return makeFakeClient(() => Response.json({}));
+      },
+    });
+    // a settings file that cannot be read
+    const unreadable = async () => { asked += 1; throw new Error("EACCES: permission denied"); };
+    expect(await run(["--url", "http://127.0.0.1:4190"], unreadable)).toBe(0);
+    expect(await run([], unreadable, { OVIS_URL: "http://127.0.0.1:4191" })).toBe(0);
+    expect(asked).toBe(0);
+    expect(await run([], async () => "http://127.0.0.1:4192")).toBe(0);
+    expect(urls).toEqual(["http://127.0.0.1:4190", "http://127.0.0.1:4191", "http://127.0.0.1:4192"]);
   });
 });
 
 describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
+  it("names its MCP client and the tool a call runs to the host, for its remote action log", async () => {
+    const caller = mcpCaller();
+    const sent: Headers[] = [];
+    const client = createOvisClient({
+      url: "http://127.0.0.1:17421", client: caller.current,
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        sent.push(new Headers(init?.headers));
+        return Response.json({ machines: [] });
+      }) as typeof fetch,
+    });
+    const handler = createMcpHandler({ client, caller });
+    await handler.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", clientInfo: { name: "claude-code", version: "2" } } });
+    await handler.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "machines.list", arguments: {} } });
+    expect(sent.map((headers) => [headers.get("x-ovis-client"), headers.get("x-ovis-tool")])).toEqual([["mcp:claude-code", "machines.list"]]);
+    expect(caller.current()).toEqual({ name: "mcp:claude-code", tool: undefined });
+    caller.named("Visual Studio Code");
+    expect(caller.current().name).toBe("mcp:Visual-Studio-Code");
+    caller.named("evil\"name\n");
+    expect(caller.current().name).toBe("mcp:Visual-Studio-Code");
+    await client.close();
+  });
+
+  it("only offers machine execution when specifically granted, and never for read-only clients", () => {
+    const client = makeFakeClient(() => Response.json({}));
+    for (const only of [[], ["*"], ["machines.*"], ["machines.exec"]]) {
+      expect(createMcpHandler({ client, only }).tools.some(tool => tool.name === "machines.exec")).toBe(only.includes("machines.exec"));
+    }
+    expect(createMcpHandler({ client, only: ["machines.exec", "tasks.*"], readOnly: true }).tools).toEqual([]);
+    expect(createMcpHandler({ client, only: ["jobs.*"] }).tools).toEqual([]);
+    expect(createMcpHandler({ client, only: ["tasks.*"] }).tools.some(tool => tool.name === "tasks.assign")).toBe(false);
+    expect(createMcpHandler({ client, only: ["tasks.assign"] }).tools.map(tool => tool.name)).toEqual(["tasks.assign"]);
+    expect(createMcpHandler({ client, only: ["tasks.assign"], readOnly: true }).tools).toEqual([]);
+    expect(createMcpHandler({ client, only: ["sessions.*"] }).tools.some(tool => tool.name === "sessions.spawn")).toBe(false);
+    expect(createMcpHandler({ client, only: ["jobs.wait"] }).tools.map(tool => tool.name)).toEqual(["jobs.wait"]);
+    expect(createMcpHandler({ client, only: ["jobs.start", "jobs.read"], readOnly: true }).tools).toEqual([]);
+  });
+
+  it("rejects remote task access even through an exact tool grant", async () => {
+    const calls: string[] = [];
+    await using client = makeFakeClient(url => {
+      calls.push(new URL(url).pathname);
+      return Response.json({ tasks: [] });
+    });
+    const wildcard = createMcpHandler({ client, only: ["tasks.*"] });
+    const exact = createMcpHandler({ client, only: ["tasks.list"] });
+    const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks.list", arguments: { machineId: "mac" } } };
+    expect(await wildcard.handleMessage(call)).toMatchObject({ result: { isError: true } });
+    expect(await exact.handleMessage(call)).toMatchObject({ result: { isError: true } });
+    expect(calls).toEqual([]);
+  });
+
   it("handles initialize, notifications/initialized, ping, tools/list, and tools/call", async () => {
     const client = makeFakeClient((url) => {
       if (url.includes("/api/machines")) {
@@ -212,7 +264,7 @@ describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
     const list = (await handler.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" })) as JsonRpcSuccessResponse;
     const listedTools = (list.result as { tools: Array<{ name: string; description: string; inputSchema: unknown }> }).tools;
     expect(listedTools.map((t) => t.name)).toEqual(OVIS_SDK_SURFACE.map((e) => e.name)
-      .filter(name => name !== "sessions.prompt" && name !== "sessions.answer"));
+      .filter(name => !["sessions.prompt", "sessions.answer", "machines.exec", "sessions.spawn", "tasks.assign", "tasks.artifact"].includes(name) && !name.startsWith("jobs.")));
     for (const present of HOST_FILE_TOOLS) {
       expect(listedTools.some((t) => t.name === present)).toBe(true);
     }
@@ -249,7 +301,7 @@ describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
     await client.close();
   });
 
-  it("exposes native session tools separately from FAP and filters them before dispatch", async () => {
+  it("exposes native session tools and filters them before dispatch", async () => {
     const requests: unknown[] = [];
     const changed = { via: "codex", current: { model: "m1", effort: "high" }, models: [], efforts: [], applied: true };
     await using client = makeFakeClient((url, init) => {
@@ -258,7 +310,7 @@ describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
     });
     const options = { client, only: ["sessions.*", "sessions.prompt", "sessions.answer"] };
     const watch = createMcpHandler({ ...options, readOnly: true });
-    expect(watch.tools.map((tool) => tool.name)).toEqual(["sessions.list", "sessions.read"]);
+    expect(watch.tools.map((tool) => tool.name)).toEqual(["sessions.self", "sessions.list", "sessions.read"]);
     const call = {
       jsonrpc: "2.0", id: 1, method: "tools/call",
       params: { name: "sessions.set_reasoning", arguments: { machineId: "pc2", paneId: "w1:p2", effort: "high", binding: "picker" } },
@@ -316,13 +368,6 @@ describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
 
     const readOnlyHandler = createMcpHandler({ client, readOnly: true });
     expect(readOnlyHandler.tools.map((t) => t.name).sort()).toEqual(EXPECTED_PASSIVE_READ_ONLY_TOOLS);
-    expect(readOnlyHandler.tools.some((tool) => tool.name === "terminals.send")).toBe(false);
-    expect(readOnlyHandler.tools.some((tool) => tool.name === "terminals.list")).toBe(true);
-    expect(readOnlyHandler.tools.some((tool) => tool.name === "workspaces.list")).toBe(true);
-    expect(readOnlyHandler.tools.some((tool) => tool.name === "usage.quotas")).toBe(false);
-    for (const fileTool of HOST_FILE_TOOLS) {
-      expect(readOnlyHandler.tools.some((tool) => tool.name === fileTool)).toBe(false);
-    }
 
     // --only cannot bring back drive-only file reads in --read-only mode, while driving mode allows them (never files.diff).
     expect(createMcpHandler({ client, readOnly: true, only: ["files.read"] }).tools).toEqual([]);
@@ -364,12 +409,12 @@ describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
     expect(hostCalls).toBe(0);
 
     const filteredEntries = filterSurfaceEntries({
-      only: ["agents.*", "terminals.read"],
-      exclude: ["agents.close", "agents.send"],
+      only: ["sessions.*", "terminals.read"],
+      exclude: ["sessions.read", "sessions.send"],
     });
-    expect(filteredEntries.some((e) => e.name === "agents.list")).toBe(true);
+    expect(filteredEntries.some((e) => e.name === "sessions.list")).toBe(true);
     expect(filteredEntries.some((e) => e.name === "terminals.read")).toBe(true);
-    expect(filteredEntries.some((e) => e.name === "agents.close")).toBe(false);
+    expect(filteredEntries.some((e) => e.name === "sessions.read")).toBe(false);
     expect(filteredEntries.some((e) => e.name === "terminals.send")).toBe(false);
     expect(filteredEntries.some((e) => e.name === "machines.list")).toBe(false);
 

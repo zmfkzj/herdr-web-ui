@@ -65,49 +65,6 @@ linux("two downloads can use the job token without passing it to a child", () =>
   expect(f.seen()).toEqual(["after-download:"]);
 });
 
-linux("the bundle's archive child does not inherit the job token", () => {
-  using f = fixture();
-  const script = f.copy("scripts/build-remote-bundle.ts");
-  f.copy("scripts/release-asset.ts");
-  f.copy("scripts/pty-sidecar.ts");
-  f.copy("scripts/remote-bundle-assets.ts");
-  f.write("packages/protocol/machines.ts", "export const REMOTE_BUNDLE_VERSION = 1;");
-  f.write("packages/protocol/pi-visual.ts", 'export const PI_VISUAL_BUNDLE_FEATURE = "pi-visual";');
-  f.write("dist/index.html", "");
-  f.write("package.json", '{"version":"1.0.0"}');
-  // No compiler or external download is needed to exercise the real bundle archive spawn.
-  f.write("scripts/server-artifact.ts", `
-    import { mkdirSync } from "node:fs";
-    export const binaryName = () => "server";
-    export const stageServerArtifact = ({ dir }) => mkdirSync(dir, { recursive: true });
-  `);
-  f.plant("bin/tar", "bundle-tar", 'exec /usr/bin/tar "$@"');
-  const ran = f.run([bin, script, "win32-x64"]);
-  expect(ran.stderr.toString()).toBe("");
-  expect(ran.exitCode).toBe(0);
-  expect(f.seen()).toEqual(["bundle-tar:"]);
-});
-
-linux("the CI bundle rechecks its prefetched herdr before starting the build", () => {
-  using f = fixture();
-  const script = f.copy("scripts/build-remote-bundle.ts");
-  f.copy("scripts/release-asset.ts");
-  f.copy("scripts/pty-sidecar.ts");
-  f.copy("scripts/remote-bundle-assets.ts");
-  f.write("packages/protocol/machines.ts", "export const REMOTE_BUNDLE_VERSION = 1;");
-  f.write("packages/protocol/pi-visual.ts", 'export const PI_VISUAL_BUNDLE_FEATURE = "pi-visual";');
-  f.write("dist/index.html", "");
-  f.write("node_modules/.cache/bundle-herdr-0.9.3/herdr-linux-x86_64", "corrupt fixture");
-  f.write("scripts/server-artifact.ts", `
-    export const binaryName = () => "server";
-    export const stageServerArtifact = () => { throw new Error("started before checking herdr"); };
-  `);
-  const ran = f.run([bin, script, "linux-x64"]);
-  expect(ran.exitCode).toBe(1);
-  expect(ran.stderr.toString()).toContain("Runtime checksum mismatch");
-  expect(ran.stderr.toString()).not.toContain("started before checking herdr");
-});
-
 linux("check's Git identity probe and normal steps do not inherit the job token", () => {
   using f = fixture();
   // Leave the rest of check's Git probes functional, but distinguish the early identity query.
@@ -134,71 +91,6 @@ linux("the sidecar install's Git children do not inherit the job token", () => {
   `]);
   expect(ran.stdout.toString()).toContain("no Rust PTY host for unsupported");
   expect(f.seen()).toEqual(["install-git:", "install-git:"]);
-});
-
-linux("ffmpeg's version probe does not inherit the job token", () => {
-  using f = fixture();
-  const ffmpeg = f.plant("bin/ffmpeg", "ffmpeg", "echo 'ffmpeg version 7.0.2-static fixture'");
-  const ran = f.run(["bash", join(root, "scripts/ci-ffmpeg.sh")]);
-  expect(ran.stdout.toString().trim()).toBe(ffmpeg);
-  expect(f.seen()).toEqual(["ffmpeg:"]);
-});
-
-linux("the token-bearing ffmpeg invocation does not run a binary from PATH before checksum verification", () => {
-  using f = fixture();
-  f.plant("bin/ffmpeg", "unverified-ffmpeg", "echo 'ffmpeg version 7.0.2-static fixture'");
-  f.plant("bin/bun", "ffmpeg-download", "exit 19");
-  const ran = f.run(["bash", f.copy("scripts/ci-ffmpeg.sh"), "--pinned"]);
-  expect(ran.exitCode).toBe(19);
-  expect(f.seen()).toEqual(["ffmpeg-download:present"]);
-});
-
-linux("the pinned ffmpeg download does not execute the downloaded binary", () => {
-  using f = fixture();
-  const script = f.copy("scripts/ci-ffmpeg.sh");
-  const ffmpeg = f.plant("fixture-ffmpeg", "downloaded-ffmpeg", "echo 'ffmpeg version 7.0.2-static fixture'");
-  const compressed = f.run(["gzip", "-c", ffmpeg]);
-  expect(compressed.exitCode).toBe(0);
-  const archive = join(f.dir, "fixture.gz");
-  writeFileSync(archive, compressed.stdout);
-  f.plant("bin/bun", "ffmpeg-download", 'cp "$FIXTURE_ARCHIVE" "$3"');
-  // reads the list it is given, as sha256sum does: one that exits unread can end the script's `echo |` with SIGPIPE (141)
-  f.plant("bin/sha256sum", "ffmpeg-checksum", "cat >/dev/null");
-  const download = f.run(["bash", script, "--pinned"], { FIXTURE_ARCHIVE: archive });
-  expect(download.exitCode, download.stderr.toString()).toBe(0);
-  expect(f.seen()).toEqual(["ffmpeg-download:present", "ffmpeg-checksum:"]);
-  const verify = f.run(["bash", script, "--verify-pinned"], { GITHUB_TOKEN: "" });
-  expect(verify.exitCode, verify.stderr.toString()).toBe(0);
-  expect(f.seen()).toEqual(["ffmpeg-download:present", "ffmpeg-checksum:", "downloaded-ffmpeg:"]);
-});
-
-linux("the pre-baked ffmpeg archive stages without downloading, rejects bad checksums, and falls back when absent", () => {
-  using f = fixture();
-  const script = f.copy("scripts/ci-ffmpeg.sh");
-  const ffmpeg = f.plant("fixture-ffmpeg", "prebaked-ffmpeg", "echo 'ffmpeg version 7.0.2-static fixture'");
-  const compressed = f.run(["gzip", "-c", ffmpeg]);
-  expect(compressed.exitCode).toBe(0);
-  const archive = join(f.dir, "prebaked.gz");
-  writeFileSync(archive, compressed.stdout);
-  f.plant("bin/bun", "ffmpeg-download", "exit 23");
-  f.plant("bin/sha256sum", "ffmpeg-checksum", "cat >/dev/null");
-  const staged = f.run(["bash", script, "--pinned"], { FFMPEG_PREBAKED: archive });
-  expect(staged.exitCode, staged.stderr.toString()).toBe(0);
-  expect(f.seen()).toEqual(["ffmpeg-checksum:"]);
-  const verify = f.run(["bash", script, "--verify-pinned"], { GITHUB_TOKEN: "" });
-  expect(verify.exitCode, verify.stderr.toString()).toBe(0);
-  expect(f.seen()).toEqual(["ffmpeg-checksum:", "prebaked-ffmpeg:"]);
-
-  // A missing pre-baked archive falls back to downloading.
-  const missing = f.run(["bash", script, "--pinned"], { FFMPEG_PREBAKED: join(f.dir, "missing.gz") });
-  expect(missing.exitCode).toBe(23);
-  expect(f.seen().at(-1)).toBe("ffmpeg-download:present");
-
-  // A corrupt archive fails checksum verification before unpacking or executing.
-  f.plant("bin/sha256sum", "ffmpeg-bad-checksum", "cat >/dev/null; exit 1");
-  const corrupt = f.run(["bash", script, "--pinned"], { FFMPEG_PREBAKED: archive });
-  expect(corrupt.exitCode).toBe(1);
-  expect(f.seen().at(-1)).toBe("ffmpeg-bad-checksum:");
 });
 
 const tree = "a".repeat(40);

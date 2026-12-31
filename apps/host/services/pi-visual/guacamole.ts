@@ -69,15 +69,19 @@ export class DesktopTickets {
   private timer: ReturnType<typeof setInterval>;
   constructor(private readonly now = Date.now) { this.timer=setInterval(() => this.prune(),5000); this.timer.unref?.(); }
   private prune(): void { for (const [id,t] of this.tickets) if (t.expiresAt <= this.now()) { t.request.password=""; this.tickets.delete(id); } }
-  issue(pane: PiPane, request: PiDesktopRequest, binding: string): PiDesktopTicket {
+  issue(pane: PiPane, request: PiDesktopRequest, binding: string, consume?: () => boolean | void): PiDesktopTicket {
     this.prune(); if (this.tickets.size >= 32) throw new VisualError("desktop_busy", "Too many pending desktop connections",429);
     const ticket=randomBytes(32).toString("hex"), expiresAt=this.now()+30000;
+    if (consume?.() === false) throw new VisualError("gui_view_required", "Run /gui view again to open this desktop", 403);
     this.tickets.set(ticket,{pane,request,binding,expiresAt}); return {ticket,expiresAt};
   }
   take(id: string, binding: string): Ticket {
     this.prune(); const ticket=this.tickets.get(id);
     if (!ticket || ticket.binding!==binding) throw new VisualError("desktop_ticket_expired", "Desktop ticket expired; reconnect",403);
     this.tickets.delete(id); return ticket;
+  }
+  ended(paneId: string): void {
+    for (const [id, ticket] of this.tickets) if (ticket.pane.paneId === paneId) { ticket.request.password = ""; this.tickets.delete(id); }
   }
   close(): void { clearInterval(this.timer); for(const t of this.tickets.values()) t.request.password=""; this.tickets.clear(); }
 }

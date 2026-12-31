@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { bindScope, cameThroughProxy, decideAccess, directTailnetRequest, forwardingHeaders, isLoopbackAddress, isTailnetBind, isLoopbackBind, isLoopbackHost, lanExposed, observedIngress, type AccessInput } from "./access.ts";
+import { bindScope, cameThroughProxy, comesFromNear, decideAccess, directTailnetRequest, forwardingHeaders, isLoopbackAddress, isLoopbackBind, isLoopbackHost, isTailnetBind, lanExposed, observedIngress, type AccessInput } from "./access.ts";
 
 const device = { id: "d1", label: "Phone", role: "drive" as const };
 const base: AccessInput = { loopback: true, forwarded: false, funnel: false, tailscaleLogin: null, forwardedFor: "100.64.0.9", host: null, tokenMatched: false, device: null, owner: null, tagged: false, soleLogin: null, dnsName: null, tailnetIp: null, serveOnly: false, tokenConfigured: false, gated: false };
@@ -14,7 +14,6 @@ describe("decideAccess", () => {
     expect(decideAccess({
       ...base, relayPeer, device, tokenMatched: true, tokenConfigured: true,
       tailscaleLogin: "another@example.com", owner: "owner@example.com", gated: true,
-      portal: { proven: true, user: "owner", auth: "credential", role: "drive" },
     })).toEqual({ level: "full", via: "relay", role: "watch", device: relayPeer });
   });
   for (const forwardedFor of [null, "127.0.0.1", "203.0.113.50", "100.101.102.103, 100.64.0.9", "100.63.255.255", "100.128.0.0", "fd7a:115c:a1e1::1", "100.64.0.999", "::ffff:100.64.0.9"]) {
@@ -174,79 +173,27 @@ describe("decideAccess", () => {
     for (const name of ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded", "via"]) expect(proxy({ host: "127.0.0.1:7317", [name]: "x" })).toBe(true);
   });
 
+  it("knows whether somebody comes from a network of the person's own, by each address on the way", () => {
+    const comes = (peer: string | null, headers: Record<string, string> = {}) => comesFromNear(peer, new Headers(headers)), local = "127.0.0.1";
+    for (const peer of [local, "::1", "::ffff:192.168.0.10", "10.1.2.3", "172.31.0.1", "169.254.1.1", "100.100.1.2", "fd7a:115c:a1e0::1", "fd00::1", "fe80::1%en0", "::ffff:7f00:1", "::FFFF:6464:102"]) expect([peer, comes(peer), comes(local, { "x-forwarded-for": peer })]).toEqual([peer, true, true]);
+    for (const peer of ["203.0.113.9", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:203.0.113.9", "::ffff:cb00:7109", "2002:7f00:1::1", "", "unknown", "fd00::1]:443"]) expect([peer, comes(peer), comes(local, { "x-forwarded-for": peer })]).toEqual([peer, false, false]);
+    expect(comes(null)).toBe(false);
+    // as Tailscale's own proxy has it, and one of a network at home that has it from the internet
+    expect(comes(local, { "x-forwarded-for": "100.100.1.2", "x-forwarded-proto": "https", "tailscale-user-login": "me@example.com" })).toBe(true);
+    for (const headers of [{ "x-forwarded-for": "203.0.113.9, 192.168.0.2" }, { "x-forwarded-for": "192.168.0.9, 203.0.113.9" }, { "x-forwarded-for": "192.168.0.9", "x-real-ip": "203.0.113.9" }, { via: "1.1 somebody" }, { forwarded: "for=192.168.0.9" }, { forwarded: "for=203.0.113.9", "x-forwarded-for": "192.168.0.9" }]) expect([headers, comes("192.168.0.2", headers as Record<string, string>)]).toEqual([headers, false]);
+  });
+
+  it("reads each header by which a proxy says whom it serves, and takes one that says only that it is a proxy for nobody near", () => {
+    const comes = (headers: Record<string, string>) => comesFromNear("127.0.0.1", new Headers(headers));
+    for (const name of ["x-forwarded-for", "x-real-ip", "x-original-forwarded-for", "cf-connecting-ip", "true-client-ip", "x-client-ip", "fly-client-ip", "x-envoy-external-address"]) {
+      expect([name, comes({ [name]: "203.0.113.9" }), comes({ "x-forwarded-for": "192.168.0.9", [name]: "203.0.113.9" }), comes({ [name]: "192.168.0.9" })]).toEqual([name, false, false, true]);
+    }
+    for (const name of ["x-forwarded-port", "x-forwarded-server", "x-forwarded-scheme", "cdn-loop"]) expect([name, comes({ [name]: "443" }), comes({ [name]: "443", "x-forwarded-for": "192.168.0.9" })]).toEqual([name, false, true]);
+  });
+
   it("knows loopback addresses in every spelling", () => {
     for (const address of ["127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1"]) expect(isLoopbackAddress(address)).toBe(true);
     for (const address of ["192.168.0.10", "100.64.0.2", "::ffff:192.168.0.10", "fd7a::1"]) expect(isLoopbackAddress(address)).toBe(false);
-  });
-});
-
-describe("Portal's sign-in", () => {
-  const HOST = "herdr-test-0123.relay.example";
-  const WALLET = "0x52908400098527886E0F7030069857D2E4169EE7";
-  const through = (portal: Partial<NonNullable<AccessInput["portal"]>> = {}, over: Partial<AccessInput> = {}): Partial<AccessInput> => ({
-    tokenConfigured: true, forwarded: true, host: HOST, portal: { proven: true, user: "alice", auth: "credential", ...portal }, ...over,
-  });
-  const REFUSED = "refused:token_required";
-
-  // a visitor can type X-Portal-User wherever Portal is not the one carrying the request; only Portal has the proof
-  const cases: [string, Partial<AccessInput>, string][] = [
-    ["the identity of a request that carries the Portal's proof, like a device that may watch", through(), "portal"],
-    ["whatever Host, forwarding headers or Tailscale login come with it: the proof is the only condition", through({}, { host: "anything.example", forwardedFor: "100.64.0.9", tailscaleLogin: "me@example.com", owner: "me@example.com", funnel: true }), "portal"],
-    ["a request with no proof, from loopback, naming Portal's public host", through({ proven: false }), REFUSED],
-    ["a request with no proof, from off this machine", through({ proven: false }, { loopback: false }), REFUSED],
-    ["a request with no proof, through a proxy that sends the Host and the forwarding headers", through({ proven: false }, { forwardedFor: "203.0.113.9", host: HOST }), REFUSED],
-    ["a request with no proof, through a tagged tailscale serve", through({ proven: false }, { forwardedFor: "100.64.0.9", host: HOST, tagged: true }), REFUSED],
-    ["no Portal sign-in started: nothing has a proof to carry, so the headers mean nothing", { ...through(), portal: undefined }, REFUSED],
-    ["no user", through({ user: null }), REFUSED],
-    ["no method", through({ auth: null }), REFUSED],
-    ["an empty user", through({ user: "" }), REFUSED],
-    ["a user with a control character", through({ user: "alice\u0007" }), REFUSED],
-    ["a user with other than printable ASCII", through({ user: "김철수" }), REFUSED],
-    ["a user with spaces around it", through({ user: " alice " }), REFUSED],
-    ["a user of 261 characters", through({ user: "a".repeat(261) }), REFUSED],
-    ["a method Portal does not have", through({ auth: "saml" }), REFUSED],
-    ["a method in another case", through({ auth: "Credential" }), REFUSED],
-    ["a link name of 256 characters, spaces inside", through({ user: `${"a ".repeat(127)}ab` }), "portal"],
-    ["a wallet that is an address", through({ user: WALLET, auth: "siwe" }), "portal"],
-    ["a wallet that is not", through({ user: "alice", auth: "siwe" }), REFUSED],
-    ["an email for OIDC", through({ user: "me@example.com", auth: "oidc" }), "portal"],
-    ["an id for OIDC", through({ user: "sub:1234567890", auth: "oidc" }), "portal"],
-    ["a bare word for OIDC", through({ user: "alice", auth: "oidc" }), REFUSED],
-  ];
-  for (const [name, input, expected] of cases) it(`${expected === "portal" ? "accepts" : "ignores"} ${name}`, () => {
-    expect(via(input)).toBe(expected);
-  });
-
-  it("says who signed in and how, and defaults every Portal method to watch", () => {
-    for (const [user, method] of [["alice", "credential"], [WALLET, "siwe"], ["me@example.com", "oidc"]] as const) {
-      expect(decideAccess({ ...base, ...through({ user, auth: method }) })).toEqual({ level: "full", via: "portal", role: "watch", portal: { user, method } });
-    }
-  });
-
-  it("is believed after the token and a paired device, never before them", () => {
-    expect(decideAccess({ ...base, ...through(), tokenMatched: true })).toMatchObject({ via: "token", role: "drive" });
-    expect(decideAccess({ ...base, ...through(), device })).toMatchObject({ via: "device", role: "drive" });
-    expect(decideAccess({ ...base, ...through(), device: { ...device, role: "watch" } })).toMatchObject({ via: "device", role: "watch" });
-  });
-
-  it("uses a stored invitation role only with a proven Portal identity", () => {
-    expect(decideAccess({ ...base, ...through({ role: "watch" }) })).toMatchObject({ via: "portal", role: "watch" });
-    expect(decideAccess({ ...base, ...through({ role: "drive" }) })).toMatchObject({ via: "portal", role: "drive" });
-    expect(via(through({ role: "drive", proven: false }))).toBe(REFUSED);
-  });
-
-  it("changes nothing for a request that has no proof", () => {
-    const forged = { proven: false, user: "alice", auth: "credential" };
-    const requests: Partial<AccessInput>[] = [
-      {}, { forwarded: true, gated: true }, { loopback: false }, { loopback: false, gated: true }, { tokenConfigured: true }, { tokenConfigured: true, tokenMatched: true }, { tokenConfigured: true, device },
-      { forwarded: true, tailscaleLogin: "me@example.com", owner: "me@example.com" }, { forwarded: true, tailscaleLogin: "them@example.com", owner: "me@example.com", tokenConfigured: true },
-      { forwarded: true, funnel: true }, { forwarded: true, tagged: true, tailscaleLogin: "me@example.com" },
-      { forwarded: true, owner: "me@example.com", soleLogin: "me@example.com", serveOnly: true, ...node },
-    ];
-    for (const request of requests) {
-      expect(decideAccess({ ...base, ...request, portal: forged })).toEqual(decideAccess({ ...base, ...request }));
-      expect(decideAccess({ ...base, ...request, host: HOST, portal: forged })).toEqual(decideAccess({ ...base, ...request, host: HOST }));
-    }
   });
 });
 
@@ -284,19 +231,19 @@ describe("lanExposed", () => {
 
 describe("directTailnetRequest", () => {
   const plain = new Headers({ host: "100.127.163.32:7318" });
-  const direct = (over: Partial<{ tailnetBind: boolean; peer: string | null; headers: Headers }>) => directTailnetRequest({ tailnetBind: true, peer: "100.73.169.62", headers: plain, ...over });
+  const direct = (over: Partial<Parameters<typeof directTailnetRequest>[0]>) => directTailnetRequest({ tailnetBind: true, peer: "100.73.169.62", headers: plain, ...over });
   it("accepts a tailnet peer reaching a server bound to its tailnet address, though Host is not loopback", () => {
     expect(direct({})).toBe(true);
     expect(direct({ peer: "::ffff:100.73.169.62" })).toBe(true);
     expect(direct({ peer: "fd7a:115c:a1e0::9" })).toBe(true);
     expect(cameThroughProxy(plain)).toBe(true);
   });
-  it("regression: refuses a server not bound to the tailnet and non-tailnet peers", () => {
+  it("refuses a server not bound to the tailnet and non-tailnet peers", () => {
     expect(direct({ tailnetBind: false })).toBe(false);
     for (const peer of [null, "192.168.0.7", "203.0.113.5", "127.0.0.1", "100.128.0.1", "100.63.255.255"]) expect(direct({ peer })).toBe(false);
   });
-  it("regression: refuses a request any proxy header says was relayed for someone else", () => {
-    for (const name of ["x-forwarded-for", "x-forwarded-proto", "forwarded", "via", "x-real-ip", "tailscale-user-login"]) {
+  it("refuses a request any proxy header says was relayed for someone else", () => {
+    for (const name of ["x-forwarded-for", "x-forwarded-proto", "forwarded", "via", "x-real-ip", "tailscale-user-login", "tailscale-funnel-request", "cf-connecting-ip"]) {
       expect(direct({ headers: new Headers({ host: "100.127.163.32:7318", [name]: "100.73.169.62" }) })).toBe(false);
     }
   });
@@ -305,15 +252,14 @@ describe("directTailnetRequest", () => {
 describe("isTailnetBind", () => {
   it("takes a tailnet address literal, or a name that resolved only to tailnet addresses", () => {
     for (const hostname of ["100.127.163.32", "fd7a:115c:a1e0::5", "[fd7a:115c:a1e0::5]"]) expect(isTailnetBind(hostname)).toBe(true);
-    expect(isTailnetBind("pc.tail4826ad.ts.net", ["100.127.163.32"])).toBe(true);
-    expect(isTailnetBind("pc.tail4826ad.ts.net", ["100.127.163.32", "fd7a:115c:a1e0::5"])).toBe(true);
+    expect(isTailnetBind(NODE, ["100.127.163.32"])).toBe(true);
+    expect(isTailnetBind(NODE, ["100.127.163.32", "fd7a:115c:a1e0::5"])).toBe(true);
   });
-  it("regression: refuses wildcard, LAN, loopback and unresolved or mixed names", () => {
+  it("refuses wildcard, LAN, loopback and unresolved or mixed names", () => {
     for (const hostname of ["0.0.0.0", "::", "192.168.0.10", "127.0.0.1", "[::1]"]) expect(isTailnetBind(hostname)).toBe(false);
-    // a literal is never overridden by what a name lookup said
     expect(isTailnetBind("0.0.0.0", ["100.127.163.32"])).toBe(false);
-    expect(isTailnetBind("pc.tail4826ad.ts.net")).toBe(false);
-    expect(isTailnetBind("pc.tail4826ad.ts.net", [])).toBe(false);
+    expect(isTailnetBind(NODE)).toBe(false);
+    expect(isTailnetBind(NODE, [])).toBe(false);
     expect(isTailnetBind("pc.example.net", ["100.127.163.32", "192.168.0.10"])).toBe(false);
     expect(isTailnetBind("localhost", ["127.0.0.1"])).toBe(false);
   });

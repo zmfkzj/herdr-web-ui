@@ -7,6 +7,1846 @@ between releases do not reach them. Remote-PC runtime bundles are versioned sepa
 
 ## [Unreleased]
 
+## [0.5.19] - 2026-12-22
+
+### Added
+- The `ovis-workspace` skill explains how one agent coordinates several workers: a worktree and pull request per code
+  task, a brief and report file, watching them together, and cleanup. Read it with `ovis sdk guide worktrees`.
+  ([#7334](https://github.com/ovis-sh/ovis/pull/7334))
+- Off unless you turn it on: with Settings → Chat → **Open files** set to **In a split**, the folder
+  button at the top right opens the pane's files as a list beside its terminal or Chat, instead of over it. Folders open in
+  place, the filter finds a file in folders you have not opened, and the list can show documents
+  only, show hidden files and make a folder. Changed files have a dot. Changes has a button of its
+  own beside the folder button there.
+  ([#7372](https://github.com/ovis-sh/ovis/pull/7372))
+- Tell an agent to run its workers without you ("do it yourself", "don't ask me") and it answers their ordinary
+  prompts itself, one at a time, including a push or pull request you asked for, of a worker's own branch. Sign-ins,
+  secrets, payments, deploys, releases, merges, other publishing, deletions and raised permissions still come to you,
+  and only your own message can start such a run. Whether to trust a folder comes to you too, unless you also say
+  "trust the folders you create": then it answers for its own new worktrees, and never for a pull request, a fork or
+  another person's branch.
+  ([#7352](https://github.com/ovis-sh/ovis/pull/7352))
+- When the model picker directs you to the agent, open the same terminal from the picker. Ovis
+  leaves the command and its timing to you.
+  ([#7319](https://github.com/ovis-sh/ovis/pull/7319))
+- On phones, use Read a copy in herdr reading mode to search and select recent text without
+  scrolling other screens. On herdr-core, search and navigate each viewer’s own loaded history,
+  including matches beyond the first 1,024.
+  ([#7318](https://github.com/ovis-sh/ovis/pull/7318))
+- The SDK can wait for up to eight existing herdr-core jobs together with `jobs.waitAll`.
+  Reconnecting or ending a wait leaves the programs running.
+  ([#7320](https://github.com/ovis-sh/ovis/pull/7320))
+
+### Changed
+- Tapping a Mermaid chart in Chat opens it large enough to read, at the spot you tapped. On a phone it
+  used to open as small as it was in the reply. **Fit to screen** still shows all of it.
+  ([#7357](https://github.com/ovis-sh/ovis/pull/7357))
+- A picture of boxes up to 60 lines tall is shown whole in Chat instead of being cut at 20 lines.
+  ([#7357](https://github.com/ovis-sh/ovis/pull/7357))
+- A conversation that is still loading shows its shape instead of an empty screen, and one that
+  cannot be loaded says so in the middle, with Try again and Open Terminal beside each other.
+  ([#7376](https://github.com/ovis-sh/ovis/pull/7376))
+- Several delegated tasks above the message box take one line that counts what works and what
+  finished, and names the worker that needs you. Open it for a short scrolling list: each row carries
+  the worker's own name, opens its pane, and keeps Cancel in its menu.
+  ([#7340](https://github.com/ovis-sh/ovis/pull/7340))
+- With **Open files** set to **In a split**, every file you open joins as a tab. A file pressed in
+  the pane no longer takes the place of the last one. A panel holds eight tabs: one more takes out
+  the tab you looked at longest ago, never one with unsaved text.
+  ([#7372](https://github.com/ovis-sh/ovis/pull/7372))
+- Agents started by another agent or a script (`ovis sdk`, `ovis mcp`) use the permission you saved for them in
+  Settings → Permissions, so workers no longer ask again about what you already settled. A call that sets permissions
+  or tools itself is kept as written.
+  ([#7352](https://github.com/ovis-sh/ovis/pull/7352))
+- The `ovis-workspace` skill is shorter. An agent that coordinates workers opens, follows up, recovers and closes its own
+  tabs without asking, and puts what is left for you in one message.
+  ([#7352](https://github.com/ovis-sh/ovis/pull/7352))
+- `tasks.assign` can hand work to an agent in another workspace of the same PC, such as one worktree per worker.
+  ([#7335](https://github.com/ovis-sh/ovis/pull/7335))
+- An opened step in Chat is one card: the command or file at its head, what came back under a thin
+  line. The step no longer repeats its command, file and tool name around boxes inside boxes.
+  ([#7375](https://github.com/ovis-sh/ovis/pull/7375))
+- Search panes and actions is easier to read: each pane takes one line with its workspace beside the
+  name, only agents with something to tell show their state in words, filters for states no pane is in
+  stay away, and the first letter of the search is no longer cut.
+  ([#7374](https://github.com/ovis-sh/ovis/pull/7374))
+- The workspace and agent lists in the left sidebar now use a thin scrollbar that hides at rest and
+  appears on mouse hover, active drag, or keyboard focus inside the list, with a stable gutter so
+  rows never shift or narrow when a list overflows. Forced-colors and high-contrast modes keep an
+  always-visible scrollbar; macOS overlay scrollbars and phones are unchanged.
+  ([#7408](https://github.com/ovis-sh/ovis/pull/7408))
+- Anonymous active counts name Copilot, Kimi, Kiro, Muse, Gemini, Command Code and DeepSeek Harness panes instead of grouping them under
+  `other`.
+  ([#7381](https://github.com/ovis-sh/ovis/pull/7381))
+
+### Removed
+- Chat no longer reads Letta Code or Prime Agent, which few people use. Their terminals, names,
+  icons, status and alerts work as before, and Letta Code still starts from **New workspace**, **New
+  tab with agent…** and **New worktree**. Where Chat opens for such a pane, it says so and offers its
+  terminal.
+  ([#7393](https://github.com/ovis-sh/ovis/pull/7393))
+- Removed the optional background thread driver and its `agents.*` tools. Use `tasks.start` to open a visible terminal or `tasks.assign` to reuse a conversation. Existing native task reports remain available.
+  ([#7330](https://github.com/ovis-sh/ovis/pull/7330))
+
+### Fixed
+- Updating a source install no longer fails on a PC with Bun 1.4: Ovis installs, builds and runs there,
+  and only its development needs Bun 1.5. PCs still on 0.5.17 update too.
+  ([#7396](https://github.com/ovis-sh/ovis/pull/7396))
+- When a release does need a newer Bun than the PC has, the app now says so in one sentence, with the
+  command to run, before anything is downloaded. The update goes on once Bun is updated.
+  ([#7396](https://github.com/ovis-sh/ovis/pull/7396))
+- When an updated Ovis does not start because the PC's herdr-core is too old, the app now says so instead of
+  "The new bridge failed its startup health check", and the version before serves again.
+  ([#7402](https://github.com/ovis-sh/ovis/pull/7402))
+- An update that needs a newer herdr-core than the PC has now stops before it replaces the running Ovis, and
+  names the command to run. PCs still on 0.5.17 see it too.
+  ([#7402](https://github.com/ovis-sh/ovis/pull/7402))
+- A failed update no longer shows the PC's file paths, user name or other servers in the app. The app names the
+  step that failed and points to Ovis's console or log on the PC, which keeps the full text.
+  ([#7402](https://github.com/ovis-sh/ovis/pull/7402))
+- A screenshot or picture an agent shows in Chat as `![alt](B:\folder\shot.png)` or `![alt](B:/folder/shot.png)`
+  on a Windows PC now loads. Ovis read the drive letter as a web address scheme and refused the path, so Chat
+  showed only the alt text. Network shares and other files outside what the file viewer already allows are
+  still refused. (by @dudedagger42)
+  ([#7399](https://github.com/ovis-sh/ovis/pull/7399))
+- An agent's question you had already answered no longer brings its alert back when you answer two in quick succession.
+  ([#7386](https://github.com/ovis-sh/ovis/pull/7386))
+- A text box an agent drew with Korean, Japanese or Chinese in it closes in a straight line in Chat, also
+  when the agent miscounted the spaces. Copying it still gives the agent's own text.
+  ([#7357](https://github.com/ovis-sh/ovis/pull/7357))
+- A Mermaid chart that cannot be drawn now says so above its source.
+  ([#7357](https://github.com/ovis-sh/ovis/pull/7357))
+- A task for a new Codex tab that Ovis can never confirm no longer waits half an hour without a word. It says what is
+  missing: the `OVIS_CODEX_SHELL=1` setting, a supported Codex version, or a first message on Herdr.
+  ([#7365](https://github.com/ovis-sh/ovis/pull/7365))
+- Switching the model of a new Claude Code tab on herdr-core no longer reports a failure after the switch worked.
+  ([#7334](https://github.com/ovis-sh/ovis/pull/7334))
+- A model or effort change that the agent did not confirm in time or did not answer now answers `outcome_unknown` instead of
+  `model_change_failed`, so a script does not take it for a refusal. A slow pi can still answer `applied: false`.
+  ([#7334](https://github.com/ovis-sh/ovis/pull/7334))
+- `ovis sdk list` and `ovis sdk describe` accept `--url` like `ovis sdk call`.
+  ([#7334](https://github.com/ovis-sh/ovis/pull/7334))
+- A model change is typed only when the agent's box is still empty with no question open at that moment, and only into an
+  identified conversation. Claude Code's "model not changed" is reported as a refusal at once.
+  ([#7334](https://github.com/ovis-sh/ovis/pull/7334))
+- A delegated worker that is still working no longer reads "Ended · check its reply" because its
+  start could not be confirmed, or because it was only resting on its own background work, as long as
+  its pane holds the conversation Ovis saw the task go to. A task Ovis cannot match to its busy pane,
+  as after a reload, reads "Not confirmed" and stays listed. Other finished tasks leave the list
+  after the coordinator's next turn.
+  ([#7340](https://github.com/ovis-sh/ovis/pull/7340))
+- Using an item in an open file's More menu, or closing that menu with the phone's Back, leaves the
+  keyboard on the More button. It left the file, so Tab and Escape no longer started from there.
+  ([#7373](https://github.com/ovis-sh/ovis/pull/7373))
+- With **Open files** set to **In a split**, a file opened while the tab is zoomed on one pane shows
+  in a popup. It used to open out of sight.
+  ([#7372](https://github.com/ovis-sh/ovis/pull/7372))
+- Files lists the first 500 files of a longer folder by name. It used to pick any 500, in the order
+  the disk gave them.
+  ([#7372](https://github.com/ovis-sh/ovis/pull/7372))
+- With **Open files** set to **In a split**, a note you are writing on a change stays with it when its
+  pane moves to another workspace, or closes and the change moves beside another pane. There you can
+  still read and copy the note, but it is never sent to the other pane's agent.
+  ([#7372](https://github.com/ovis-sh/ovis/pull/7372))
+- CLI answers and errors now finish writing before Ovis exits, so long SDK and JSON responses are
+  complete through slow pipes and early-closed readers end quietly.
+  ([#7339](https://github.com/ovis-sh/ovis/pull/7339))
+- A task given to a new agent on Herdr 1 now waits until that agent is ready and then sends its prompt, instead of
+  ending as failed two or three seconds after the tab opened.
+  ([#7362](https://github.com/ovis-sh/ovis/pull/7362))
+- A first message that could not be queued from a Git URL or pull request stays in the new tab's
+  composer. Open the new terminal to check an unconfirmed start or resume without launching twice.
+  ([#7316](https://github.com/ovis-sh/ovis/pull/7316))
+- The words in a Mermaid chart can be read in every theme, dark and light: Gantt bars, Kanban titles, C4
+  relations, tree views, packets, event models, Cynefin, Venn, railroad and Wardley charts, pies and treemaps.
+  ([#7364](https://github.com/ovis-sh/ovis/pull/7364))
+- A Gantt chart in Chat no longer shrinks its words when the window is wider than the conversation.
+  ([#7364](https://github.com/ovis-sh/ovis/pull/7364))
+- A very tall Mermaid chart opened from Chat can be zoomed to its own size and past it.
+  ([#7364](https://github.com/ovis-sh/ovis/pull/7364))
+- A task whose new tab first asks for folder trust or a sign-in now tells its caller at once and sends itself
+  after you answer in that tab, instead of ending before its prompt was sent.
+  ([#7335](https://github.com/ovis-sh/ovis/pull/7335))
+- A worker that finishes without a report is now told apart from one still working and from a task whose delivery
+  is unknown. A Claude Code turn that rests on its own background work stays `working`.
+  ([#7335](https://github.com/ovis-sh/ovis/pull/7335))
+- After you sign in from Add a connection, the keyboard focus stays on the window's title instead of
+  sometimes jumping to the whole window a moment later.
+  ([#7353](https://github.com/ovis-sh/ovis/pull/7353))
+- Agents without a known state now appear separately from ready agents. On both runtimes a live
+  Codex or Claude question can trigger a waiting notification even before the agent reports it.
+  ([#7317](https://github.com/ovis-sh/ovis/pull/7317))
+- Moving to herdr-core now waits for a separate confirmation after installation, checks that the
+  conversation and terminal still match, and flags recovery attempts it could not verify.
+  ([#7315](https://github.com/ovis-sh/ovis/pull/7315))
+- Escape closes Settings when a row's description opened by itself under a mouse that did not move, as
+  after closing the command palette over it. The first Escape closed only the description.
+  ([#7395](https://github.com/ovis-sh/ovis/pull/7395))
+- With a device waiting for approval on the screen, Tab goes from its buttons back to the setup
+  guide. It stayed on the request, and the guide could not be reached with the keyboard.
+  ([#7370](https://github.com/ovis-sh/ovis/pull/7370))
+- On Windows, the chat's model menu switches Claude Code's model again instead of asking to pick it in the
+  terminal. (by @dudedagger42)
+  ([#7410](https://github.com/ovis-sh/ovis/pull/7410))
+- Adding a Windows PC over SSH from a Mac no longer sends one oversized command to check the PC
+  and read its bridges. If the bridge check fails, Ovis shows that error instead of a sometimes
+  garbled message about a missing `sh`. (by @junyeong-nero)
+  ([#7398](https://github.com/ovis-sh/ovis/pull/7398))
+- Codex receives delegated prompts containing paths and command examples as text in the selected
+  conversation. A targeted send to a busy Codex now explains when to try again.
+  ([#7332](https://github.com/ovis-sh/ovis/pull/7332))
+- Chat keeps Codex image paths in the terminal and uses the connected PC's rules for text paths.
+  ([#7332](https://github.com/ovis-sh/ovis/pull/7332))
+- Agy recognizes the empty editor's mode hint across color schemes. It can submit a folded first
+  prompt and reports a draft if someone types before the paste.
+  ([#7332](https://github.com/ovis-sh/ovis/pull/7332))
+- Claude Code on herdr-core can submit its first prompt when the launch command wraps above the
+  input box.
+  ([#7332](https://github.com/ovis-sh/ovis/pull/7332))
+
+### Maintenance
+- The usage report now groups prompt answers, alerts and observed changes by runtime. Optional
+  local diagnostic counts can help compare launches, sends and moves without uploading new data.
+  ([#7321](https://github.com/ovis-sh/ovis/pull/7321))
+
+## [0.5.18] - 2026-12-21
+
+### Added
+- An agent in an Ovis pane can hand a task to the agent in another open pane, then follow its state
+  (accepted, working, waiting for approval, done, failed), read the result, cancel it and take it
+  back (`sessions.delegate`, `sessions.delegations`, `sessions.cancel_delegation`, and the
+  ovis-workspace skill). The host pins the target's conversation and sends each task once per key,
+  with the asker's own access. A cancel never touches the target: a task not typed yet is stopped,
+  one already typed is released (its delegator stops waiting). Chat shows each task as a small card
+  on both panes, with a link to the other pane and Cancel. Ovis refuses a task back to its
+  delegator, and a delegated task restricts no other input to either pane. Codex, Claude Code and Pi
+  take tasks; any other pane, or one with no confirmed conversation, takes none: use its Terminal.
+  ([#7002](https://github.com/ovis-sh/ovis/pull/7002))
+- Ovis installs its agent skills (ovis-workspace and ovis-setup) where coding agents read them,
+  `~/.agents/skills` and, where Claude Code is set up, its skills folder, and keeps them current with
+  the running version on every start and after an update, each copy stamped with that version. A copy
+  you edited, linked or put there yourself is left as it is, and an older Ovis on the same PC leaves a
+  newer copy alone. Settings → Agents shows each skill's installed version beside this Ovis's, with
+  Install or Update and Remove, and `ovis skill status|install|remove` does the same in a terminal. A
+  removal holds for every Ovis on the PC until you install them again.
+  ([#6996](https://github.com/ovis-sh/ovis/pull/6996))
+- `sessions.list` exposes `displayStatus` alongside the original status so scripts can distinguish
+  background waits and failed turns.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- The composer's model pill now switches an Antigravity running in a terminal: Ovis types
+  Antigravity's own `/model` or `/effort` while it waits at an empty prompt, and shows the change
+  once Antigravity's status row names it. Like its own picker, Antigravity saves the pick as its
+  default for new sessions. On a Linux or macOS PC whose terminals run on herdr-core.
+  ([#6927](https://github.com/ovis-sh/ovis/pull/6927))
+- `/model` and `/effort` sent on their own in an Antigravity chat open the model pill's lists
+  there, in place of Antigravity's own panel in its terminal.
+  ([#6927](https://github.com/ovis-sh/ovis/pull/6927))
+- Antigravity usage shows the account's email, as the CLI's own `agy login --status` gives it (CLI
+  1.6.1 or later). (by @hump-back)
+  ([#7266](https://github.com/ovis-sh/ovis/pull/7266))
+- An agent in a pane can drive a page shown as a browser panel: open it, read its text and
+  elements, click, type, press keys, scroll and take screenshots, with `ovis sdk call browser.*`
+  or `client.browser.control()` in the SDK, and the ovis-workspace skill tells agents how. No one
+  is asked first. The page runs in the agent browser, a headless Chrome, Chromium, Edge or Brave
+  installed on this PC that Ovis runs with a profile of its own, never your browser's cookies or
+  sign-ins. That profile is kept in Ovis's state folder, so what an agent signs in to stays
+  signed in for its next control; an agent can ask for an empty profile instead, gone when its
+  control ends. On Linux that profile's cookies are locked with Chrome's own key, not your
+  desktop keyring, so a locked keyring cannot hold the agent's pages; the folder is readable by
+  your user alone. The browser runs only while an agent drives a page in it. The agent drives that
+  one page only. While the agent drives it, the panel shows its page and what it last did.
+  Clicking, scrolling or typing in the panel takes the page over at once: the agent's actions stop
+  until you press **Let the agent continue** or leave the page alone for 10 seconds. The control
+  ends with the agent's pane or with the panel.
+  The same holds for a PC another Ovis added through the relay or by its address: an agent there
+  drives its page in that PC's own agent browser, and the Ovis it was added to shows that panel
+  beside the agent's pane with its frames and control row, and passes your takeover on to that PC.
+  Closing it there lets its tab go of it on that PC, which closes the page once no tab holds it.
+  Its frames cross only while a window shows the panel.
+  ([#6969](https://github.com/ovis-sh/ovis/pull/6969))
+- An agent that drives a page can also connect Playwright to it (`chromium.connectOverCDP`), or
+  another tool that speaks the Chrome DevTools Protocol: `browser.control` answers a `cdp`
+  address on this PC's loopback, which takes the control's key in a header and which no other
+  device reaches, the relay included. The tool sees that one page alone, beside the panel's own
+  view of it: its cookie reads are refused and the cookies requests carry are left out of what
+  it hears (a script it runs in the page still sees what the page's own scripts see), it sends
+  no file, opens no other page and keeps the page's size, and while you hold the page its
+  clicks, keys, navigations and scripts are refused. The connection closes with the control.
+  ([#6969](https://github.com/ovis-sh/ovis/pull/6969))
+- An agent can open any web page in a browser panel, not only a localhost page: a site opens on
+  this PC and the panel shows the agent browser's view of it while the agent drives it, also for
+  a site that does not let itself be embedded. `browser.open` puts the page beside the agent's
+  pane, beside a new pane split off it (`"place":"split"`), in a new tab of its workspace
+  (`"place":"tab"`), or beside a pane or tab it names, and answers with the panel, tab and pane.
+  An agent's page stands in that pane's own panel whatever **Open files** is set to, and every
+  window shows it at once, without a reload. A panel of a site no agent drives says so, with a
+  link to open the site in a browser tab.
+  ([#6978](https://github.com/ovis-sh/ovis/pull/6978))
+- With **Open files** set to **In a split**, a localhost page that opens beside the pane now stands
+  in the tab of the pane it was opened from, as a tab of that pane's own panel next to its files
+  and changes, instead of taking the panel beside the whole pane column. It stays with its tab
+  while another tab is in front: coming back to one of the four tabs shown last finds the page as
+  it was left, and a file opened there no longer closes it. Closing its tab ends the page for the
+  pane's tab, as closing the page did. A page placed this way that is opened or closed in one
+  window shows or leaves in the other windows of the same browser at once. A window on another
+  device learns of it when it reconnects or reloads: a page closed elsewhere then leaves that
+  window too, and is not opened again from there.
+  ([#6974](https://github.com/ovis-sh/ovis/pull/6974))
+- A page a PC serves on its own localhost, such as a dev server, opened beside the pane is now the
+  browser panel of that pane's tab. The server keeps it: the same page shows again after a reload
+  or a dropped connection, and in another wide window in front of that tab. It leaves the window
+  when another tab comes in front and is back with its own tab. **About this page**, in the
+  page's header, says which PC serves it, that it is shown in this window with this browser's own
+  cookies and sign-ins, which tab holds it and what closing it ends. No browser is started for it.
+  One PC keeps up to 8 such pages.
+  ([#6945](https://github.com/ovis-sh/ovis/pull/6945))
+- With **Web links** set to open beside the pane, a `localhost` link in a pane of a PC connected
+  over SSH opens as that PC's page, through a port Ovis forwards to it, in a window on the PC that
+  runs Ovis. The port closes once no page is shown through it any more. In a window anywhere else,
+  and through the relay, the panel says why the page is not shown.
+  ([#6945](https://github.com/ovis-sh/ovis/pull/6945))
+- SDK: `client.browser` lists, opens, shows and closes a PC's browser panels (`list`, `open`,
+  `get`, `display`, `close`). A page of another computer, a closed panel, a profile that is not
+  shared and a PC that cannot show pages are each refused with a code of their own.
+  ([#6945](https://github.com/ovis-sh/ovis/pull/6945))
+- Chat shows current recaps from Codex, Claude Code, Qwen Code, Muse Code, Oh My Pi, and Grok Build
+  above the message box while they are visible in Terminal. Codex recaps also show a next step when
+  Codex provides one.
+  ([#7231](https://github.com/ovis-sh/ovis/pull/7231))
+- In Settings → Chat, choose **Commands & updates** under **Collapse work** to fold messages
+  the agent marks as progress with the commands they describe. Expand the row to read them again.
+  ([#7233](https://github.com/ovis-sh/ovis/pull/7233))
+- If Chat pastes a message into Claude Code but holds back Enter, use **Send it** or **Take it back**
+  while the full message is still visible. For a folded paste, check Terminal.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- In a Codex pane on Ovis's own Codex server (`OVIS_CODEX_APP_SERVER=1`), Chat finishes `$skill`,
+  `/review`, `/rename <name>`, `/goal`, `/status`, `/usage`, `/mcp` and `/skills` without the
+  terminal: each goes to Codex as its own request, and what Codex answered shows under the message.
+  A command Codex does not take that way is typed as before.
+  ([#6915](https://github.com/ovis-sh/ovis/pull/6915))
+- A queued Codex question takes an answer of several lines from Chat: Shift+Enter or a paste keeps
+  a line break, Enter alone sends, and Ovis presses Enter only after Codex's field shows every line
+  as written. An answer Codex's field cannot show as written (a line wider than the field, a line
+  ending in spaces, a later line that reads like one of the options, or a control character) is
+  refused before anything is typed, with a note to change it or answer in the terminal.
+  ([#7254](https://github.com/ovis-sh/ovis/pull/7254))
+- When the connection drops before the PC answers a message, Chat asks the PC what became of it as soon
+  as it reconnects, and clears the draft if the PC took it instead of leaving it to be sent again. A retry
+  of the same message is not sent twice while it waits in the queue or its turn still runs.
+  ([#6916](https://github.com/ovis-sh/ovis/pull/6916))
+- For a Codex on its own server, the PC records which turn a message started and how that turn ended.
+  When it cannot confirm an outcome, it says so instead of guessing.
+  ([#6916](https://github.com/ovis-sh/ovis/pull/6916))
+- In an empty message box, → now takes the agent's suggested prompt, as Tab does and as → does in
+  Claude Code's terminal. With text in the box or a modifier held, → still moves the caret. (by @bonecool999)
+  ([#7027](https://github.com/ovis-sh/ovis/pull/7027))
+- The macOS desktop app now integrates its window controls into the top header bar (dropping the
+  inset in full screen), remembers window size, position and maximized state across restarts, and
+  shows waiting-agent counts on the Dock/app badge and tray menu.
+  ([#7025](https://github.com/ovis-sh/ovis/pull/7025))
+- Settings → Chat → Open files has a third choice, **In a split**: a text or code file opens as
+  a panel inside the pane's own tab, beside the pane, instead of over the app or beside the whole
+  pane column. A file opened from the chat or the terminal takes the place of the last one opened
+  that way; a file opened from Files, and a change opened from its Changes list, get a tab of their
+  own in the same panel. Drag the divider to give the panel more or less room. This browser keeps
+  the panel for its pane across a reload or a reconnect, and closing it ends nothing: the pane's
+  terminal and its agent keep running. A file that was moved or deleted, or that the PC may no
+  longer read, says so in its tab, with Try again. On a phone or a narrow window, and for pictures,
+  PDFs and folders, a file still opens in a popup.
+  ([#6920](https://github.com/ovis-sh/ovis/pull/6920))
+- The SDK accepts an explicit FAP backend for background tasks, and the CLI and MCP expose
+  `tasks.background` and `tasks.interrupt`.
+  ([#7100](https://github.com/ovis-sh/ovis/pull/7100))
+- Check or install the optional public FAP host from a checkout. The workspace skill includes parallel review examples for Claude Code, Codex and Antigravity.
+  ([#7100](https://github.com/ovis-sh/ovis/pull/7100))
+- Added an opt-in local host view-broker route for live worker browser and shared-window previews
+  (off unless the host is given a private view socket; the FAP web panel surface was removed in
+  [#7310](https://github.com/ovis-sh/ovis/pull/7310)).
+  ([#7127](https://github.com/ovis-sh/ovis/pull/7127))
+- Settings → Terminal → Ghostty config imports the Ghostty config on the PC, with its `config-file`
+  includes and its theme: the terminal font and size, scrollback, and the colors as an imported
+  theme. It lists what it applied and every key it skipped, with why.
+  ([#7005](https://github.com/ovis-sh/ovis/pull/7005))
+- Settings has a GitHub page with a Show pull requests switch, shared by every device. Turning it
+  off hides the sidebar's PR badges, the header's Pull requests button and the Pull request tab in
+  Files, and Ovis stops asking each PC's gh for pull requests.
+  ([#7052](https://github.com/ovis-sh/ovis/pull/7052))
+- Settings → GitHub lists each connected PC with the GitHub account its gh is signed in to, or
+  says that gh is missing or signed in to no account. **Sign in** opens a terminal tab on that PC
+  that runs `gh auth login`, where you finish GitHub's own sign-in. Ovis keeps no GitHub token.
+  ([#7076](https://github.com/ovis-sh/ovis/pull/7076))
+- Key-bar Paste and double-tap paste in Direct typing mode now upload clipboard images and paste
+  their quoted paths, matching the input line.
+  ([#7251](https://github.com/ovis-sh/ovis/pull/7251))
+- Blocked OSC 52 copies from a pane now offer a one-tap Copy banner so mobile browsers can complete
+  the copy inside a user gesture.
+  ([#7251](https://github.com/ovis-sh/ovis/pull/7251))
+- Copying a terminal selection briefly pulses the copied cell boxes as visual confirmation.
+  ([#7251](https://github.com/ovis-sh/ovis/pull/7251))
+- Single Korean 2-set jamo typed under sticky Ctrl or Alt modifiers on a phone keyboard now send
+  their corresponding QWERTY chords (such as `Ctrl+C` from the 2-set C-key jamo).
+  ([#7251](https://github.com/ovis-sh/ovis/pull/7251))
+- Start a long command in its own herdr-core terminal and reconnect by job ID with the SDK or `jobs.*` tools. Short waits leave the process running. The host keeps its final output tail and exit status after a successful read.
+  ([#7073](https://github.com/ovis-sh/ovis/pull/7073))
+- Open a native worker on a selected PC with `sessions.spawn`. The prompt goes through the caller's authenticated session connection after the target PC verifies the new conversation.
+  ([#7073](https://github.com/ovis-sh/ovis/pull/7073))
+- Read worker reports from local Chat cards, include small files in a report and retrieve a published file with `tasks.artifact`. The CLI includes six offline guides under `ovis sdk guide`.
+  ([#7073](https://github.com/ovis-sh/ovis/pull/7073))
+- Agents can find their own pane with `sessions.self`, start a visible worker with `tasks.start`, wait for a report, and recover recent reports and artifact paths after reconnecting. A host restart leaves unfinished tasks marked unknown.
+  ([#7065](https://github.com/ovis-sh/ovis/pull/7065))
+- The SDK can delegate to a verified Antigravity conversation. Ovis installs its skills in the Antigravity skills folder when the configuration exists.
+  ([#7065](https://github.com/ovis-sh/ovis/pull/7065))
+- `machines.exec` runs a short program on a selected herdr-core PC. MCP clients must name the tool explicitly.
+  ([#7065](https://github.com/ovis-sh/ovis/pull/7065))
+- An agent skill, `skills/ovis-workspace/SKILL.md`: a coding agent running in an Ovis terminal finds its
+  own pane, lists the workspaces, tabs and panes that are open, opens a tab (with a shell or an agent)
+  and splits a pane through `ovis sdk call`. It closes only what it opened, and leaves the tabs you
+  opened and your other PCs alone unless you say otherwise.
+  ([#6913](https://github.com/ovis-sh/ovis/pull/6913))
+- Settings → PCs & devices → More settings → Relay data shows what each PC sent and received through
+  the Ovis relay: since Ovis started there, today, and over the last 7 days. Each PC counts its own
+  relay traffic and keeps it for seven days; a direct connection on the same Wi-Fi or over Tailscale
+  is not counted, and a PC that passed nothing through the relay is not listed.
+  ([#7001](https://github.com/ovis-sh/ovis/pull/7001))
+- Each PC now keeps a log of what other devices, other PCs and MCP or SDK clients do on it: new terminals, tabs
+  and splits, typing and sends to agents, approvals, file reads and writes, browser control and agent link calls,
+  with who, the target and the outcome. It never holds the text typed or sent, file contents or tokens. It stays
+  on the PC, readable by you alone, and is rotated to stay under 3 MiB. `ovis audit` shows where it is and its
+  last lines (`--tail <n>`), and Settings → PCs & devices → Devices and access shows its path.
+  ([#6997](https://github.com/ovis-sh/ovis/pull/6997))
+- After a reboot or a restart of herdr or herdr-core, Ovis lists the agents the restart stopped with
+  Restore all, Choose… and a Restore over each such pane. Each agent starts again, new, in its own
+  pane and folder, and Earlier sessions… beside it reopens the conversation you pick. Nothing starts
+  until you press Restore.
+  ([#6999](https://github.com/ovis-sh/ovis/pull/6999))
+- Use `tasks.assign` to give a tracked task to a selected idle agent in the same workspace. The existing tab keeps its conversation and permissions. Ovis identifies Antigravity's folder trust prompt when it prevents a new task from starting.
+  ([#7083](https://github.com/ovis-sh/ovis/pull/7083))
+- `sessions.list()` now gives SDK clients a send target for verified Claude Code conversations
+  and Pi branches. A switch the host sees invalidates the previous target, even after a return
+  to the same conversation.
+  ([#6906](https://github.com/ovis-sh/ovis/pull/6906))
+- A tab's menu has **Pin tab**: a pinned tab stays first in its row and draws its icon and status
+  alone, on every browser and phone of the server. Its name stays its tooltip and its
+  screen-reader name, it moves only among the pinned tabs, it stays pinned when it moves to
+  another workspace, and closing it asks first.
+  ([#7003](https://github.com/ovis-sh/ovis/pull/7003))
+- A tab's menu and the command palette have **Close other tabs** and **Close tabs to the right**.
+  They ask first, with how many tabs close and how many of them hold an agent, close only the
+  tabs that were there when the menu opened, and leave pinned tabs and tabs holding a locked
+  agent open.
+  ([#7003](https://github.com/ovis-sh/ovis/pull/7003))
+- Shared `UiFrame`, `UiBadge`, `UiMeter`, `UiSegmentedControl`, and `UiKbd` primitives built on
+  Base UI and Ovis's native theme tokens, along with 22-palette-safe `--surface-well` and
+  `--surface-frame-panel` tokens for clean two-tier card depth across all dark and light themes.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Subscription usage now defaults to an All PCs view that merges plan limits across connected PCs,
+  deduplicates shared accounts using the newest reading, and tags remote-only accounts with their
+  origin PC.
+  ([#7128](https://github.com/ovis-sh/ovis/pull/7128))
+- The subscription usage popover includes a compact PC source switcher, a quick Used/Remaining
+  toggle, and collapsible per-model limits, while the composer also shows plan usage on remote
+  panes matching the active usage source.
+  ([#7128](https://github.com/ovis-sh/ovis/pull/7128))
+- Settings → Usage → Read usage from lets any PC display another connected PC's subscription plan
+  limits instead of its own, keeping usage meters consistent across devices including providers
+  without cross-PC account IDs (such as Antigravity) and hub accounts. Falls back to this PC's own
+  usage while the chosen PC is offline, has plan limits turned off, or runs an older Ovis, and
+  switches back automatically once it reconnects.
+  ([#7036](https://github.com/ovis-sh/ovis/pull/7036))
+- Use `createWorkerPlan` in the SDK to coordinate background agents on selected PCs. Give each step an ordered list of allowed methods, wait for successful prerequisites and choose which summaries to share. The live handoff runner also supports one caller and worker at a time.
+  ([#7106](https://github.com/ovis-sh/ovis/pull/7106))
+
+### Changed
+- On a PC’s web page, expand another PC in the sidebar to use it with your signed-in browser’s permissions. Ovis closes unused connections two minutes after you fold them.
+  ([#7054](https://github.com/ovis-sh/ovis/pull/7054))
+- Settings → Chat → **Web links** now says that the page is one the pane's own PC serves, that it
+  is kept for its pane's tab until you close it, and that the port Ovis forwards for a page of a
+  PC connected over SSH closes once no tab keeps a page on it.
+  ([#6974](https://github.com/ovis-sh/ovis/pull/6974))
+- Chat draws a picture an agent made of box-drawing or block characters in a plain code block on
+  the terminal's grid: box lines join, Hangul and other wide letters take their two cells so the
+  columns line up, and a bar chart's █ bars are drawn as bars. A copy still gives the characters
+  the agent wrote, and file paths in a tree still open.
+  ([#7050](https://github.com/ovis-sh/ovis/pull/7050))
+- Mermaid diagrams in Chat take the app's theme: its surfaces, borders, text and font for the
+  shapes, and its accent and syntax colors for pie slices, chart series and git branches, in place
+  of Mermaid's own lilac and grey themes. On a phone a flowchart drawn left to right is drawn top
+  down, so its words stay readable.
+  ([#7051](https://github.com/ovis-sh/ovis/pull/7051))
+- Chat shows Codex progress updates between groups of commands. You can fold the commands and still read the updates.
+  ([#7038](https://github.com/ovis-sh/ovis/pull/7038))
+- `@ovis/sdk` session events can now carry `task-receipt` frames. Code that switches over every session
+  frame type needs a branch for it; the SDK does not ask for receipts by itself.
+  ([#6916](https://github.com/ovis-sh/ovis/pull/6916))
+- Desktop installers drop the unused standalone `bun` binary (~100 MB uncompressed) already embedded
+  in `ovis-server`, keeping `BUN_LICENSE`.
+  ([#7185](https://github.com/ovis-sh/ovis/pull/7185))
+- Desktop cold launches cache `installCore` verification via a size/mtime/inode stamp instead of
+  re-hashing bundled binaries on every start, replace synchronous preload `sendSync` IPC with
+  `additionalArguments`, and enable `Canvas2DReclaimUnusedResources` on macOS.
+  ([#7185](https://github.com/ovis-sh/ovis/pull/7185))
+- `install.sh` configures Linux user services with `CPUWeight=10000` / `IOWeight=10000` and sets
+  `ProcessType=Interactive` on the macOS server LaunchAgent.
+  ([#7185](https://github.com/ovis-sh/ovis/pull/7185))
+- When the desktop app cannot start, it now says why in one plain sentence (port in use, herdr-core
+  missing or not starting, data folder not writable, disk full, another Ovis already running, files
+  missing after an update, server crash) with one button that fixes or follows up on it: Try again,
+  Use the other Ovis, Reinstall herdr-core, Open logs, Download Ovis or Report the problem. A busy
+  port is fixed by Try again, which starts on another port; quitting the program that holds it is
+  offered beside it and asked about first. The raw error stays behind Details and in the log. The
+  whole start screen is in the app's language and follows the system's light theme.
+  ([#6998](https://github.com/ovis-sh/ovis/pull/6998))
+- New public FAP host installations require Bun 1.5.0 and include fixes for closing links, saving sessions and handing a listener to the next turn. Existing installations stay in place.
+  ([#7108](https://github.com/ovis-sh/ovis/pull/7108))
+- The optional public FAP installer now includes interactive terminals for Antigravity, Claude Code and Codex. Select this method to review prompts in Terminal and open a verified worker pane from its thread.
+  ([#7103](https://github.com/ovis-sh/ovis/pull/7103))
+- New workspaces, tabs and worktrees offer the same model list as **Settings → Models**.
+  You can still enter a model ID by hand. Picking a model limits the effort choices to the
+  levels it reports and the agent can launch with.
+  ([#7198](https://github.com/ovis-sh/ovis/pull/7198))
+- The same model picker now opens in Chat, Settings and new sessions. Search by name,
+  provider or ID, filter by provider and star favorites for each PC and agent. The picker
+  shows full IDs when names match and keeps reasoning levels beside the list on wide screens.
+  ([#7198](https://github.com/ovis-sh/ovis/pull/7198))
+- Reasoning levels keep the agent's original spelling, such as `high` and `xhigh`, in every language.
+  ([#7198](https://github.com/ovis-sh/ovis/pull/7198))
+- Gemini models and the Google filter use the Antigravity icon. Gemini CLI keeps its own icon in the agent list.
+  ([#7198](https://github.com/ovis-sh/ovis/pull/7198))
+- Ovis now requires herdr-core 0.1.23 or newer for local and remote terminals on that runtime.
+  If a previous core is still running, Ovis leaves it and its terminals alone. Update herdr-core
+  and restart it when you can interrupt the work there, then reconnect.
+  ([#7165](https://github.com/ovis-sh/ovis/pull/7165))
+- Ovis now requires herdr 0.9.3 or newer for the herdr plugin and SSH connections to herdr.
+  If you use an older version, update herdr and restart it before connecting. PCs running
+  herdr-core can keep using it.
+  ([#7154](https://github.com/ovis-sh/ovis/pull/7154))
+- When you connect a hub, you can show plan usage in the same step or connect only. A connected
+  hub also offers to turn on usage without entering its key again.
+  ([#7219](https://github.com/ovis-sh/ovis/pull/7219))
+- Mobile and narrow-screen terminals now default to a 13 px font size, 1.0× line height, and 8 px
+  horizontal padding while desktop keeps 14 px and 1.1×, unless you choose a custom size or line
+  height in Settings or by pinching.
+  ([#7261](https://github.com/ovis-sh/ovis/pull/7261))
+- Splitting or closing a pane now moves the neighboring panes smoothly into place. With reduced
+  motion on, the layout changes immediately.
+  ([#7309](https://github.com/ovis-sh/ovis/pull/7309))
+- Cloudflare (`relay.ovis.sh`) and Bun (`relay-ap.ovis.sh` / self-hosted) relays now share the same
+  `RELAY_PASS` policy. The hosted app uses `https://app.ovis.sh`. PCs that automatically select a
+  regional relay keep a global connection open for v0.5.17 clients and switch to it if the region
+  stays unreachable.
+  ([#7140](https://github.com/ovis-sh/ovis/pull/7140))
+- Unified multi-PC relay connections across browsers, mobile apps, and the Electron desktop app to
+  connect client-direct over `RelayTransport` / `OtherPcs`, and streamlined CLI onboarding to
+  `ovis login` and `ovis pair [--relay]`.
+  ([#7140](https://github.com/ovis-sh/ovis/pull/7140))
+- `sessions.list()` now says why a pane has no send target. A local Codex pane on Windows, whose
+  conversation Ovis cannot confirm there, has a `targetRefusal` with the code
+  `platform_unsupported` beside `target: null`.
+  ([#6976](https://github.com/ovis-sh/ovis/pull/6976))
+- The Ovis workspace skill explains how to keep Antigravity's launch permissions across repeated assignments. The live handoff check can now verify that callers use the selected Antigravity tab.
+  ([#7116](https://github.com/ovis-sh/ovis/pull/7116))
+- Terminals now use 14 px text and 1.1× line spacing by default. Adjust the spacing in Settings
+  under Appearance. Hangul uses the same Pretendard font as Chat.
+  ([#7183](https://github.com/ovis-sh/ovis/pull/7183))
+- Terminal search floats above the grid so opening it keeps the running program at the same size.
+  Terminal colours, cursor shapes and box drawing are easier to see in dark and light themes.
+  ([#7183](https://github.com/ovis-sh/ovis/pull/7183))
+- The terminal displays large batches of inline Kitty and iTerm2 images faster, so text after
+  the images appears sooner.
+  ([#7256](https://github.com/ovis-sh/ovis/pull/7256))
+- Desktop terminal panes have a one-pixel gap and a single focus border. Text sits closer to the
+  sides, and the space left after fitting whole rows is shared above and below the grid.
+  ([#7218](https://github.com/ovis-sh/ovis/pull/7218))
+- Desktop terminal panes now use the same 8 px vertical padding as their horizontal padding,
+  fitting more rows while keeping any remaining space balanced above and below the grid.
+  ([#7234](https://github.com/ovis-sh/ovis/pull/7234))
+- Reduce Ghostty WASM multi-pane linear memory growth by ~35% across tab churn using an exact-size coalescing whole-page heap (`wasm_page_heap`), cap Kitty image/placement metadata at 4,096 entries on WASM, and pre-reserve single-chunk direct Kitty payloads.
+  ([#7265](https://github.com/ovis-sh/ovis/pull/7265))
+- Pre-warm unseen wide CJK/Hangul glyphs during browser idle slices with a 32-bit ASCII fast-skip scanner so initial scrollback reveals avoid font-fallback layout stalls.
+  ([#7265](https://github.com/ovis-sh/ovis/pull/7265))
+- Trim trailing spaces/tabs and trailing blank lines from copied terminal selections while preserving leading indentation and internal blank lines.
+  ([#7265](https://github.com/ovis-sh/ovis/pull/7265))
+- Extend DECSET 2026 synchronized output holds with an RTT-aware quiet window as redraw chunks arrive over slow links, capped at 20 seconds so abandoned blocks still paint.
+  ([#7265](https://github.com/ovis-sh/ovis/pull/7265))
+- Client `pty-ack` frames and host `hc` `FRAME_CREDIT` updates are coalesced by byte threshold and
+  quiet timer, reducing upstream flow-control messages under heavy output.
+  ([#7186](https://github.com/ovis-sh/ovis/pull/7186))
+- Encrypted relay records, `outboundWireByteLength`, and uncompressed `pty-data` serialization avoid
+  redundant buffer copies and double `JSON.stringify` passes.
+  ([#7186](https://github.com/ovis-sh/ovis/pull/7186))
+- Default E2EE session resume grace window is raised from 60 s to 300 s, host relay wake handling
+  probes open control sockets for 3 s before redialing, and Bun WebSocket servers explicitly pin
+  `perMessageDeflate: false`.
+  ([#7186](https://github.com/ovis-sh/ovis/pull/7186))
+- Refined the app shell header, split dividers, tabs, and status bar by removing resting shadows
+  and borders from utility icon buttons, unifying status badges, and restoring crisp resting split
+  seams without dimming inactive panes.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Upgraded the subscription usage popover, Settings → Usage, Composer usage indicators, and PC load
+  meters with scaled typography, grooved tracks, unified warning thresholds, middle-truncated
+  account emails, aligned reset columns, and a live freshness footer.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Reduced border soup and nested frames across chat work blocks, prompt approval cards, delegation
+  cards, composer trays, terminal banners, sidebar sections, pull request dialogs, PC/device lists,
+  settings pages, command palette, onboarding flows, file viewers, diffs, and markdown.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Unified passive and urgent notice banners onto neutral, notice-tint warning, and danger tiers
+  while keeping device-paired notices strictly neutral in words.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Elevated Ovis's surface depth, borders, and tactile feedback across every built-in theme: Base UI
+  controls, dialogs, menus, popovers, tooltips, tabs, and the chat composer now share layered
+  shadows, top-edge specular highlights, recessed input tracks, and subtle press feedback.
+  ([#6942](https://github.com/ovis-sh/ovis/pull/6942))
+- Refined the Command Palette with a leading search icon, elevated spotlight framing, and crisper
+  keycaps; softened sidebar tree connectors, added split-divider hover feedback, and sharpened
+  chat code blocks, diff/command cards, and prompt approval cards.
+  ([#6942](https://github.com/ovis-sh/ovis/pull/6942))
+- Consolidated client usage polling into a single shared store routed by global server ID,
+  eliminating duplicate polling loops, stale source flashes on PC switch, and repeated multi-account
+  provider headers across the sidebar chips, usage popover, and Settings → Usage.
+  ([#7128](https://github.com/ovis-sh/ovis/pull/7128))
+- Initial web bundle size is reduced by lazy-loading dialogs, `UpdateControls` Markdown, and
+  terminal voice/side-question surfaces, and by fixing terminal WASM and post-load monospace font
+  preloading on default-terminal launches.
+  ([#7187](https://github.com/ovis-sh/ovis/pull/7187))
+- Source and diff viewing switches `@pierre/diffs` inside `DiffWorkerPool` to the WASM `highlights`
+  engine and `@pierre/patches` diff library.
+  ([#7187](https://github.com/ovis-sh/ovis/pull/7187))
+- Hot sidebar, tab, and pane components migrate to narrow `useSettingsSelector` subscriptions,
+  replace scroll/MutationObserver/ResizeObserver edge checks with `IntersectionObserver` sentinels,
+  batch `StatusMark` animation phase sync, and pause background intervals while hidden.
+  ([#7187](https://github.com/ovis-sh/ovis/pull/7187))
+- WebGL2 terminal panes short-circuit GPU encoding and buffer uploads while hidden or covered by
+  Chat, defer mirror DOM text sync into a page-wide 8 ms/rAF budget with `clip-path: inset(50%)`,
+  and cache `measureLetterSpacing()` across resizes.
+  ([#7184](https://github.com/ovis-sh/ovis/pull/7184))
+- WebGL2 `GlyphAtlas` starts at 4 MiB height and grows dynamically on demand with a high-water-mark
+  scratch canvas, recovers WebGL2 after >1 s context loss, and shrinks the backdrop buffer while
+  hidden or idle.
+  ([#7184](https://github.com/ovis-sh/ovis/pull/7184))
+- A 904 B Powerline font subset loads ahead of the 1.2 MB Nerd Font.
+  ([#7184](https://github.com/ovis-sh/ovis/pull/7184))
+
+### Removed
+- Removed typed pairing codes (`/v1/pair`), codeless numeric-comparison pairing (`pair-sas`),
+  regional app mirroring (`app-ap.ovis.sh`), Bun-only monthly byte metering (`4430` /
+  `?channel=control`), Electron host-proxied window tunnels (`windowPcTunnels` / `desktopPcs`),
+  host-stored relay PC proxies, signed `suite_record` / downgrade history, and pre-0.5.17 relay
+  compatibility shims.
+  ([#7140](https://github.com/ovis-sh/ovis/pull/7140))
+- Removed the FAP panel surface from the web UI.
+  ([#7310](https://github.com/ovis-sh/ovis/pull/7310))
+
+### Fixed
+- When two state folders belong to the same PC, Ovis now checks both folders' device numbers
+  before merging them. If either folder's counter is missing or out of date, Ovis preserves the
+  device records so you can restore the account state.
+  ([#7150](https://github.com/ovis-sh/ovis/pull/7150))
+- An agent that pauses between steps no longer flips between Working and Ready in the Agents list,
+  or jumps to another place in it: its row stays Working, where it stood, for 15 seconds after the
+  pause begins. Done, Needs you and a failed turn still show at once.
+  ([#6994](https://github.com/ovis-sh/ovis/pull/6994))
+- Agent status stays in sync across panes, tabs, workspaces and remote PC lists. Switching
+  conversations clears the previous turn's state, and a late refresh cannot bring back a closed pane.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- A failure reported by an agent no longer clears other panes' read markers. The composer announces
+  failed and unknown states to screen readers.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- A new question or an unrecognized status keeps queued input on hold until the agent is ready.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- Chat checks OpenCode's live input box for a draft even when the visible terminal has scrolled
+  or the rest of the screen is changing.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- Moving a tracked pane no longer produces a false exit. An error hidden by a question can
+  alert once the question closes, provided the turn has not been replaced.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- A remote PC's newly failed turn now follows its error alert settings. Opening a roster
+  that already contains a failure stays silent.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- The sidebar drops the previous conversation's working indicator and elapsed time on a
+  switch. A new question no longer inherits the previous question's wording during a refresh.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- A delayed FAP result no longer ends a newer turn. Blocking requests show **Needs you**.
+  ([#7192](https://github.com/ovis-sh/ovis/pull/7192))
+- Ovis can finish sending a first task to Antigravity CLI 1.6 when it hides the shortcuts hint after a paste. Ovis checks the pasted text and the original terminal before pressing Enter.
+  ([#7111](https://github.com/ovis-sh/ovis/pull/7111))
+- Chat sends to Antigravity (agy) on Linux. Its package starts `agy` as a process named `antigravity`, which Ovis
+  recognized only on macOS, so every send said "the pane's terminal or agent session changed" and Chat showed no
+  conversation.
+  ([#7084](https://github.com/ovis-sh/ovis/pull/7084))
+- On macOS, Chat no longer blocks messages to Antigravity when the process has an unnamed
+  network policy descriptor.
+  ([#7098](https://github.com/ovis-sh/ovis/pull/7098))
+- Agy Chat no longer jumps back to the day a scheduled task was created, hiding every turn since:
+  Agy writes that task's original record again when the schedule fires, and a record repeated byte
+  for byte now replaces nothing. (by @rxho)
+  ([#6931](https://github.com/ovis-sh/ovis/pull/6931))
+- Send now to a working Antigravity CLI no longer leaves a "Not confirmed as sent now" copy under
+  the message once Antigravity CLI records it after its running tool finishes, as it does with
+  `"queuedMessages": "send-immediately"`.
+  ([#7297](https://github.com/ovis-sh/ovis/pull/7297))
+- On Android, Direct typing sends the first letter once when the keyboard reports it as both a
+  key press and part of a word.
+  ([#6900](https://github.com/ovis-sh/ovis/pull/6900))
+- A PC running NixOS can be reached over SSH again: its bridge no longer refuses to start with a
+  wrong "home folder can be changed by other accounts" error. When a PC lacks a command Ovis needs
+  to check its folders, Ovis now names that command instead.
+  ([#7284](https://github.com/ovis-sh/ovis/pull/7284))
+- A terminal write waiting on a revoked typing lease now re-checks active fences before proceeding,
+  so it can no longer slip past a fence installed while the revocation was in flight.
+  ([#7119](https://github.com/ovis-sh/ovis/pull/7119))
+- On phones, a sheet stays open when the browser cancels a downward swipe.
+  ([#6901](https://github.com/ovis-sh/ovis/pull/6901))
+- When Chat shows terminal history, a rejected read no longer makes later lines on the same PC
+  wrap at the terminal's width.
+  ([#7171](https://github.com/ovis-sh/ovis/pull/7171))
+- Chat keeps the newer reply visible when a delayed piece of an earlier reply arrives.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- Chat no longer shows "Couldn't load the conversation" with advice to restart Ovis the moment the PC answers that it
+  could not read a conversation consistently and asks to try again (503 `conversation_read_pending`, any agent). It
+  waits as it does for a slow read, keeping the turns shown, reads again soon (a second apart, and once more as 2
+  seconds pass if pushes stop), and shows a generic "try again in a moment" only after three such answers in a row over
+  at least 2 seconds.
+  ([#6921](https://github.com/ovis-sh/ovis/pull/6921))
+- Chat now recognizes Claude Code's wrapped input and trailing spaces even as its spinner updates.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- Chat keeps an existing OpenCode draft separate from a new message.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- Chat now offers a "Show the question" card when a waiting Claude Code question or approval is
+  scrolled out of view in the terminal, so the user can jump back to the dialog from Chat.
+  ([#7093](https://github.com/ovis-sh/ovis/pull/7093))
+- Chat now offers Claude Code's suggested prompt in a session that has a name: Claude writes the
+  name into the line above its input box, and Ovis only read the suggestion under a plain line.
+  ([#7094](https://github.com/ovis-sh/ovis/pull/7094))
+- A message sent to a new Claude Code session is no longer refused because the input box
+  "already holds" `Try "…"`: Claude Code 2.1.350 draws its tip and suggestions in a grey color
+  instead of dim.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- Claude usage requests refused with HTTP 403 for an unexpired sign-in now report a read failure
+  instead of marking the sign-in as expired, cap retry waiting at the token's expiry, and keep
+  offering the status-line fallback.
+  ([#7152](https://github.com/ovis-sh/ovis/pull/7152))
+- Chat no longer holds back Enter on a long Claude Code message in Korean, Chinese or Japanese when
+  a wide character wraps one column before Claude's right margin.
+  ([#7087](https://github.com/ovis-sh/ovis/pull/7087))
+- `ovis sdk` and `ovis mcp` in a terminal of the desktop app now reach that app, on whatever port it
+  picked, instead of port 7317; elsewhere they ask the address `ovis status` reports. `OVIS_URL`
+  and `--url` still win.
+  ([#6924](https://github.com/ovis-sh/ovis/pull/6924))
+- `ovis sdk` and `ovis mcp` without `--url` or `OVIS_URL` now send `OVIS_TOKEN` or
+  `OVIS_DEVICE_TOKEN` to the port they found only after it answers as an Ovis, straight to it and
+  never through a proxy. Another program found on that port (a shell's `PORT=3000`) is sent no
+  token: the request fails with `host_unverified` (an `agents.*` call with `device_unavailable`).
+  `ovis mcp` still starts while Ovis is down.
+  ([#6954](https://github.com/ovis-sh/ovis/pull/6954))
+- After a `/review` in a Codex pane on Ovis's own Codex server, Chat can still send to that pane and
+  answer its approvals. The review made Chat lose track of the pane's conversation.
+  ([#6915](https://github.com/ovis-sh/ovis/pull/6915))
+- You can switch to Chat without a Codex thread ID. When Ovis cannot identify the
+  saved conversation, Chat shows recent questions and replies from the terminal.
+  It switches back to the saved history automatically when Ovis finds it.
+  ([#6941](https://github.com/ovis-sh/ovis/pull/6941))
+- On Linux and macOS, the first local Codex launch or resume through Ovis adds
+  `thread-id` to the built-in status line. This also shows the ID outside Ovis.
+  You can remove it with `/statusline` or skip setup with `OVIS_CODEX_THREAD_ID=0`.
+  ([#6941](https://github.com/ovis-sh/ovis/pull/6941))
+- Chat keeps showing the Codex conversation while you type or open keyboard shortcuts when the
+  status line still shows the full thread ID after the model and reasoning effort. (by @LimePencil)
+  ([#6935](https://github.com/ovis-sh/ovis/pull/6935))
+- Chat keeps showing a Codex conversation read from its status line while Codex writes to it,
+  instead of dropping the page on every read until Codex pauses. A conversation file that was
+  replaced, cut or rewritten, or a pane that switched threads meanwhile, is still not shown.
+  ([#7253](https://github.com/ovis-sh/ovis/pull/7253))
+- On Linux, Chat keeps showing a named Codex conversation when the shared daemon releases its
+  database lock while idle and the status line still shows the full thread ID.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- Chat shows all lines of a wrapped Codex question. When Codex splits a question into pages,
+  Chat offers choices only if it can match the page and choices to the full question on the
+  pane's own Codex server. Other paged questions stay in Terminal.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- Answering a Codex queued question from Chat no longer fails with "The question on screen changed" just
+  because Codex is still working: the clocks Codex redraws as it goes (its status row and the queue's age)
+  and the bookkeeping it appends to its rollout no longer count as a change. A new or answered question
+  (any of them), another conversation, a rollout written over, an edited answer or a moved cursor still
+  refuse the answer.
+  ([#7092](https://github.com/ovis-sh/ovis/pull/7092))
+- When an answer to a Codex queued question is refused after Ovis already typed its text into Codex, Chat
+  now says the answer could not be confirmed as sent, and the pane shows a notice above the message box
+  that a draft may be left in Codex's input, until you dismiss it. A refusal before anything was typed keeps
+  the usual "the question changed" message. Nothing is cleared, sent again or pressed for you.
+  ([#7090](https://github.com/ovis-sh/ovis/pull/7090))
+- The answer field of a queued Codex question keeps its first line level with the Send button.
+  ([#7254](https://github.com/ovis-sh/ovis/pull/7254))
+- An answer to a queued Codex question is no longer refused as "the question changed" when Codex
+  writes its own progress into the conversation while Ovis checks the question; a reply or a new
+  question arriving meanwhile still stops it.
+  ([#7252](https://github.com/ovis-sh/ovis/pull/7252))
+- A `/review` that Codex refuses now shows as not sent, with Codex's reason, instead of asking you
+  to check the terminal as if its answer were lost.
+  ([#6971](https://github.com/ovis-sh/ovis/pull/6971))
+- Codex's queued questions show their choices in Chat when Codex draws rules around its composer,
+  instead of a card with only Enter and Esc.
+  ([#6922](https://github.com/ovis-sh/ovis/pull/6922))
+- An answer typed on a Codex question card is sent once Codex shows all of it, so a slow redraw no
+  longer refuses it or turns its Enter into a line break.
+  ([#6922](https://github.com/ovis-sh/ovis/pull/6922))
+- Chat holds a message if the running Codex session changes or withdraws its recovery report
+  while the message waits to be sent. You can still type directly in Terminal.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- With `OVIS_CODEX_APP_SERVER=1`, Chat can again send messages and answer approvals on Codex 0.178.0 and 0.179.0. When Codex asks to retry a command outside the sandbox, Chat shows a separate approval.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- On Linux, Chat can show the active Codex conversation when several terminals share a daemon,
+  including after a named conversation goes idle. (by @LimePencil)
+  ([#6933](https://github.com/ovis-sh/ovis/pull/6933))
+- A Codex started while its account is low on a limit shows its empty chat again, not "Ovis can't confirm which
+  conversation Codex has open": the warning Codex adds under its header ("Heads up, you have less than 25% of your
+  weekly limit left") and the limit notice above its composer no longer count as something said. Only those notices,
+  whole, as Codex words them (any limit, share and reset time, wrapped at any width, also right on a boxed composer's
+  rule); any other warning still does. The same notices are now recognized above a finished answer in every form Codex
+  draws them.
+  ([#6932](https://github.com/ovis-sh/ovis/pull/6932))
+- A Codex screen that shows a /status card alone, its conversation scrolled away above it, is no longer taken for a new
+  session's start screen and given an empty chat. (by @Yoonwoo-Ha)
+  ([#6932](https://github.com/ovis-sh/ovis/pull/6932))
+- Codex 0.177.4's folder trust prompt now appears as a permission card when its footer also shows the Ctrl+C quit shortcut.
+  ([#7085](https://github.com/ovis-sh/ovis/pull/7085))
+- Chat keeps following a Codex conversation by its `thread-id` status item while a `/goal` runs, is
+  paused or has just been achieved. (by @Noobear)
+  ([#6936](https://github.com/ovis-sh/ovis/pull/6936))
+- Mouse wheels and trackpads now scroll the fullscreen Codex transcript smoothly between rows.
+  The prompt stays in place and the terminal respects reduced motion.
+  ([#7205](https://github.com/ovis-sh/ovis/pull/7205))
+- On Windows, Chat finds the conversation of each Codex pane when several run in one folder,
+  including a Codex installed with npm. Panes that share Codex's app-server daemon need `thread-id`
+  enabled in Codex's `/statusline`, which Chat now reads on Windows too. (by @Noobear)
+  ([#6937](https://github.com/ovis-sh/ovis/pull/6937))
+- While Codex writes a progress note in Chat, "Working…" stays below the words still arriving instead of
+  standing above them and then jumping below once Codex records them. A finished answer, a turn waiting on
+  you and other agents' turns are drawn as before.
+  ([#7091](https://github.com/ovis-sh/ovis/pull/7091))
+- Holding Enter to pick a skill or slash command in Chat no longer sends it when the key repeats.
+  ([#7241](https://github.com/ovis-sh/ovis/pull/7241))
+- Chat keeps the next word intact and lets you send it when the previous message is confirmed
+  while your keyboard is still composing.
+  ([#7270](https://github.com/ovis-sh/ovis/pull/7270))
+- Picking a skill while the keyboard is still composing its name no longer leaves Chat asking you to
+  finish the word when you tap Send.
+  ([#7243](https://github.com/ovis-sh/ovis/pull/7243))
+- Inline code in Editorial chat replies is easier to read with the Tokyo Night Day theme.
+  ([#7201](https://github.com/ovis-sh/ovis/pull/7201))
+- Switching PCs or sessions clears the previous model controls. A late reply can no longer
+  change the model shown for the next session.
+  ([#7198](https://github.com/ovis-sh/ovis/pull/7198))
+- Terminal rendering no longer corrupts memory or traps in `ghostty-vt.wasm` when a cursor move
+  carries an active OSC 8 hyperlink across a full page.
+  ([#7178](https://github.com/ovis-sh/ovis/pull/7178))
+- Native terminal control on Windows now works with herdr 0.9.3 and newer, including preview builds
+  and upcoming releases instead of only 0.9.3 and 0.9.5.
+  ([#7178](https://github.com/ovis-sh/ovis/pull/7178))
+- Ovis TUI now updates its light or dark theme when the outer terminal's colour scheme changes at
+  runtime, and keeps the last known grid size across transient zero-sized resize events.
+  ([#7178](https://github.com/ovis-sh/ovis/pull/7178))
+- Remote Windows PCs running herdr-core 0.1.23 or newer can now detect foreground programs and
+  start agents, and blocked child status records show as blocked even before a root status report.
+  ([#7178](https://github.com/ovis-sh/ovis/pull/7178))
+- Unreachable herdr-core network members (`blocked`, `inbound_only`, or pre-connect `net:` keys) no
+  longer appear as failed PCs in the sidebar or fail state folder creation on Windows.
+  ([#7178](https://github.com/ovis-sh/ovis/pull/7178))
+- Remote POSIX SSH scripts now run intact through Windows OpenSSH into WSL and under `tcsh` login
+  shells, Copilot question cards recognize wrapped footers on narrow panes, OpenCode reads
+  `OPENCODE_CONFIG_DIR/cli.json` before `XDG_CONFIG_HOME`, Hermes matches newer installer
+  launchers, and herdr's generic OSC 7501 `"agent"` label no longer hides detected agent names.
+  ([#7178](https://github.com/ovis-sh/ovis/pull/7178))
+- Let Chat send to the installed Hermes launcher and compare the same visible input in plain text
+  and ANSI when checking for a terminal draft.
+  ([#7268](https://github.com/ovis-sh/ovis/pull/7268))
+- Hermes Chat shows a pending reply while a sent message becomes a recorded turn.
+  ([#7269](https://github.com/ovis-sh/ovis/pull/7269))
+- On Linux, a local Codex session appears in the agent list and its launch succeeds while Codex is still waiting for folder trust, even when herdr-core has not reported its foreground process or status.
+  ([#7085](https://github.com/ovis-sh/ovis/pull/7085))
+- Chat and Markdown Preview now link full web addresses with Korean text or emoji in their paths.
+  Surrounding brackets and common Korean particles stay outside the link.
+  ([#6934](https://github.com/ovis-sh/ovis/pull/6934))
+- Touch-selection drags no longer stall when streaming terminal output detaches the row node that
+  received `touchstart`.
+  ([#7251](https://github.com/ovis-sh/ovis/pull/7251))
+- Mobile terminals now default to 13px text (matching the previous release), legacy 13px/14px defaults migrate cleanly (including against stale older tabs), and explicit font choices propagate across already-open tabs.
+  ([#7276](https://github.com/ovis-sh/ovis/pull/7276))
+- Touch swipes and flings in fullscreen Codex terminals now target the transcript band derived from the live screen below Codex's top bar and pinned prompt header and above its composer, instead of hardcoding row 2.
+  ([#7276](https://github.com/ovis-sh/ovis/pull/7276))
+- Terminals using the native SDK no longer wait 100 ms between small updates, so typing and
+  agent progress stay responsive even when many updates arrive together.
+  ([#7202](https://github.com/ovis-sh/ovis/pull/7202))
+- On Windows, Chat sends a message to an idle OmO pane again instead of refusing it with "The pane
+  now runs Pi".
+  ([#7286](https://github.com/ovis-sh/ovis/pull/7286))
+- When Chat cannot identify an OpenCode session, explain how to check its TUI integration.
+  ([#7244](https://github.com/ovis-sh/ovis/pull/7244))
+- Chat no longer uses a Pi questionnaire from the end of the session file when an older bridge
+  cannot identify the selected branch. A reply added while Chat prepares a queued send no longer
+  makes the send look like it went to a different branch.
+  ([#6907](https://github.com/ovis-sh/ovis/pull/6907))
+- A Chat message to a Pi that runs without the web UI's pi extension (not installed, or Pi started
+  before it was) no longer gets only "Pi's session could not be confirmed": the note now says the
+  extension does not answer for that Pi, and to install it and restart Pi.
+  ([#7275](https://github.com/ovis-sh/ovis/pull/7275))
+- The first Chat message to a Pi that has only just started is no longer refused with "Pi's session could not be confirmed". Pi's extension now says when its session is new and empty, and Ovis sends to that one session (bound to that Pi process); a new session, a resumed one, a restart or an unreadable state is still refused.
+  ([#7088](https://github.com/ovis-sh/ovis/pull/7088))
+- A Chat message sent to Pi while it is working now queues on Windows and WSL too. Ovis pressed Alt+Enter, which Pi uses for follow-ups only elsewhere (it uses Ctrl+Q there), so the text sat unsent in Pi's input box. Ovis now uses the key Pi binds, including one set in Pi's `keybindings.json`.
+  ([#7089](https://github.com/ovis-sh/ovis/pull/7089))
+- When Chat refuses a message to a Pi whose session Ovis cannot confirm yet, the refusal is now named in the host log (`pi-session-unpinned`) instead of showing as "untagged".
+  ([#7088](https://github.com/ovis-sh/ovis/pull/7088))
+- A message for Pi is held instead of typed when herdr stops reporting Pi's session while the
+  message is on its way, even if the Ovis extension still names the same branch. A saved copy sent
+  again from the held list goes only to the Pi session and branch it was held for.
+  ([#6952](https://github.com/ovis-sh/ovis/pull/6952))
+- **Add to this PC** now works when the other PC's only eligible device signed in through the
+  account. The sidebar names the host and shows connection errors below the other PC's name.
+  ([#7048](https://github.com/ovis-sh/ovis/pull/7048))
+- Relay connections retry after a stalled control socket. A dropped connection, a timeout or a
+  busy pairing queue no longer counts as a declined request.
+  ([#7048](https://github.com/ovis-sh/ovis/pull/7048))
+- Over the relay, a pane you open or leave while the connection is coming back is attached or let
+  go on the PC once it is back. The terminal no longer stays on "Waiting for terminal input…" until
+  you switch tabs, and Chat no longer warns `not_attached` for that pane.
+  ([#7282](https://github.com/ovis-sh/ovis/pull/7282))
+- When two copies of the same PC keep replacing each other's relay connection, they space out
+  retries. A normal network interruption still gets a fast retry after a successful connection.
+  ([#7213](https://github.com/ovis-sh/ovis/pull/7213))
+- Switching apps or browser tabs for less than 15 seconds keeps healthy relay connections to
+  the other PCs open in the sidebar.
+  ([#7213](https://github.com/ovis-sh/ovis/pull/7213))
+- The connection map now shows which PCs you opened from the sidebar on this device, the route
+  to each PC and the latest measured round trip. The host counts incoming connections separately.
+  ([#7217](https://github.com/ovis-sh/ovis/pull/7217))
+- An iPhone home-screen app brought back from the background no longer stays squeezed into the
+  top of the screen at the keyboard's height with no keyboard on screen.
+  ([#7086](https://github.com/ovis-sh/ovis/pull/7086))
+- An update installed from Settings → Updates is no longer dropped when Ovis is slow to start, as on
+  a busy PC while herdr restores many panes: that start runs the version installed before any update,
+  and the next start tries the update again. On macOS and Linux, stopping Ovis while it starts no
+  longer drops the update either.
+  ([#7273](https://github.com/ovis-sh/ovis/pull/7273))
+- The server log now says which check refused a Chat send ("Not sent: the pane's terminal or agent
+  session changed" and the other refusals): one `submit.refused` line with the code, the check's name,
+  the agent and the delivery, never the message.
+  ([#7024](https://github.com/ovis-sh/ovis/pull/7024))
+- In Chat, a long `/btw` side-question answer can be scrolled to its end inside its card after Show
+  more. It was cut off above the follow-up box, and the wheel did nothing.
+  ([#7277](https://github.com/ovis-sh/ovis/pull/7277))
+- Account PCs keep their place and fold state when a connection retries. Browsers signed in with a device code can now request approval and open a PC in the same tab. Use the key beside a view-only PC to request access for this browser.
+  ([#7069](https://github.com/ovis-sh/ovis/pull/7069))
+- On a tablet or another wide touch screen, each button of the collapsed sidebar's icon rail takes
+  a tap over 44 px both ways, in either density. They took 34 px (32 px in Compact), 4 px apart.
+  ([#6911](https://github.com/ovis-sh/ovis/pull/6911))
+- A working pane stays visible in the workspace row when a sibling finishes.
+  ([#7242](https://github.com/ovis-sh/ovis/pull/7242))
+- Ovis now refreshes its own installed agent skills when their contents change within the same app version. Edited skills and copies from a newer release stay in place.
+  ([#7105](https://github.com/ovis-sh/ovis/pull/7105))
+- Terminals on a PC connected over SSH use the account's own umask when Ovis started herdr there,
+  instead of 077, which made every new file and folder readable by the owner alone. A herdr started
+  before this update keeps 077 until it restarts.
+  ([#7271](https://github.com/ovis-sh/ovis/pull/7271))
+- Renaming a tab in its tab row now saves when a phone keyboard submits the name with its own action key, or sends
+  Enter in a form some keyboards use, instead of closing the field unsaved. The keyboard is asked for Done, nothing is
+  saved while an input method is still composing, and Enter, Escape and leaving the field work as before.
+  (by @Yoonwoo-Ha)
+  ([#7272](https://github.com/ovis-sh/ovis/pull/7272))
+- If the connection drops as you resume an idle terminal, Ovis keeps your typing in order for
+  review. Swipes while disconnected no longer scroll the terminal when it reconnects.
+  ([#6930](https://github.com/ovis-sh/ovis/pull/6930))
+- Dropping a file on an ended terminal no longer starts an upload when its last output arrives.
+  ([#6930](https://github.com/ovis-sh/ovis/pull/6930))
+- The terminal view no longer jumps to the top while a program redraws its screen: with a soft
+  keyboard open, or a pane another device shares, Antigravity's redraws moved the view away from
+  the input row, so what you typed or selected was out of sight. The view now follows the cursor
+  once the redraw settles, and a program that never shows its cursor is followed after a short wait.
+  ([#7096](https://github.com/ovis-sh/ovis/pull/7096))
+- Korean text in the terminal leaves less space between characters. Hangul stays centered in two
+  columns while you type and after the text appears in the terminal.
+  ([#7222](https://github.com/ovis-sh/ovis/pull/7222))
+- In the terminal, a Korean syllable no longer changes look when it is committed (on Space or the
+  next syllable): it is drawn in the terminal's own text and colours while it is composed, instead
+  of white on a black box.
+  ([#7037](https://github.com/ovis-sh/ovis/pull/7037))
+- Terminal progress updates stay smooth on high refresh rate displays. If a program leaves a
+  synchronized update open, the terminal shows its output after a second (or up to the 20-second
+  cap on slow links while redraw chunks continue arriving).
+  ([#7200](https://github.com/ovis-sh/ovis/pull/7200))
+- Korean text appears faster when opening a terminal. In WebGL2, the text available to screen
+  readers in other splits keeps updating during continuous output.
+  ([#7200](https://github.com/ovis-sh/ovis/pull/7200))
+- Fixed dark-mode segmented thumb inversion on four palettes, light-mode settings card surface
+  collapse, invisible `ProgressBar` tracks on matching panel backgrounds, and double-border rings
+  on floating overlays that paired `border` with `--shadow-pop`.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Fixed mobile touch targets shrinking below 44px on account management, usage popover controls,
+  terminal selection actions, and alert close buttons.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Fixed undefined Tailwind classes in delegation cards, raw palette colors in PR badges, amber
+  accent usage on primary submit buttons and active browser control indicators, unstyled Settings →
+  About icons, `CodexHistoryDialog` header alignment, active-vs-removed usage account contrast,
+  and non-compositor SVG spin and `left` progress animations.
+  ([#7188](https://github.com/ovis-sh/ovis/pull/7188))
+- Plan limits list a Claude Code or Codex account whose `~/.claude-*` or `~/.codex-*` config folder
+  is your own link to a folder of yours, such as a second account's folder that links back to
+  `~/.claude`. Such an account was left out.
+  ([#7097](https://github.com/ovis-sh/ovis/pull/7097))
+- `useRosterPane` no longer resubscribes on every render, hidden cached panes stop watching roster
+  ticks, and `RosterActivity` ignores volatile title/progress updates from background panes.
+  ([#7187](https://github.com/ovis-sh/ovis/pull/7187))
+- `<html translate="no">` prevents browser auto-translation from mutating React terminal text nodes.
+  ([#7187](https://github.com/ovis-sh/ovis/pull/7187))
+- On the GPU (WebGL2) terminal renderer, text is as sharp and as heavy as with page text (DOM): Hangul
+  and other wide characters, Nerd Font icons and Powerline separators are drawn at the size they are
+  shown instead of stretched blocky, and on macOS dark text on a light theme is no longer bolder and
+  smudged.
+  ([#7032](https://github.com/ovis-sh/ovis/pull/7032))
+- On the GPU (WebGL2) terminal renderer, italic letters are no longer cut at their cell's edge: the
+  ascender of an italic d leans over the next cell as it does with page text (DOM), so it no longer
+  reads as an a.
+  ([#7032](https://github.com/ovis-sh/ovis/pull/7032))
+- WebGL2 terminals keep the browser's subpixel text smoothing on supported displays. Text also
+  stays sharp at fractional display scales such as 125%.
+  ([#7206](https://github.com/ovis-sh/ovis/pull/7206))
+
+### Maintenance
+- The compiled server and the desktop app run on Bun 1.5.0 (including the 1.4.5 TLS, HTTP and DNS
+  security fixes, lower idle server CPU usage, and faster asset and response compression). A Windows
+  install from source installs or upgrades Bun to 1.5.0 when Bun is missing or older than 1.5.0.
+  ([#7071](https://github.com/ovis-sh/ovis/pull/7071), [#7104](https://github.com/ovis-sh/ovis/pull/7104))
+- Upgraded the toolchain to Bun 1.5.0 (`bun lint`, `bun check`, `Bun.Archive`) and TypeScript 7.1.2,
+  and added formal TLA-ts verification (`formal/*.tla.ts`, `bun run verify:tla --fast`) to Fast
+  checks.
+  ([#7119](https://github.com/ovis-sh/ovis/pull/7119))
+- The chat timeline's list library moves to @legendapp/list 3.9.4, with Ovis's scroll patch carried
+  over unchanged: chat still sticks to the bottom, keeps the reading position as new rows arrive,
+  and loads history as before.
+  ([#6953](https://github.com/ovis-sh/ovis/pull/6953))
+
+## [0.5.17] - 2026-12-16
+
+### Added
+- Previous agent and Next agent shortcuts step through the agents in the Agents list's order
+  (working and waiting agents, plus resting ones when shown), across workspaces and PCs. They have
+  no default key: pick one in Settings → Shortcuts (by @najy97).
+  ([#6840](https://github.com/ovis-sh/ovis/pull/6840))
+- On Linux and macOS, use **View Codex history by ID** in Chat to read a loaded local
+  conversation without switching your terminal. Find its ID in Codex's `/status` session tab.
+  ([#6805](https://github.com/ovis-sh/ovis/pull/6805))
+- The Ovis host can follow Codex conversations started in a new local Bash or zsh terminal
+  on herdr-core. Enable this with `OVIS_CODEX_SHELL=1` on the host.
+  ([#6573](https://github.com/ovis-sh/ovis/pull/6573))
+- On Linux and macOS, enable `thread-id` in Codex's `/statusline` to help Chat follow a local
+  conversation when panes look alike or a long reply scrolls the question away. For a shorter
+  marker, register the optional `ovis mcp --codex-statusline` provider.
+  ([#6870](https://github.com/ovis-sh/ovis/pull/6870))
+- The connection map in Settings → PCs & devices shows what each of your account's PCs has of
+  its own: its SSH and address PCs and the browsers paired with it by code hang off it as small
+  nodes, the same from whichever PC you look. More than three fold into "+N"; the ones that are on
+  keep their places first, and none is drawn over another mark or name. A device of your account
+  has a green dot while a PC that is on has it connected, and a browser paired by code that is also
+  one of your account's devices is drawn once, as that device. The map's top line counts the green
+  dots it draws.
+  ([#5732](https://github.com/ovis-sh/ovis/pull/5732))
+- The desktop app brings the work of herdr's TUI running on the same PC into the app, once: its window
+  suggests it a single time, and Settings → Runtime offers "Bring in…" on the herdr TUI row. The same
+  plan, wait and rollback as the move to herdr-core rebuild herdr's workspaces, tabs, splits and shells
+  on the app's own herdr-core, with no runtime switch. Agents reopen on their conversations once you
+  close them in herdr; herdr itself keeps running as it is. Not on Windows.
+  ([#6459](https://github.com/ovis-sh/ovis/pull/6459))
+- Paired watch devices can now connect to `/ws/fap` in server-enforced read-only mode, limited to
+  workspace-scoped `thread_list`, `thread_read`, `harnesses`, and `subscribe`, while refusing
+  mutating operations, `all_scope` expansion, and open or Portal visitors.
+  ([#6453](https://github.com/ovis-sh/ovis/pull/6453))
+- `GET /api/session` now serves a passive roster projection for `?passive=1` and watch-role
+  callers without entering the pending-input delivery path.
+  ([#6453](https://github.com/ovis-sh/ovis/pull/6453))
+- Chat View now shows Gemini CLI conversations, including thinking summaries and tool output.
+  Type `/` to find commands and skills from your project, your account, or installed extensions.
+  (by @adhamlucas)
+  ([#6786](https://github.com/ovis-sh/ovis/pull/6786))
+- A PC that serves Ovis on herdr, where the move to herdr-core is offered, suggests it once: one line
+  says herdr-core uses several times less CPU and keys respond faster, with Move… and Not now.
+  Move… shows what moves, what stays behind and what switching back in Settings does before the
+  move starts. Any answer is kept on the PC, so its other devices do not ask again, and a PC where a
+  move was ever tried is not asked; Settings → Runtime keeps the move.
+  ([#6391](https://github.com/ovis-sh/ovis/pull/6391))
+- Use `sessions.*` in `ovis sdk` and `ovis mcp` to read a running agent's chat, send messages,
+  list commands and skills, change models and resume earlier sessions on this PC or a connected PC.
+  The same operations are available in `@ovis/sdk/core` without FAP. Existing `agents.*` tools
+  continue to control FAP threads.
+  ([#6544](https://github.com/ovis-sh/ovis/pull/6544))
+- The SDK, CLI and MCP can read and answer a live agent's prompt, pin a send to the selected
+  conversation and pass the displayed choices back with a model or effort change. SDK clients
+  can also watch one pane for conversation, prompt and status changes.
+  ([#6564](https://github.com/ovis-sh/ovis/pull/6564))
+- Added `@ovis/sdk` (`packages/sdk`, plus the Bun-only `@ovis/sdk/local` subpath) providing a typed,
+  browser- and Bun-compatible client over Ovis host HTTP/WebSocket APIs, local `/ws/fap` agent links
+  with abortable handshakes and read-only mode negotiation, passive `/api/session/passive` roster
+  reads, and declarative surface dispatch.
+  ([#6481](https://github.com/ovis-sh/ovis/pull/6481))
+- Added `ovis sdk` (`list`, `describe`, `call`) and `ovis mcp` (stdio and loopback-only HTTP with
+  Bearer auth and Origin checks) commands in `apps/cli`, backed by `OVIS_SDK_SURFACE` with
+  fail-closed `--read-only` filtering, monotonic option parsing, origin-bound credentials and
+  bounded input.
+  ([#6481](https://github.com/ovis-sh/ovis/pull/6481))
+- Wired `apps/web/src/lib/fap/` to `@ovis/sdk` for local `/ws/fap` link creation and cancellable
+  support probing.
+  ([#6481](https://github.com/ovis-sh/ovis/pull/6481))
+- You can paste a full pairing link on the Ovis relay tab in Connect a PC. The local confirmation
+  page on Linux now refreshes the list of pending requests automatically.
+  ([#6611](https://github.com/ovis-sh/ovis/pull/6611))
+- **Move everything** can reopen an idle Antigravity (Agy) conversation on herdr-core. It waits for
+  background tasks and leaves drafts and unverified conversations for you to handle. (by @Yoonwoo-Ha)
+  ([#6772](https://github.com/ovis-sh/ovis/pull/6772))
+- **Move everything** can reopen an idle OmO on its own session, even when herdr calls the pane
+  `pi` or `claude`. It waits for active turns, questions and background jobs. (by @Yoonwoo-Ha)
+  ([#6772](https://github.com/ovis-sh/ovis/pull/6772))
+- When a move to herdr-core stops partway, its result now says of each agent whether it still runs on
+  herdr-core, has ended there, or could not be checked, from the very terminal the move started it in.
+  An ended agent the move had ended in herdr can be reopened in its own herdr pane with one click,
+  once, and only where a launch would take it; Settings > Runtime keeps that result reachable.
+  ([#6458](https://github.com/ovis-sh/ovis/pull/6458))
+- Added `client.files.text()` (backed by the host's existing `GET /api/fs/text` route) to
+  `@ovis/sdk` and exposed `files.stat`, `files.read`, and `files.text` on `OVIS_SDK_SURFACE`
+  (`ovis sdk` and `ovis mcp`) as drive-only read tools (`readOnly: false`), matching the host's
+  `/api/fs/*` watch refusal rules and using strict UTF-8 / base64 encoding for `files.read`.
+  ([#6522](https://github.com/ovis-sh/ovis/pull/6522))
+- Predictive echo (experimental), off by default: when turned on in Settings > Terminal (Auto draws only on a slow
+  link, Always draws on any), the letters you type at a shell prompt show at once, before the PC sends them back,
+  with a faint underline until it does. It works only while the shell's line editor reads a line (bash 5.1 or
+  later, zsh and fish, which turn on bracketed paste then) and this page seems to be the only one typing; never at
+  a password prompt outside the line editor, and not in shells without bracketed paste. Settings says why it is
+  paused when it is.
+  ([#6340](https://github.com/ovis-sh/ovis/pull/6340))
+- Lazy-loaded FAP agent link thread surface (`FapThreadView`), thread directory and stream hooks
+  (`useFapThreads` and `useFapThread`), and URL-driven activation (`?fap=1` / `?fap_thread=...`)
+  that keep ordinary terminal and chat views free of eager agent-link loading and sockets.
+  ([#6482](https://github.com/ovis-sh/ovis/pull/6482))
+- V2 event timeline rendering (messages, streaming chunks, tool calls, plans, usage, subagent
+  cancellation, and interactive approval cards), model and reasoning pickers, composer with
+  optimistic interrupt, and read-only watch mode presentation.
+  ([#6482](https://github.com/ovis-sh/ovis/pull/6482))
+
+### Changed
+- Chat can now show Codex replies before the conversation file updates. It uses
+  the running Codex server when available and can preview visible terminal text
+  when the server can't supply the reply. The saved answer replaces the preview.
+  ([#6887](https://github.com/ovis-sh/ovis/pull/6887))
+- Chat now sends ordinary follow-ups to the working agent's own queue when supported.
+  If the agent cannot take the message yet, Ovis keeps it in order. Turn off
+  **Send queued messages automatically** to keep follow-ups for **Send now**.
+  ([#6841](https://github.com/ovis-sh/ovis/pull/6841))
+- A pi, OmO or omp pane that Ovis started reports its context, and OmO its runs, straight to Ovis:
+  the agent no longer starts a separate Ovis process for each report after a turn or a model switch.
+  ([#5988](https://github.com/ovis-sh/ovis/pull/5988))
+- Switching from Terminal to Chat starts reading a known conversation while Chat loads.
+  As the last reply grows, the chat list can keep earlier messages in place with less CPU work.
+  ([#6810](https://github.com/ovis-sh/ovis/pull/6810))
+- Add PC and Earlier sessions now load when you open them, reducing the initial download.
+  ([#6810](https://github.com/ovis-sh/ovis/pull/6810))
+- New Codex panes on herdr-core now use Codex's usual server by default, so you can use
+  Codex's own remote control. For direct Chat turns and approvals through a private server,
+  set `OVIS_CODEX_APP_SERVER=1` on the Ovis host and restart it.
+  ([#6805](https://github.com/ovis-sh/ovis/pull/6805))
+- One PC has one word everywhere: an SSH, address or relay entry of a PC that is also one of your
+  account's PCs says what the account says of that PC in the sidebar, the list, Manage account and
+  the map. A route that fails, or a saved pairing that PC refused, shows as a detail of that route
+  ("SSH: could not connect"), so a PC that is on through another route reads On.
+  ([#5732](https://github.com/ovis-sh/ovis/pull/5732))
+- On a phone, a map with more PCs and devices than fit keeps this device first, then the ones that
+  are on, and folds the ones that are off or failed first.
+  ([#5732](https://github.com/ovis-sh/ovis/pull/5732))
+- Every device of your account shows the same "Last used" date for another device, in Manage
+  account and on the map, taken from whichever of your PCs or the account knows it; only the device
+  you are using reads "In use now".
+  ([#5732](https://github.com/ovis-sh/ovis/pull/5732))
+- A new desktop app install runs on herdr-core's shared session, so the terminals the hc command and
+  the Herdr app open show in Ovis too. An existing install stays on its own session and can switch
+  from Settings → Runtime → Shared terminals; its terminals there keep running, and Settings offers
+  the way back. Where another Ovis already serves the shared session, nothing changes and Settings
+  says which. On the shared session the app never updates, restarts or stops the core, writes
+  nothing into hc's settings by itself, and removing the app leaves the core running.
+  ([#6466](https://github.com/ovis-sh/ovis/pull/6466))
+- On a Linux or macOS PC with no herdr and no earlier Ovis plugin, the one-line installer now runs Ovis
+  on herdr-core instead of installing herdr: the herdr-core already there (the Herdr app's included),
+  or herdr-core 0.1.23 installed into `~/.local/bin`, pinned and checked against its SHA-256. The Herdr
+  app with no answering herdr-core keeps herdr and never makes it download one. On supported releases
+  the installer's own first start, before any service, has the server save herdr-core as Settings >
+  Runtime's choice, which Settings changes, so it no longer locks the runtime with `OVIS_RUNTIME`; one
+  an earlier install wrote is left as it is. A PC set up this way stays on herdr-core when herdr shows
+  up later: herdr's traces are the fresh-install rule. `--no-service` now also holds on
+  herdr-core: Ovis starts once and no service is set up.
+  ([#6390](https://github.com/ovis-sh/ovis/pull/6390))
+- A PC where Ovis ran as a herdr plugin now keeps herdr, with the installer and when Ovis picks the
+  runtime by itself, even where a herdr-core answers; Settings > Runtime switches to herdr-core. A PC
+  that already has herdr keeps it, and Windows is unchanged.
+  ([#6390](https://github.com/ovis-sh/ovis/pull/6390))
+- Ovis started on a PC with no herdr and no earlier plugin now picks herdr-core by itself when one
+  answers, as Settings > Runtime's default says.
+  ([#6390](https://github.com/ovis-sh/ovis/pull/6390))
+- On a Linux or Mac PC that runs herdr-core, Ovis now has herdr-core keep 10 MB of history for each
+  terminal (herdr-core's own default is 5 MB) when your herdr-core settings file names no
+  `history_mb`; a value you set stays. It applies to terminals started afterwards.
+  ([#5939](https://github.com/ovis-sh/ovis/pull/5939))
+- When several clients refresh the same session together, Ovis can answer them with one read.
+  Opening a tab in a Git workspace on herdr-core also skips a separate lookup for each pane.
+  ([#6795](https://github.com/ovis-sh/ovis/pull/6795))
+- Opening a terminal downloads less JavaScript. When you switch to Chat, the conversation view
+  and timeline load together. Long conversations use less CPU as replies stream in.
+  ([#6790](https://github.com/ovis-sh/ovis/pull/6790))
+- On a phone, hold a word in Terminal to copy, paste or adjust the selection. The default Lean
+  key bar now puts Input line beside Esc. Open the arrow pad to read output without typing.
+  ([#6830](https://github.com/ovis-sh/ovis/pull/6830))
+- Terminal asks before pasting line breaks that could run commands while typing directly on a
+  touch screen. The preview marks each line break, including one at the end.
+  ([#6830](https://github.com/ovis-sh/ovis/pull/6830))
+- The SDK's `machinePath(machineId, path)` now takes the machine ID first, matching the protocol
+  helper. Use `"local"` for this PC. A relative `machines/...` route follows the selected PC.
+  ([#6564](https://github.com/ovis-sh/ovis/pull/6564))
+- No Ovis server restarts the herdr-core it reaches to clear an agent's `NO_COLOR` any more: no
+  process of Ovis starts a core as its own child, so none can prove which core a restart would
+  reach. Settings > Runtime says instead that terminals pick up the login environment the next time
+  the engine starts; Ovis still turns colour back on in the terminals it opens.
+  ([#6350](https://github.com/ovis-sh/ovis/pull/6350))
+- When an older Ovis helper is still running on a PC, the note on that PC's row now also says that
+  an Ovis on another computer may be out of date and should be updated.
+  ([#6484](https://github.com/ovis-sh/ovis/pull/6484))
+- Predictive echo (experimental, still off by default) now asks the PC for the pane's typing lease where the PC and
+  every PC in between offer it, and draws typing early only while it holds it. While it does, other Ovis writers wait
+  until the early typing is erased. A PC that does not offer the lease keeps the earlier checks.
+  ([#6514](https://github.com/ovis-sh/ovis/pull/6514))
+- Chat can now send queued follow-ups after your phone locks or your browser disconnects.
+  Ovis checks your access and the original agent session before sending. Messages you put
+  on hold still wait for **Send now**.
+  ([#6781](https://github.com/ovis-sh/ovis/pull/6781))
+- Settings from before Ovis took its name are moved for you: the first start through the plugin or
+  the `ovis` command after this update renames each `HERDR_WEB_*` setting to its `OVIS_*` name in the
+  plugin's `env` and `.env` files (the old file stays beside it as `.bak`), and one set in a shell or
+  a service unit is used for that start and written to the plugin's `env` file, so an install whose
+  access token had the old name keeps it. A server started directly reads an old name it is started
+  with but writes nothing. Besides that, only the installers and the Windows app still read an old
+  name, for an install that has not started since the update.
+  ([#5748](https://github.com/ovis-sh/ovis/pull/5748))
+- A command that needs an argument, sent without one (such as Claude's `/fast`), opens the
+  agent's own picker in the pane: its chip now says it runs in the terminal and offers
+  **Open Terminal**.
+  ([#5766](https://github.com/ovis-sh/ovis/pull/5766))
+- An older app (0.5.16 or earlier, including the Android 1.0.13 app) that sends a bare `/resume`
+  is answered with "use the terminal" instead: the PC no longer types it into the agent, where its
+  session picker would take the next message.
+  ([#5766](https://github.com/ovis-sh/ovis/pull/5766))
+- A phone keeps its PC list up to date with far less traffic while agents work: a change that only moves a
+  context meter, a status clock or a title's spinner reaches it at most every 30 seconds, and any other change
+  at once.
+  ([#6673](https://github.com/ovis-sh/ovis/pull/6673))
+- On a PC serving herdr TUI where the move to herdr-core is offered, Settings > Runtime's herdr-core
+  row now opens the move (or the herdr-core install before it) instead of a plain switch that left
+  the work behind in herdr. Switching the view without moving stays one step away, inside the move.
+  ([#6276](https://github.com/ovis-sh/ovis/pull/6276))
+- The desktop app's Settings > Runtime says herdr TUI's terminals keep running on this PC while
+  herdr runs there, and that Ovis in the browser (the herdr plugin) shows them; with herdr installed
+  but stopped, it says so and how to see its terminals.
+  ([#6276](https://github.com/ovis-sh/ovis/pull/6276))
+- The terminal uses less CPU as output scrolls past. WebGL2 also skips empty parts of the screen
+  when you type or switch tabs.
+  ([#6770](https://github.com/ovis-sh/ovis/pull/6770))
+- The terminal draws on the GPU (WebGL2) on a desktop computer with a real graphics chip, so many panes
+  of output stay smooth at lower CPU. Phones, tablets and software GPUs keep drawing with the page's
+  own text, and so does a tab whose GPU keeps failing. Switch back in Settings > Terminal > Terminal
+  drawing.
+  ([#6480](https://github.com/ovis-sh/ovis/pull/6480))
+- The terminal now sends ordinary compressed text and colors to the renderer as bytes, avoiding
+  extra conversions during long bursts of output.
+  ([#6585](https://github.com/ovis-sh/ovis/pull/6585))
+- A terminal pane on herdr-core now keeps its history by size, 10 MB by default (as Ghostty does),
+  not its last 2,000 lines: about 9,000 rows of 120 columns, more in a narrow pane. Settings >
+  Terminal > Scrollback picks 2 to 50 MB on each device, for terminals opened after the change. The
+  Ovis TUI keeps 10 MB too.
+  ([#5953](https://github.com/ovis-sh/ovis/pull/5953))
+- Terminal links open faster on slower connections. Ovis waits to download the chat timeline
+  until you switch to Chat. WebGL2 also uses less CPU as text scrolls through multiple panes.
+  ([#6782](https://github.com/ovis-sh/ovis/pull/6782))
+- Sped up opening, removing, and switching Git worktrees and creating, closing, and switching sessions across both host and web UI: atomic rename-and-background-delete worktree removal, cached Git/PR/diff/log/favicon and command lookups, parallel inventory and summary queries, optimistic create/close UI updates, settled font and dialog caches, and reduced render and layout work during sidebar switching.
+  ([#6824](https://github.com/ovis-sh/ovis/pull/6824))
+
+### Removed
+- Unused `alt-runtime` runtime stub (`OVIS_RUNTIME` now accepts `herdr` or `herdr-core`).
+  ([#5748](https://github.com/ovis-sh/ovis/pull/5748))
+- The built-in browser (desktop app browser tabs, PC-hosted browser and phone/web view, own-browser
+  driving, `ovis browser` / `ovis_browser_*` agent tools, the per-agent browser MCP setting, and the
+  Settings → Browser page). Web link settings moved back to Settings → Chat → Files, and any saved
+  choice to open links in the built-in browser falls back to the system default.
+  What it left on disk stays until you delete it: the desktop app's browser profile (its cookies and
+  sign-ins, the `ovis-browser-mine` partition in the app's data folder), and in Ovis's state folder the
+  `browser` folder (the browser Ovis downloaded, its profile, and what agents saved from pages),
+  `browser tools` and `browser-tokens`. The `/api/browser/*` routes, the `browser-control` and
+  `browser-input` messages and the `ovis_browser_*` calls are gone on purpose, an exception to the API
+  only growing: an older app's or agent's call to a removed route or tool is refused cleanly, and a
+  removed message is ignored (refused with `browser_refused` when it would reach another PC).
+  ([#5744](https://github.com/ovis-sh/ovis/pull/5744))
+- The superseded `ovis-join:1:` PC invite CLI (`ovis join`), installer flags (`--join`,
+  `--join-file`, `OVIS_JOIN`), and test vectors; add PCs with `ovis login` (`ovis add`).
+  ([#5759](https://github.com/ovis-sh/ovis/pull/5759))
+- Pre-rename `herdr-web-ui` browser storage, cookie, and state-directory migration shims.
+  ([#5759](https://github.com/ovis-sh/ovis/pull/5759))
+- A browser signed in or paired before the herdr-web-ui rename (old cookie) is signed out, and
+  signs in or pairs again.
+  ([#5759](https://github.com/ovis-sh/ovis/pull/5759))
+- The old agent-to-agent calling feature, including the `ovis agent` command, the tools an agent
+  got at launch, the ACP keeper and **Settings → Agent calls**. The new `/ws/fap` interface
+  supports background threads through the SDK and the `agents.*` tools. Agents you
+  start yourself keep their chat, live replies, cards, model picker and Stop as before. A called agent
+  an earlier version left running in its own pane is ended when Ovis next starts, and Ovis removes the
+  `acp` and `agent-tools` folders it kept in its state folder. `/api/fap`, `/api/agent-tools/always`,
+  `/api/pane/turn/cancel`, `/api/pane/turn/release`, `/api/pane/turn/cancel-children` and the
+  `fap-events` message are gone on purpose, an exception to the API only growing: an older app sees
+  the feature missing and uses the Stop key as before, and an older PC's agent asking this PC is told
+  it does not take agent calls.
+  ([#5758](https://github.com/ovis-sh/ovis/pull/5758))
+- Retired the legacy Ovis for Mac app (`app/mac`) and Ovis for Windows setup app (`app/windows`) and
+  their release workflows in favor of the desktop app. Installed copies keep working and their server
+  keeps updating; `/Ovis.exe` now downloads the desktop installer, and `/Ovis.dmg` opens the home page,
+  whose download button picks the build for the Mac's CPU.
+  ([#5760](https://github.com/ovis-sh/ovis/pull/5760))
+- Removed the legacy `herdrweb.dev` root redirect stubs from `site/` while keeping `site/demo/`.
+  ([#5760](https://github.com/ovis-sh/ovis/pull/5760))
+- Ovis Memory (the on-PC memory store under `server/memory`, the `/api/memory` routes, the
+  Settings → Memory page, its Experimental toggle, and the demo `/api/memory` handler). Any notes
+  already stored under `<stateDir>/memory` stay on disk until you delete them. The `/api/memory`
+  routes are removed on purpose, an exception to the API only growing.
+  ([#5763](https://github.com/ovis-sh/ovis/pull/5763))
+- Terminal-only slash commands and the **Terminal commands** group are no longer listed in the
+  Chat `/` menu; disk-discovered skills, Chat-usable built-ins, dialog-backed commands, and
+  `/resume` (for agents with Earlier sessions) remain available, and hand-typed slash commands
+  still send as text. Copilot and Letta have no Earlier sessions, so `/resume` is gone from their
+  Chat menus.
+  ([#5766](https://github.com/ovis-sh/ovis/pull/5766))
+- Sending a slash command from Chat no longer opens the terminal over the chat.
+  ([#5766](https://github.com/ovis-sh/ovis/pull/5766))
+
+### Fixed
+- With **Direct typing** in Terminal, Enter now sends a short word to Codex even when
+  the keyboard finishes composing it at the same time. Shift+Enter inserts a line break.
+  ([#6889](https://github.com/ovis-sh/ovis/pull/6889))
+- Chat can follow the Codex `thread-id` status item or the Ovis Chat MCP marker even
+  when more than 32 conversations are loaded.
+  ([#6885](https://github.com/ovis-sh/ovis/pull/6885))
+- The herdr plugin now checks the Ovis state folder before changing its saved port. If the folder
+  is a link, belongs to another user or is held by another Ovis serving herdr-core, the plugin
+  leaves the saved port alone and explains why it cannot start.
+  ([#6872](https://github.com/ovis-sh/ovis/pull/6872))
+- A PC connected through **Add to this PC** loses access when you remove the receiving PC
+  from the account, even if you rolled that PC back to Ovis 0.5.16 first.
+  ([#6877](https://github.com/ovis-sh/ovis/pull/6877))
+- When you remove the Linux desktop app's `.deb` package, the uninstaller checks the connected
+  herdr-core server before asking it to stop. If another session takes over the socket, its
+  terminals keep running. Without Python 3, the uninstaller gives you manual steps instead.
+  ([#6875](https://github.com/ovis-sh/ovis/pull/6875))
+- On macOS, Ovis now checks the folders and links leading to the herdr-core lock, including
+  their access lists. It refuses to start if another account could redirect the lock and let
+  two Ovis servers manage the same core.
+  ([#6876](https://github.com/ovis-sh/ovis/pull/6876))
+- If the state folder moves while Ovis starts, Ovis refuses to start in the replacement folder.
+  ([#6880](https://github.com/ovis-sh/ovis/pull/6880))
+- Chat keeps an OpenCode follow-up on hold if it can no longer confirm which conversation is open.
+  The warning about the last session stays visible until Chat loads the new conversation.
+  ([#6879](https://github.com/ovis-sh/ovis/pull/6879))
+- On herdr-core, Terminal now warns when the connection disappears before the core confirms
+  typing or named keys. Check the terminal before entering the text again.
+  ([#6878](https://github.com/ovis-sh/ovis/pull/6878))
+- When you move a PC to another account, Ovis now limits the delay requested by the account
+  service to 60 seconds. A large `Retry-After` value could stall the move for hours or cause
+  immediate retries. (by @lostxiaoq)
+  ([#6836](https://github.com/ovis-sh/ovis/pull/6836))
+- **Add to this PC** for another PC of your account now finishes. That PC lets this one in on the
+  account's admission with nothing to approve, as it lets in a device of the account. Before, it
+  waited 90 seconds for an approval no app could give and then said nobody approved it.
+  ([#6410](https://github.com/ovis-sh/ovis/pull/6410))
+- After you add this PC, Ovis closes its pairing window even if you reopened the dialog or two
+  requests to refresh the window overlapped. A separate pairing link stays open.
+  ([#6721](https://github.com/ovis-sh/ovis/pull/6721))
+- A pi or OmO reply no longer starts with leftover text from the previous message when Ovis
+  restarts while the agent is writing: after reconnecting, the agent's live text resumes with
+  only the message still being written.
+  ([#5971](https://github.com/ovis-sh/ovis/pull/5971))
+- An Agy back at its prompt while a background command it started still runs no longer shows as working: its
+  screen's status row is read while herdr-core reports it working, and `? for shortcuts` ends its turn there (by @Yoonwoo-Ha).
+  ([#6828](https://github.com/ovis-sh/ovis/pull/6828))
+- An Agy chat whose turn Agy ended on an error (a model request answered 404 or 503) no longer stays working:
+  Agy keeps that end only in its conversation database, as it does a stopped reply.
+  ([#6713](https://github.com/ovis-sh/ovis/pull/6713))
+- An Agy turn the person stopped (Esc, shown as
+  `Interrupted · What should Antigravity CLI do instead?` above its prompt) no longer stays working
+  in Chat when nothing else records the stop, such as a stop before any reply or right after a
+  tool, on herdr and on herdr-core.
+  (by @Yoonwoo-Ha)
+  ([#6739](https://github.com/ovis-sh/ovis/pull/6739))
+- Agy's **Send now** no longer leaves a message looking unsent when its native conversation already
+  accepted it while a background timer keeps the terminal marked working.
+  (by @Kinetic27)
+  ([#6661](https://github.com/ovis-sh/ovis/pull/6661))
+- Antigravity Chat now requires the pane's process to hold the conversation's exclusive lock.
+  When ownership cannot be verified, including on Windows, use the terminal instead.
+  ([#6577](https://github.com/ovis-sh/ovis/pull/6577))
+- An Agy chat shows "The conversation could not be read" less often while Agy writes during a read: a ledger
+  that changed while its read prefix was checked is checked again, and a database copy that met an in-place
+  write is taken again, a few times each. (by @Yoonwoo-Ha)
+  ([#6813](https://github.com/ovis-sh/ovis/pull/6813))
+- An Agy background command, timer or subagent that Agy's restart stopped no longer stays running in the background
+  tasks list when it started within a minute of the restarted process: Agy's own restart notice ends it as lost. (by @Yoonwoo-Ha)
+  ([#6826](https://github.com/ovis-sh/ovis/pull/6826))
+- An Agy in a kept herdr-core terminal can come back on the conversation it showed when herdr-core brings the
+  lost terminal back, for example after a reboot, as Claude Code and Codex can, instead of as a bare shell. Ovis
+  reports `agy --conversation <id>` with the options it ran with that mean the same again (such as `--sandbox`,
+  `--mode`, `--model`). A one-shot run (`-p`, `--print`, `--prompt`), or an Agy whose options cannot be carried as
+  they ran (a remote agent, permissions skipped, inline settings, a settings file gone since, a relative path, an
+  option Ovis does not know), comes back as a shell.
+  (by @Yoonwoo-Ha)
+  ([#6738](https://github.com/ovis-sh/ovis/pull/6738))
+- On herdr-core, Chat for an Agy started in a terminal shows its empty start, as it does for Claude Code, instead
+  of saying it has not recorded a conversation yet. (by @Yoonwoo-Ha)
+  ([#6812](https://github.com/ovis-sh/ovis/pull/6812))
+- An Agy background command past its notification timeout ("Background command is still running after …") no longer
+  shows as completed in the background tasks list while it runs, and a command the model killed ("was canceled")
+  shows as cancelled, not completed. (by @Yoonwoo-Ha)
+  ([#6827](https://github.com/ovis-sh/ovis/pull/6827))
+- On Android, opening the soft keyboard no longer double-counts the keyboard inset or leaves a
+  keyboard-tall blank band under the terminal, and fractional-density phones keep keyboard
+  detection active while typing so the terminal grid stays held and the cursor row remains visible
+  above the key bar and keyboard.
+  ([#6625](https://github.com/ovis-sh/ovis/pull/6625))
+- On a PC's page, a PC you just added to your account no longer sits on Checking… with Check again in
+  the sidebar, the PC switch, Settings and its My PCs list once its first check has answered: those rows
+  now say On (or Off) at the same moment the connection map does.
+  ([#5743](https://github.com/ovis-sh/ovis/pull/5743))
+- Arrow keys and other named keys move the cursor at once again on herdr. Since session resume
+  arrived, about half of them could take a tenth of a second longer to show.
+  ([#6378](https://github.com/ovis-sh/ovis/pull/6378))
+- A malformed message from another PC you added, or from any connected app, no longer stops Ovis on
+  this PC. That connection alone ends: the other PC shows as lost and reconnects.
+  ([#6392](https://github.com/ovis-sh/ovis/pull/6392))
+- Chat Markdown shows the heading text in `## Release ##` and recognizes indented and empty headings.
+  ([#6678](https://github.com/ovis-sh/ovis/pull/6678))
+- Chat now counts edits far apart in a large file correctly. Changing the first and last lines
+  used to make the whole file appear deleted and added again.
+  ([#6773](https://github.com/ovis-sh/ovis/pull/6773))
+- A chat that follows the newest output keeps following it while the window's height changes,
+  instead of showing Jump to latest on its own.
+  ([#6431](https://github.com/ovis-sh/ovis/pull/6431))
+- Chat keeps the unchanged lines around a small edit to a large file as context in the diff and
+  counts only the lines that changed.
+  ([#6686](https://github.com/ovis-sh/ovis/pull/6686))
+- Chat search finds literal text inside fenced code blocks, including shell comments, backticks and
+  exponentiation operators.
+  ([#6688](https://github.com/ovis-sh/ovis/pull/6688))
+- A literal pipe in a Markdown table stays in its cell in Chat, including in code such as a shell
+  pipeline. The cells after it stay under their own headings.
+  ([#6687](https://github.com/ovis-sh/ovis/pull/6687))
+- Releasing a scrollbar drag in chat keeps the place you dragged to when the agent starts working.
+  ([#5821](https://github.com/ovis-sh/ovis/pull/5821))
+- A finger on the chat stops it following new output at once, even while a scroll to the newest
+  message is under way, and lifting it no longer pulls a reader who scrolled up back to the end.
+  ([#6022](https://github.com/ovis-sh/ovis/pull/6022))
+- Claude Code 2.1.340's questions show their options on the card again, with their tabs and the review
+  of the answers, instead of a "Waiting for input" card that offers only ↑, ↓, Enter and Esc.
+  (by @todor-a and @Noobear)
+  ([#6724](https://github.com/ovis-sh/ovis/pull/6724))
+- Chat now previews Claude Code replies as they appear in the terminal, even with a
+  follow-up queued. The saved reply replaces the preview in place.
+  ([#6869](https://github.com/ovis-sh/ovis/pull/6869))
+- Claude Code approvals, sends, and **Send now** recovery now re-verify the exact displayed
+  command panel, foreground process group, and live input draft before each write, refuse stale
+  permission hooks that arrive out of order, and keep held invisible-character drafts whole when
+  they contain horizontal divider lines.
+  ([#6850](https://github.com/ovis-sh/ovis/pull/6850))
+- Claude Code Chat follows the foreground conversation after `/resume` and `/clear`. A hook from
+  a child Claude can no longer take over its approval cards.
+  ([#6576](https://github.com/ovis-sh/ovis/pull/6576))
+- Chat shows Claude Code conversations again when `~/.claude` is a directory root owns, such as a
+  volume mounted into a container. It stayed empty, with the sent message pending and no model.
+  (by @edkief)
+  ([#6743](https://github.com/ovis-sh/ovis/pull/6743))
+- Subscription usage names a Claude Ultra plan (formerly Max 20x) Ultra, not Max.
+  ([#6689](https://github.com/ovis-sh/ovis/pull/6689))
+- `ovis logout` now checks that the PC and account you confirmed still match before it
+  revokes any devices. A conflicting port setting can no longer remove another PC from
+  the account. Update both the CLI and the host to use this check.
+  ([#6632](https://github.com/ovis-sh/ovis/pull/6632))
+- When a pane closes with the keyboard in it, the pane shown in its place now takes the keyboard, whoever
+  closed it: this device, another one, an agent, or a shell that exits. The pane was drawn as the current
+  one while the focus stayed on the page, so typing went nowhere until the pane was clicked.
+  ([#6681](https://github.com/ovis-sh/ovis/pull/6681))
+- Codex Chat keeps showing the finished reply when Codex draws one of its tips above the turn
+  footer.
+  (by @lvuping)
+  ([#6744](https://github.com/ovis-sh/ovis/pull/6744))
+- On Linux, Codex Chat now recovers the pane's Codex process from `shell_pid` and its active
+  terminal foreground process group when `pane.process_info` reports an empty `foreground_processes`
+  list (both for direct Codex launches and shell-launched Codex sessions), failing closed when the
+  foreground process cannot be unambiguously verified.
+  ([#6848](https://github.com/ovis-sh/ovis/pull/6848))
+- Chat can follow a local Codex session across multiple panes, late connections and
+  side chats when the live screen uniquely identifies the conversation.
+  ([#6805](https://github.com/ovis-sh/ovis/pull/6805))
+- Ovis leaves local Codex's own terminal recovery reports intact when it cannot identify
+  the conversation. Local Codex versions that send no report can return to a shell after
+  a lost terminal.
+  ([#6805](https://github.com/ovis-sh/ovis/pull/6805))
+- In fullscreen Codex, a phone swipe keeps scrolling the conversation when your finger reaches the
+  pinned prompt or input box. On herdr, it also moves one row per row swiped when Codex handles scrolling.
+  ([#6803](https://github.com/ovis-sh/ovis/pull/6803))
+- Ovis recognizes Codex on a remote Linux machine when herdr-core omits its foreground program.
+  Ovis holds the first message for review when it cannot verify that Codex still has the terminal.
+  ([#6600](https://github.com/ovis-sh/ovis/pull/6600))
+- On Linux, Chat can show a resumed Codex conversation on a separately started local app server
+  when the pane is its only connected client and the server holds one conversation.
+  ([#6606](https://github.com/ovis-sh/ovis/pull/6606))
+- Chat finds a Codex conversation resumed as `codex resume -s <sandbox> <id>` (options before the
+  id), and no longer reports it unavailable while that conversation's own subagents stay loaded.
+  ([#6715](https://github.com/ovis-sh/ovis/pull/6715))
+- Switching Codex conversations retires the previous selection's approvals and pending
+  sends. Chat keeps an unsent draft with its original conversation until you edit it.
+  ([#6573](https://github.com/ovis-sh/ovis/pull/6573))
+- Chat follows the selected Codex conversation again after an Ovis restart or a dropped
+  connection in terminals with `OVIS_CODEX_SHELL=1`. New conversations open with an empty Chat
+  before the first message.
+  ([#6838](https://github.com/ovis-sh/ovis/pull/6838))
+- Chat can find more Codex answers when the terminal hides link destinations or code fences,
+  or keeps the question visible while the beginning of a long reply scrolls away.
+  ([#6714](https://github.com/ovis-sh/ovis/pull/6714))
+- A long text that reaches the message box as one typed insertion, with no paste event (as a
+  phone keyboard's clipboard can put it in), now attaches as a text file like any other long paste
+  instead of filling the box. (by @Yoonwoo-Ha)
+  ([#6814](https://github.com/ovis-sh/ovis/pull/6814))
+- An account check of a PC that could not be made (on the page of a PC that runs Ovis 0.5.15, or
+  when the relay closes before the PC answers) no longer makes it read "Could not reach this
+  machine". The PC reads Unknown until the page's own check starts, Checking… while it runs, and
+  then On or Off as that check finds it.
+  ([#5732](https://github.com/ovis-sh/ovis/pull/5732))
+- A PC that answered and was then stopped reads Off on the map as soon as the list does, and the
+  map's count drops with it.
+  ([#5732](https://github.com/ovis-sh/ovis/pull/5732))
+- On herdr-core, an arrow, Home or End key pressed right after typing no longer waits about 3 seconds once the
+  terminal view has caught up after falling behind on output.
+  ([#6369](https://github.com/ovis-sh/ovis/pull/6369))
+- On herdr-core, a full mouse wheel step now scrolls three rows in fullscreen Codex and Claude Code
+  at the default speed. Smaller trackpad movements still scroll one row at a time.
+  ([#6535](https://github.com/ovis-sh/ovis/pull/6535))
+- A device you disconnect in the desktop app is now let go by your other PCs at once, as on the web,
+  instead of at their next account read up to five minutes later.
+  ([#5736](https://github.com/ovis-sh/ovis/pull/5736))
+- The desktop app closes the pairing window when you add this PC to your account or select
+  **Stop waiting**. It could previously prompt you to approve new devices for up to ten more minutes.
+  ([#6601](https://github.com/ovis-sh/ovis/pull/6601))
+- Removing the desktop app (the .deb, or the Windows uninstaller) stops only the herdr-core server
+  of the hc session the app recorded as its own at its last launch (`hc-session` in its data
+  folder), and only when it can tell that server serves that session. It stops nothing for an
+  install on the shared `default` session or with no record, while hc's config names a socket, when
+  nothing (or only a stale socket file) is on the session, or, on Linux, when the listening process
+  serves another session by its own settings. Before, it ran `hc server stop` for session `ovis`
+  whatever the install used, which also reached a core a `socket` in hc's config named and could
+  start a core when none ran. The removal now says why it stopped nothing, and how to stop a core by
+  hand.
+  ([#6343](https://github.com/ovis-sh/ovis/pull/6343))
+- The diff viewer shows an untracked file as binary when Git marks it that way in .gitattributes,
+  even when the file starts with printable text.
+  ([#6685](https://github.com/ovis-sh/ovis/pull/6685))
+- An hc-only machine proxy (`machine-entry.ts`) now refuses `/ws/fap` with `400 unsupported` before
+  touching the local FAP bridge.
+  ([#6453](https://github.com/ovis-sh/ovis/pull/6453))
+- Cancelling a browser FAP `connect()` or `hello()` handshake immediately closes the in-progress
+  WebSocket and skips the compatibility probe without caching `not_offered`.
+  ([#6453](https://github.com/ovis-sh/ovis/pull/6453))
+- In Firefox on macOS, a period or comma typed right after a Korean syllable reaches the terminal
+  again instead of being dropped.
+  ([#6627](https://github.com/ovis-sh/ovis/pull/6627))
+- Shared file routes (`/api/fs/*`) and directory listing (`/api/workspace/directories`) now walk
+  segments without following symlinks or reparse points, verify device, mount-table, link-count,
+  file-type, protected-root, and final-path invariants directly on the opened handle across Linux,
+  macOS, and Windows, and serve directly from that verified handle instead of re-opening by path.
+  ([#6856](https://github.com/ovis-sh/ovis/pull/6856))
+- Error answers, including legacy herdr socket connection errors forwarded between PCs, no longer
+  disclose absolute host filesystem paths.
+  ([#6856](https://github.com/ovis-sh/ovis/pull/6856))
+- A truncated Git commit message in History ends on a complete character, including when the limit falls inside an emoji.
+  ([#6680](https://github.com/ovis-sh/ovis/pull/6680))
+- Chat opens Grok Build 2.0 conversations on Linux when the foreground process holds the
+  matching session lease.
+  ([#6602](https://github.com/ovis-sh/ovis/pull/6602))
+- On herdr-core, a key bar key or Ctrl/Alt chord pressed right after typing (a custom Ctrl+C, Esc, an arrow) no
+  longer waits about 3 seconds when Ovis can type it in the program's current keyboard mode. After that terminal
+  view was paused, while the program asks for every key as a code (kitty's report-all-keys mode), or for a key Ovis
+  does not type itself, the key still waits behind your typing as before.
+  ([#6315](https://github.com/ovis-sh/ovis/pull/6315))
+- If Ovis cannot find or start a saved or automatically selected herdr-core, it falls back to
+  the herdr TUI for that run. Settings → Runtime explains why. Ovis can show an existing herdr
+  session but does not start herdr. A state folder error or an explicit `OVIS_RUNTIME=herdr-core`
+  setting still stops startup.
+  ([#6272](https://github.com/ovis-sh/ovis/pull/6272))
+- A herdr-core whose `hc` answers `--version` but whose core never answers at startup no longer
+  keeps serving a dead herdr-core: startup now fails as a core start failure, so a found or saved
+  herdr-core falls back to herdr TUI (with Settings explaining why) while `OVIS_RUNTIME=herdr-core`
+  still stops. An answering core that only omits its PID continues serving herdr-core as before.
+  ([#6849](https://github.com/ovis-sh/ovis/pull/6849))
+- Chat can send a message while Hermes is working, even on narrow terminals or while the spinner
+  redraws. Text you typed in Hermes still blocks the send.
+  ([#6669](https://github.com/ovis-sh/ovis/pull/6669))
+- A managed Ovis (started by the herdr plugin or as a service) no longer makes its update folder or
+  its launcher's lock in a state folder the server will refuse: the launcher and the supervisor
+  check the folder first and stop with the reason and what to change when the folder is a link,
+  belongs to another account, is spelled with a `..`, or another Ovis serving herdr-core holds it.
+  ([#6388](https://github.com/ovis-sh/ovis/pull/6388))
+- Recovering an interrupted `ovis logout` no longer signs this PC out of an account it joined later.
+  If you add the PC again while Ovis requests proof for logout, Ovis keeps the new listing.
+  ([#6722](https://github.com/ovis-sh/ovis/pull/6722))
+- Requests routed through the `/api/machines/local/...` alias no longer bypass the
+  other-machine file refusal when `localFiles` is disabled, keeping file, directory, diff,
+  git, PR, and pane-file endpoints off the host's local disk.
+  ([#6843](https://github.com/ovis-sh/ovis/pull/6843))
+- Bounded concurrent mirrored terminal `pane.read` requests with per-pane single-flight
+  coalescing, adaptive backoff, and macrotask yielding, and stopped polling paused or unwatched
+  mirrored panes so screen mirroring no longer starves HTTP requests or WebSocket reconnects.
+  ([#6851](https://github.com/ovis-sh/ovis/pull/6851))
+- Mobile terminal key bar now stays cleanly separated from the terminal viewport when the soft keyboard opens: `.pane-terminal` isolates and clips its positioned layers, `.key-bar` paints above the terminal stacking context, and the floating key bar keeps a small top gap clear of the cursor row.
+  ([#6829](https://github.com/ovis-sh/ovis/pull/6829))
+- Korean Cheonjiin vowel strokes stay with the consonant while composing a syllable on WebKit.
+  ([#6830](https://github.com/ovis-sh/ovis/pull/6830))
+- Session creation, launch and restore check that the terminal runtime still matches the one that received the request.
+  ([#6563](https://github.com/ovis-sh/ovis/pull/6563))
+- The model picker rejects stale choices. Claude keeps the confirmed model while its updated transcript is pending.
+  ([#6563](https://github.com/ovis-sh/ovis/pull/6563))
+- On macOS, Ovis finds the Codex control socket even when the file watcher misses its creation.
+  ([#6563](https://github.com/ovis-sh/ovis/pull/6563))
+- Chat refreshes the command list when a pane switches sessions during a move, even before
+  the next roster check. A replacement terminal no longer shows the previous conversation.
+  ([#6565](https://github.com/ovis-sh/ovis/pull/6565))
+- The desktop app no longer updates or restarts a running herdr-core. Each hc it bundles goes whole
+  (with Windows' ConPTY files) into a folder of its own in its data folder, and `hc-current` names
+  the one its next start of a core runs. No folder a core or a start may run from is moved, changed
+  or deleted; the copy from before (`bin/herdr-core`) is left as it is. A core that keeps running
+  keeps its hc until it stops, and Settings > Runtime says when a newer engine waits for it.
+  ([#6350](https://github.com/ovis-sh/ovis/pull/6350))
+- The app records its session in `hc-session` only once its core has started at the address its
+  removal will look at, before and after the start, so a launch that fails, reaches a core through
+  `HC_SOCKET` or hc's config, or runs under another runtime folder no longer points the app's
+  removal at another core. The record also names the address that core listened at, and removal
+  stops a core only there: a record without one, or a core of the same name at another address, is
+  left running. The uninstallers run the hc `hc-current` names.
+  ([#6350](https://github.com/ovis-sh/ovis/pull/6350))
+- An Ovis 0.5.15 or older app (a phone app or app.ovis.sh tab not yet updated) opening this PC
+  now shows its SSH PC that waits on a Tailscale approval as reconnecting, with Tailscale's link to
+  approve it, instead of "needs web access setup" and a setup button that cannot help.
+  ([#5739](https://github.com/ovis-sh/ovis/pull/5739))
+- An OmO background command or monitor that OmO writes no end notice for no longer stays running in the
+  background tasks list, where OmO's own list of what it still runs names it: Ovis now also reads that list,
+  and a job it identified there ends once a later complete list leaves it out. One whose result OmO never told
+  is listed as ended, not as done, and a late notice for a reused job id no longer ends the newer job of that
+  id. An OmO that writes no complete list (older engines omit its items) still leaves such a job running. (by @Yoonwoo-Ha)
+  ([#6815](https://github.com/ovis-sh/ovis/pull/6815))
+- Chat shows the Yes and No choices for a pi permission dialog when OmO displays both usage
+  and team information below it.
+  ([#6570](https://github.com/ovis-sh/ovis/pull/6570) by @lvuping)
+  ([#6660](https://github.com/ovis-sh/ovis/pull/6660))
+- A second Ovis server no longer serves a herdr-core another Ovis already serves (each on its own
+  state folder), which sent approval cards to one of them only and every push alert twice. It
+  stops at startup, before it reaches the core, and names the Ovis that serves it and where to open
+  it. The first one holds the core for as long as it runs, so a server that was killed lets the
+  next one start at once. Both Ovis servers on a PC need this version: an older one does not take
+  the lock and still starts beside a newer one.
+  ([#6347](https://github.com/ovis-sh/ovis/pull/6347))
+- OpenCode file mentions show your original prompt in Earlier sessions and, on OpenCode 1.x, in Chat.
+  ([#6683](https://github.com/ovis-sh/ovis/pull/6683))
+- When OpenCode sessions share a title on herdr-core, Chat can show the last session the pane
+  reported. A warning explains that the terminal may now show a different session.
+  ([#6604](https://github.com/ovis-sh/ovis/pull/6604))
+- Folder search in the command palette finds names with equivalent Unicode spellings in the directory listing, pins and recent folders.
+  ([#6679](https://github.com/ovis-sh/ovis/pull/6679))
+- On a slow phone, closing a diff no longer closes the next Files sheet you open: when the
+  browser takes a while to step back from the closed diff, the app still recognises that step
+  as its own instead of treating it as your Back.
+  ([#6000](https://github.com/ovis-sh/ovis/pull/6000))
+- Chat follows Pi's selected branch after `/tree`, even before another reply is written.
+  Reinstall the Ovis Pi integration and restart Pi to enable live branch tracking.
+  ([#6575](https://github.com/ovis-sh/ovis/pull/6575))
+- Fullscreen pi and its gentle-shell launcher on herdr-core now scroll three rows per full mouse
+  wheel step at the default speed. A swipe moves one row per row of finger travel.
+  ([#6543](https://github.com/ovis-sh/ovis/pull/6543))
+- Switching apps to check a PC's pairing request keeps the same fingerprint on your phone.
+  Leaving the pairing page while it waits for approval cancels that request.
+  ([#6609](https://github.com/ovis-sh/ovis/pull/6609))
+- Going back before the pairing fingerprint appears on your phone now clears the approval
+  request on your PC.
+  ([#6720](https://github.com/ovis-sh/ovis/pull/6720))
+- Add PC keeps an unfinished code when you go back to My PCs. Paste pairing link opens
+  on the first tap during a code lookup. Editing a link or switching methods stops a
+  delayed network check from opening the previous link or QR code.
+  ([#6723](https://github.com/ovis-sh/ovis/pull/6723))
+- On Linux, the pending approvals list keeps refreshing if the socket table briefly
+  omits the browser connection.
+  ([#6723](https://github.com/ovis-sh/ovis/pull/6723))
+- With an account service that says why a sign-in ended, a desktop whose device was removed from the account now reads the account's other PCs as Removed instead of On, stops trying its account key and offers sign-in again. A PC still paired by code keeps working. This needs the account service update that reports the removal; until then the desktop says its sign-in ended, as before.
+  ([#5727](https://github.com/ovis-sh/ovis/pull/5727))
+- Settings → Runtime can preview another import from herdr once every terminal from the previous import has ended.
+  ([#6675](https://github.com/ovis-sh/ovis/pull/6675))
+- Settings > Runtime now marks as Default the runtime Ovis picks by itself on this PC (herdr TUI on
+  Windows, and wherever herdr is installed) instead of always herdr-core.
+  ([#6271](https://github.com/ovis-sh/ovis/pull/6271))
+- Moving everything to herdr-core no longer rolls back the whole move when an agent reads transiently busy for a moment
+  right before Ovis ends it: the pane gets a brief settle window (up to ~2.5 s) before aborting. When a pane still reads
+  busy, or another check that names one stops the move, the move journal records which pane and which check it was.
+  ([#6718](https://github.com/ovis-sh/ovis/pull/6718))
+- After a move to herdr-core and a switch back to herdr, Ovis no longer offers a move that would
+  build a second copy beside the terminals an earlier move left running on herdr-core, nor one while
+  herdr-core cannot be checked. Settings > Runtime lists what is left and, after a confirm that names
+  each one, ends the shells this PC's own moves left where only the shell is in front; anything with
+  a program or agent in front, and anything another Ovis left, is only listed, for you to end on
+  herdr-core.
+  ([#6279](https://github.com/ovis-sh/ovis/pull/6279))
+- A write the agent host may already have run is never reported as safe to send again. `@ovis/sdk`
+  reports `delivery_unknown`, or an unavailable reply marked `prior_effect`, as `outcome_unknown` and
+  not retryable, so `ovis sdk` and `ovis mcp` tell the caller to read the thread first. The host now
+  marks a write the agent host failed after taking it, and a write whose link failed mid-call, that way.
+  ([#6495](https://github.com/ovis-sh/ovis/pull/6495))
+- A sibling state folder whose relay identity file cannot be read or parsed (or when this folder's
+  own relay identity file cannot be read or parsed) is no longer treated as the same install: it is
+  neither repaired, migrated, nor merged, and paired devices and Tailscale sign-ins stay out with
+  guidance until the identity file is restored or the unrelated folder is removed.
+  ([#6844](https://github.com/ovis-sh/ovis/pull/6844))
+- The sidebar resize handle no longer reports a width above its maximum to screen readers when
+  the window is an odd number of pixels wide.
+  ([#6807](https://github.com/ovis-sh/ovis/pull/6807))
+- Sidebar agent rows (both Agents and Agents under workspaces), two-line workspace subtitles, and
+  sidebar filtering now sync with TabStrip's learned first-message titles (`autoTabNames`) and
+  single-pane custom tab renames when an agent does not report a conversation title of its own.
+  ([#6682](https://github.com/ovis-sh/ovis/pull/6682))
+- Ovis now trusts a PC's bridge registration only when no other account on that PC could have changed it: not the file,
+  not any folder above it, not through a link, a shared group or an access list. If anything is off, Ovis tells you
+  which path to fix and connects to nothing. On Windows, an access list Ovis can't read counts as unsafe too.
+  ([#6484](https://github.com/ovis-sh/ovis/pull/6484))
+- Ovis no longer forgets that a PC has used the encrypted connection when two Ovis windows save at the same moment.
+  ([#6484](https://github.com/ovis-sh/ovis/pull/6484))
+- Connecting to a PC over SSH can no longer hand that PC's access key to another program on your
+  computer that grabbed the connection's port first (most likely on Windows). Everything Ovis sends
+  to the PC's bridge now travels in an encrypted connection that only that bridge can open, and Ovis
+  tells you when another program answered instead. A bridge Ovis can update is updated before it
+  connects; Ovis never stops a program on that PC unless it is sure it is the old bridge. A PC whose
+  bridge is too old for this, and that Ovis can't update, still connects as before and shows a short
+  note asking you to update Ovis there. Once a bridge on a PC has used the encrypted connection, Ovis
+  won't connect to that bridge any other way.
+  ([#6353](https://github.com/ovis-sh/ovis/pull/6353))
+- On Linux and macOS, Ovis checks its state folder before it writes anything there at startup,
+  whichever runtime it serves: a folder that is a link (however it is spelled, a trailing slash
+  included), belongs to another account, or is held by another Ovis serving herdr-core now stops
+  Ovis with nothing written, and so does a state path with a `.` or `..` in it, which could name
+  one folder to the check and another to the files written. Before, telemetry could write its file
+  through a linked folder, or into a folder another Ovis held, before the server refused it. A
+  server serving herdr and one serving herdr-core no longer share a state folder, whichever starts
+  first; servers serving herdr still share one.
+  ([#6288](https://github.com/ovis-sh/ovis/pull/6288))
+- SSH and machine bridges, the machine profile and the fleet preview no longer write into a state
+  folder that is a link, belongs to another account, or another Ovis serving herdr-core holds; a
+  server also leaves the install's other state folder alone when it is such a folder, and says why.
+  ([#6423](https://github.com/ovis-sh/ovis/pull/6423))
+- A table cell's `<br>` (also `<br/>`, `<br />`) breaks the line in Chat, as on GitHub, instead of showing
+  as text; bold, links and other marks around it stay. A code span, math and an escaped `\<br>` keep it as
+  written, and a file's Preview draws its tables as before. Copying the table as Markdown writes the break
+  back as `<br>`; as CSV it stays a line inside the cell.
+  ([#6674](https://github.com/ovis-sh/ovis/pull/6674))
+- Copying a Markdown table as CSV or Markdown preserves the displayed text of local file links.
+  ([#6676](https://github.com/ovis-sh/ovis/pull/6676))
+- After herdr restarts, Ovis checks whether the new server supports direct terminal attachment
+  before deciding how to send input.
+  ([#6542](https://github.com/ovis-sh/ovis/pull/6542))
+- Text after a symbol drawn from a fallback font, such as Claude Code's `⎿`, stays in its
+  terminal columns in panes drawn with DOM rows; it used to slide right until the next styled
+  word, leaving the space before a bold number too narrow.
+  ([#6668](https://github.com/ovis-sh/ovis/pull/6668))
+- Reopening a busy herdr-core terminal now restores the whole screen, including parts of a
+  prompt or status bar that the program has not redrawn recently.
+  ([#6567](https://github.com/ovis-sh/ovis/pull/6567))
+- Korean (and other input method) text no longer changes look one syllable late in the GPU (WebGL2)
+  terminal: a committed syllable waiting for its echo is drawn by the terminal's own renderer, so the
+  echo replaces it without a visible change, and a TUI's own cursor no longer shows as a thin bar
+  beside it.
+  ([#6578](https://github.com/ovis-sh/ovis/pull/6578))
+- In the terminal, the first Korean syllable typed over a dim prompt such as Codex's no longer
+  appears faint and then brightens when the program echoes it.
+  ([#6788](https://github.com/ovis-sh/ovis/pull/6788))
+- Korean syllables no longer vanish on a slow connection: a syllable you commit in the terminal
+  stays drawn until the program echoes it, for up to 2.5 seconds. Text a program never prints
+  is still let go, and nothing is drawn at a password prompt. Scrolling back on a phone no longer
+  leaves the syllable drawn over the history.
+  ([#5964](https://github.com/ovis-sh/ovis/pull/5964))
+- When a terminal holds keys while taking back an idle pane or resuming a provisional connection,
+  Ovis now records `resume_held` and `resume_released` connection trace events (with wait duration,
+  held key count and outcome) and shows a subtle holding status banner once keys have waited past
+  250 ms instead of stalling silently.
+  ([#6855](https://github.com/ovis-sh/ovis/pull/6855))
+- Returning focus to the Ovis window now refreshes the idle-release timer, and an active pane is no
+  longer idle-released before the server confirms read-only watch support.
+  ([#6855](https://github.com/ovis-sh/ovis/pull/6855))
+- Typing in the terminal with predictive echo off no longer schedules an extra empty redraw before
+  the server's echo arrives, removing a one-frame (~16 ms) typing latency regression and an extra
+  WebGL2 draw pass per key.
+  ([#6587](https://github.com/ovis-sh/ovis/pull/6587))
+- Web links in wrapped terminal output stay clickable on the right row when the start of the line
+  has scrolled away or is too far back to read.
+  ([#6684](https://github.com/ovis-sh/ovis/pull/6684))
+- `ovis tui` no longer enters a `CSI I` / `DECSET 1004h` focus-report loop on focused Ghostty and
+  foot terminals, which locked panes in `Painting` and caused high CPU/GPU usage.
+  ([#6847](https://github.com/ovis-sh/ovis/pull/6847))
+- In the terminal screen, the navigate mode bar shows the workspace keys from your `[keys]`
+  config instead of always showing the arrow keys.
+  ([#6338](https://github.com/ovis-sh/ovis/pull/6338))
+- In the terminal screen, a navigate-mode key written twice in a way that arrives as one key
+  (`shift+meta+'` and `alt+"`, since herdr reads `meta` as Alt) now shows a note that the
+  second one is taken, as other actions already do, instead of vanishing from the key help
+  without a word.
+  ([#6247](https://github.com/ovis-sh/ovis/pull/6247))
+- Ovis now uses the full-color navy sheep icon consistently across the README, web favicons, PWA
+  and in-app marks, and Windows/Linux desktop app and window icons, while keeping system tray icons
+  and the Android notification badge monochrome.
+  ([#6801](https://github.com/ovis-sh/ovis/pull/6801))
+- A held first message for an unverified remote Codex launch no longer offers Send now when the
+  starting page leaves or the target changes. Edit and Discard remain available. (by @lvuping)
+  ([#6811](https://github.com/ovis-sh/ovis/pull/6811))
+- The usage popover opened while the page is still loading stays open: a terminal that finishes
+  loading its font no longer takes the keyboard from a control you pressed meanwhile.
+  ([#6030](https://github.com/ovis-sh/ovis/pull/6030))
+- Abort mid-handshake FAP sockets immediately on unmount without probing or caching `not_offered`,
+  preserve composer drafts when message sends fail, reuse `useAddressBar` for `popstate` handling,
+  and keep cold replay of historical thread failures silent without browser notifications or alerts.
+  ([#6482](https://github.com/ovis-sh/ovis/pull/6482))
+- On Windows PCs running `herdr-core`, installing the Pi integration
+  (`bun scripts/install-pi-integration.ts`) now enables native Chat transcripts, model and thinking
+  level switching, extension slash commands, and `pi-ask` question cards in `pi` panes instead of
+  falling back to the terminal.
+  (by @kyop21)
+  ([#6740](https://github.com/ovis-sh/ovis/pull/6740))
+- On Windows, direct-mode SSH port forwards using Windows' own `ssh.exe` now write stderr to a private temporary file
+  (with `LogLevel=ERROR` and without `-v` so the file stays bounded) instead of a Bun pipe, detect bind failures even
+  when `ssh.exe` hangs without exiting, cleanly stop the lingering process, and retry up to 3 times on a fresh local
+  port before failing.
+  ([#6854](https://github.com/ovis-sh/ovis/pull/6854))
+- On Windows, starting Ovis no longer waits on WMI: the start, its supervisor and the server read each process's
+  start time straight from Windows instead of running a PowerShell query for it, which on a busy PC could take
+  10 seconds each and made the start give up with "server did not answer".
+  ([#6534](https://github.com/ovis-sh/ovis/pull/6534))
+- The app and SDK refuse new tabs in workspaces managed by the Herdr app. A split that
+  cannot save its layout reports a conflict instead of a missing pane.
+  ([#6574](https://github.com/ovis-sh/ovis/pull/6574))
+
+### Maintenance
+- Removed unused dev, media-capture, trial-join, agent-matrix, and one-off QA/benchmark scripts,
+  the weekly OMP 19.4 legacy-scraping workflow, orphaned app icon/splash PNGs, and dead legacy
+  test fixtures.
+  ([#5759](https://github.com/ovis-sh/ovis/pull/5759))
+- The terminal screen's key help now settles two bindings that arrive as one key (`shift+2` and
+  `@`) the same way the input matching does, and says which binding keeps the key.
+  ([#6338](https://github.com/ovis-sh/ovis/pull/6338))
+
 ## [0.5.16] - 2026-12-09
 
 ### Added
@@ -4599,5 +6439,8 @@ between releases do not reach them. Remote-PC runtime bundles are versioned sepa
 - Full release notes: https://github.com/devswha/ovis/releases/tag/v0.1.0
 
 [0.5.15]: https://github.com/devswha/ovis/compare/v0.5.14...v0.5.15
-[Unreleased]: https://github.com/ovis-sh/ovis/compare/v0.5.16...HEAD
+[Unreleased]: https://github.com/ovis-sh/ovis/compare/v0.5.19...HEAD
+[0.5.19]: https://github.com/ovis-sh/ovis/compare/v0.5.18...v0.5.19
+[0.5.18]: https://github.com/ovis-sh/ovis/compare/v0.5.17...v0.5.18
+[0.5.17]: https://github.com/ovis-sh/ovis/compare/v0.5.16...v0.5.17
 [0.5.16]: https://github.com/ovis-sh/ovis/compare/v0.5.15...v0.5.16

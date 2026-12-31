@@ -1,5 +1,5 @@
 /**
- * Lightweight, read-only `.git` metadata inspection for workspace-switch endpoints (diff, log, PR,
+ * Lightweight, read-only `.git` metadata inspection for workspace-switch endpoints (diff, PR,
  * favicon). Reads `.git`, `HEAD`, `index`, and `refs/` directly from disk in ~0.1 ms with zero
  * subprocess spawns, falling back to `git` on anything non-standard (reftable, symlinks, custom
  * git binary, etc.).
@@ -266,10 +266,4 @@ export function gitRefsStamp(gitDir: string, commonDir: string, now = Date.now()
   // If loose ref count exceeded our per-file cap and a ref dir was just modified, skip cache.
   if (looseOverflow && recentDir) return null;
   return parts.join("\0");
-}
-
-export function lruPut<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
-  map.delete(key);
-  map.set(key, value);
-  if (map.size > max) map.delete(map.keys().next().value!);
 }

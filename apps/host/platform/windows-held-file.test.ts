@@ -5,7 +5,7 @@ import { join } from "node:path";
 import * as herdr from "../herdr/client.ts";
 import { ompTranscriptPath } from "../panes/transcript-paths.ts";
 import { ompHeldOpen, ompPaneRoute, ompRouteTranscript, windowsOmpHeld, type OmpRoute } from "../agents/omp/omp.ts";
-import { forgetWindowsHeldFile } from "./windows-held-file.ts";
+import { forgetWindowsHeldFile, windowsHeldFile } from "./windows-held-file.ts";
 import type { ProcessRow } from "./windows-processes.ts";
 
 type Holders = NonNullable<Parameters<typeof windowsOmpHeld>[1]>;
@@ -58,6 +58,21 @@ describe("Windows omp ownership", () => {
       if (!changed) return [owner];
       return state === "closed" ? [] : [owner, foreign];
     })).toBeNull();
+  });
+  it("does not wait past its 12 s for a query begun shortly before their end", async () => {
+    const mine = transcript("mine");
+    let passed = 0, queries = 0;
+    const now = performance.now.bind(performance);
+    using _clock = spyOn(performance, "now").mockImplementation(() => now() + passed);
+    const asked = bound(() => {
+      if (++queries > 1) return new Promise(() => {});
+      passed = 11_950;
+      return [owner];
+    });
+    expect(await Promise.race([asked, Bun.sleep(2000).then(() => "still waiting")])).toBeNull();
+    expect(queries).toBe(2);
+    passed = 0;
+    expect(await bound(async paths => paths.includes(mine) ? [owner] : []), "a look in time finds it").toBe(mine);
   });
   it("scans for the resumed transcript when the cached file query fails", async () => {
     const mine = transcript("mine");
@@ -238,4 +253,57 @@ it("keeps a herdr-reported Windows profile transcript when the process supplies 
     sample.mockRestore();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+describe("one pane holding several related files", () => {
+  it("rechecks the root and the workers, including after a cached single-file hit", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "related-rollouts-")));
+    try {
+      const parent = join(root, "parent.jsonl"), child = join(root, "child.jsonl");
+      for (const file of [parent, child]) writeFileSync(file, "{}");
+      const owner = { pid: process.pid + 1, started: 1n }, other = { pid: process.pid + 2, started: 2n };
+      const read = (holders: Holders, choose = (_paths: readonly string[]) => parent) =>
+        windowsHeldFile({ sessions: root, depth: 1 }, [owner.pid, other.pid], Date.now(), root, holders, undefined, choose);
+      expect((await read(files => files.includes(parent) ? [owner] : []))?.name).toBe(parent);
+      expect((await read(() => [owner]))?.name).toBe(parent);
+      for (const lost of [child, parent]) {
+        let checks = 0;
+        expect(await read(files => files.length === 1 && files[0] === lost && ++checks > 1 ? [] : [owner])).toBeNull();
+      }
+      expect(await read(files => files.length > 1 ? [owner, other] : [files[0] === parent ? owner : other])).toBeNull();
+      let calls = 0;
+      expect(await read(() => [owner], () => ++calls === 1 ? parent : child)).toBeNull();
+      expect(calls).toBe(2);
+    } finally { forgetWindowsHeldFile(root); rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+it("rechecks a Windows group without bisecting the store again and discovers changed workers", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "related-refresh-")));
+  try {
+    const names = Array.from({ length: 100 }, (_, i) => join(root, i + ".jsonl"));
+    for (const path of names) writeFileSync(path, "{}");
+    const parent = names[0]!, child = names[1]!, next = names[2]!;
+    const owner = { pid: process.pid + 1, started: 1n };
+    const read = async (held: string[]) => {
+      const probes: (readonly string[])[] = [];
+      const file = await windowsHeldFile({ sessions: root, depth: 1 }, [owner.pid], Date.now(), root, paths => {
+        probes.push(paths);
+        return paths.some(path => held.includes(path)) ? [owner] : [];
+      }, undefined, paths => paths.length === held.length && paths.every(path => held.includes(path)) ? parent : null);
+      expect(file?.name).toBe(parent);
+      for (const path of held) expect(probes.filter(paths => paths.length === 1 && paths[0] === path).length).toBeGreaterThanOrEqual(2);
+      return probes.length;
+    };
+    const cold = await read([parent, child]);
+    const warm = await read([parent, child]);
+    expect(warm).toBeLessThan(cold);
+    expect(warm).toBe(5);
+    await read([parent, next]);
+    await read([parent, next, child]);
+    renameSync(next, next + ".old");
+    writeFileSync(next, "{}");
+    await read([parent, next, child]);
+    await read([parent]);
+  } finally { forgetWindowsHeldFile(root); rmSync(root, { recursive: true, force: true }); }
 });

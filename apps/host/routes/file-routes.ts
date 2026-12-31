@@ -4,6 +4,7 @@
  */
 import { sep } from "node:path";
 
+import type { Films } from "../../../packages/api/page.ts";
 import type { ProjectFavicon } from "../../../packages/protocol/files.ts";
 import type { Access } from "../services/access/access.ts";
 import { isSecureRequest } from "../services/access/auth.ts";
@@ -11,8 +12,8 @@ import { claudeSessionTempDir, claudeTempBases } from "../agents/claude/claude-s
 import { claudePaneSession } from "../agents/claude/transcript-claude.ts";
 import { MAX_TEXT_SAVE_BODY_BYTES, readCappedText, saveEditableText, TextEditRefused, type TextTaskResult } from "../services/files/file-edit.ts";
 import { fileTask } from "../platform/file-pool.ts";
-import { crossSiteFileRead, type FileSafetyScope, PAGE_MEDIA_PATH, pageMediaSource, serveVerifiedRoute } from "../services/files/file-view.ts";
-import { pageMediaResponse, watchPageMedia } from "../services/files/file-page.ts";
+import { crossSiteFileRead, type FileSafetyScope, PAGE_MEDIA_PATH, type PageMedia, pageMediaSource, serveVerifiedRoute, type UntilEnds } from "../services/files/file-view.ts";
+import { keepPageMedia, pageMediaPlays, pageMediaResponse, watchPageMedia } from "../services/files/file-page.ts";
 import { paneGet } from "../herdr/client.ts";
 import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
@@ -20,7 +21,27 @@ import { paneContext, resolveAgent } from "../agents/common/pane-context.ts";
 import { findProjectFavicon } from "../services/files/project-favicon.ts";
 
 /** Who asks, as the dispatcher's access gate worked it out. */
-export interface FileRequester { bridgeAuthorized: boolean; requestHost: string | null; forwarded: boolean; client: string | null; access: Access }
+export interface FileRequester { requestHost: string | null; forwarded: boolean; client: string | null; access: Access }
+
+/** Where the media of a page plays from that is drawn for them, null where they reach no address of this PC. It plays only for the client address that had the page drawn, and ends with that device (file-page.ts). */
+function mediaFor(request: Request, { requestHost, forwarded, client, access }: FileRequester): PageMedia | null {
+  const source = access.level === "full" && access.via === "relay" ? null : pageMediaSource(requestHost, isSecureRequest(request), forwarded ? request.headers.get("x-forwarded-host") : null);
+  return source === null ? null : { source, client, device: access.level === "full" ? access.device?.id ?? null : null };
+}
+/** The same for the pages that packages/api draws, `until` the right to them ends. `done` ends the request, in which a device may be revoked before its page is there. */
+export function filmsFor(request: Request, requester: FileRequester, until: UntilEnds | undefined): (Films & { done: () => void }) | null {
+  const media = mediaFor(request, requester);
+  if (media === null) return null;
+  const { since, done } = watchPageMedia();
+  return {
+    at: media.source, done,
+    async of(page, named) {
+      const { films, grants } = await fileTask({ op: "films", page, named, media }, request.signal);
+      return { films, keep: () => keepPageMedia(grants, Date.now(), since, until) };
+    },
+    plays: (name) => pageMediaPlays(name, media.client),
+  };
+}
 
 const mayBeClaudeTemp = (path: string): boolean => claudeTempBases().some((base) => path.startsWith(base + sep));
 
@@ -33,7 +54,8 @@ async function claudeTempFolder(paneId: string): Promise<string | null> {
   } catch { return null; }
 }
 
-export async function handleFileRequest(request: Request, url: URL, pathname: string, { bridgeAuthorized, requestHost, forwarded, client, access }: FileRequester, scope: FileSafetyScope = {}): Promise<Response | null> {
+/** `until` the right of who asks ends: a file on its way to them stops then, and so do the films of a page drawn for them. */
+export async function handleFileRequest(request: Request, url: URL, pathname: string, { requestHost, forwarded, client, access }: FileRequester, scope: FileSafetyScope = {}, until?: UntilEnds): Promise<Response | null> {
   if (pathname === "/api/fs/stat" || pathname === "/api/fs/file" || pathname === "/api/fs/favicon") {
     setRequestRoute(pathname);
     if (request.method !== "GET" && request.method !== "HEAD") return badRequest("method_not_allowed", "use GET");
@@ -41,7 +63,7 @@ export async function handleFileRequest(request: Request, url: URL, pathname: st
     // a device revoked, or a client signed out, while this request finds and draws a page gets none
     // of its media addresses (file-page.ts)
     const watch = watchPageMedia();
-    try { return await fileRoute(request, url, pathname, { bridgeAuthorized, requestHost, forwarded, client, access }, watch, scope); } catch (error) { return errorResponse(error); } finally { watch.done(); }
+    try { return await fileRoute(request, url, pathname, { requestHost, forwarded, client, access }, watch, scope, until); } catch (error) { return errorResponse(error); } finally { watch.done(); }
   }
 
   // a text file read to edit and saved (file-edit.ts); who may is checked by the dispatcher (textEditAllowed)
@@ -95,7 +117,7 @@ function textAnswer(result: TextTaskResult): Response {
 }
 
 /** GET/HEAD /api/fs/stat, /api/fs/file and /api/fs/favicon, past the method and site checks. */
-async function fileRoute(request: Request, url: URL, pathname: string, { bridgeAuthorized, requestHost, forwarded, client, access }: FileRequester, watch: ReturnType<typeof watchPageMedia>, scope: FileSafetyScope): Promise<Response> {
+async function fileRoute(request: Request, url: URL, pathname: string, { requestHost, forwarded, client, access }: FileRequester, watch: ReturnType<typeof watchPageMedia>, scope: FileSafetyScope, until: UntilEnds | undefined): Promise<Response> {
   if (pathname === "/api/fs/favicon") {
     const root = url.searchParams.get("root") ?? "";
     if (root.trim() === "") return badRequest("missing_root", "root is required");
@@ -108,9 +130,7 @@ async function fileRoute(request: Request, url: URL, pathname: string, { bridgeA
     try { cwd = (await paneContext(paneId)).cwd; } catch { paneUnread = true; }
   }
   const path = url.searchParams.get("path") ?? "";
-  const mediaSource = bridgeAuthorized || (access.level === "full" && access.via === "relay") ? null : pageMediaSource(requestHost, isSecureRequest(request), forwarded ? request.headers.get("x-forwarded-host") : null);
-  // its media plays only for the client address that rendered it, and ends with that device (file-page.ts)
-  const media = mediaSource === null ? null : { source: mediaSource, client, device: access.level === "full" ? access.device?.id ?? null : null };
+  const media = mediaFor(request, { requestHost, forwarded, client, access });
   return serveVerifiedRoute({
     mode: pathname === "/api/fs/stat" ? "stat" : "file",
     input: path,
@@ -125,5 +145,6 @@ async function fileRoute(request: Request, url: URL, pathname: string, { bridgeA
     watch,
     stream: access.level === "full" && access.via === "relay",
     scope,
+    until,
   });
 }

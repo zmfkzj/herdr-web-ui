@@ -1,17 +1,22 @@
 /** Real React + real review store and Guacamole websocket, with isolated Pi/guacd fixtures. */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as netServer, type Socket } from "node:net";
+import tailwindcss from "@tailwindcss/vite";
+import { build } from "vite";
 import { chromium } from "playwright-core";
 import { PiVisualService, type PiPane } from "../apps/host/services/pi-visual/service.ts";
 import { DesktopTunnel, instruction, InstructionParser } from "../apps/host/services/pi-visual/guacamole.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
-const root=mkdtempSync(join(tmpdir(),"pi-visual-browser-"));const outputs=join(process.cwd(),"evidence","pi-visual");mkdirSync(outputs,{recursive:true});
+const root = mkdtempSync(join(tmpdir(), "pi-visual-browser-"));
+const outputs = process.env["QA_SHOTS"] || join(process.cwd(), "evidence", "pi-visual");
+mkdirSync(outputs, { recursive: true });
 let browser:Awaited<ReturnType<typeof chromium.launch>>|undefined;let server:ReturnType<typeof Bun.serve>|undefined;
 let service:PiVisualService|undefined;const sockets=new Set<Socket>();const received:string[][]=[];
 const guacd=netServer(socket=>{
@@ -39,44 +44,127 @@ try {
     rows[at]=marked?90:235;rows[at+1]=marked?130:240;rows[at+2]=marked?190:245;
   }
   const png=Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk("IHDR",header),chunk("IDAT",deflateSync(rows)),chunk("IEND",Buffer.alloc(0))]);
-  service=new PiVisualService(root,{guacdPort:port,identity:async(_pane,expected)=>{assert.ok(!expected||expected===pane.session);return pane;},workers:()=>({...pane,observedAt:Date.now(),truncated:false,source:"original-pi-orche-records",workers:[{job:"J1",worker:"W1",role:"implement",state:"running",request:"Review the visual interface",summary:"",started:Date.now(),model:"fixture/model",children:[]}]}),image:async()=>({mediaType:"image/png",bytes:png})});
-  const build=await Bun.build({entrypoints:["scripts/fixtures/pi-visual.tsx"],outdir:root,target:"browser",define:{"process.env.NODE_ENV":'"development"'}});assert.ok(build.success,build.logs.map((log)=>log.message).join("\n"));
-  let uploads=0,desktopTickets=0,dropSwitch=false;
+  const digest = createHash("sha256").update(png).digest("hex"), ref = "pi:fixture:0";
+  const query = new URLSearchParams({ pane_id: pane.paneId, ref, session: pane.sessionId, digest: digest.slice(0, 32) });
+  // Vite handles the client's SVG globs, lazy modules and Tailwind. Only this temporary build is served.
+  await Bun.write(join(root, "index.html"), `<!doctype html><html lang="en"><head>
+    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    </head><body><div id="root" data-image="/api/pane/conversation/image?${query.toString().replaceAll("&", "&amp;")}"></div>
+    <script type="module" src="/pi-visual.tsx"></script></body></html>`);
+  await build({
+    root, configFile: false, envDir: false, publicDir: false, logLevel: "error",
+    resolve: { alias: { "/pi-visual.tsx": join(import.meta.dir, "fixtures/pi-visual.tsx") } },
+    plugins: [tailwindcss()], build: { target: "esnext" },
+  });
+
+  let finished = false, polls = 0, uploads = 0, desktopTickets = 0, dropSwitch = false;
+  const unexpected: string[] = [];
+  service = new PiVisualService(root, {
+    guacdPort: port, discovery: () => false, viewers: async () => [],
+    identity: async (id, expected) => {
+      assert.equal(id, pane.paneId);
+      assert.ok(!expected || expected === pane.session);
+      return pane;
+    },
+    workers: () => {
+      polls++;
+      return {
+        session: pane.session, sessionId: pane.sessionId, observedAt: Date.now(), truncated: false, source: "original-pi-orche-records",
+        workers: [{ job: "J1", worker: "W1", role: "implement", state: finished ? "done" : "running", request: "Review the visual interface", summary: "", started: Date.now(), model: "fixture/model", children: [] }],
+      };
+    },
+    image: async (id, requested) => {
+      assert.equal(id, pane.paneId);
+      assert.equal(requested, ref);
+      return { mediaType: "image/png", bytes: png };
+    },
+  });
   server=Bun.serve<{desktop:DesktopTunnel}>({port:0,hostname:"127.0.0.1",async fetch(request,srv){
     const url=new URL(request.url);
     if(url.pathname==="/ws") {const desktop=await service!.take(request);if(srv.upgrade(request,{headers:{"sec-websocket-protocol":"guacamole"},data:{desktop}}))return;service!.release(desktop);return new Response("upgrade required",{status:426});}
     if(url.pathname==="/api/pane/pi-visual/desktop")desktopTickets++;
+    // The host also reviews files by path. Never expose that capability from an unauthenticated fixture.
+    if (url.pathname === "/api/pane/pi-visual/review/open") {
+      const { source } = await request.clone().json() as { source?: { kind?: string; ref?: string } };
+      if (source?.kind !== "conversation" || source.ref !== ref) return new Response("Not a fixture image", { status: 400 });
+    }
     if(url.pathname.startsWith("/api/pane/pi-visual/"))return service!.handle(request,url,false);
     if(url.pathname==="/fixture/keys")return new Response(JSON.stringify(received.filter(p=>p[0]==="key")),{headers:{"content-type":"application/json"}});
-    if(url.pathname==="/api/pane/image") {uploads++;return new Response(JSON.stringify({path:"/fixture/review.png"}),{headers:{"content-type":"application/json"}});}
-    if(url.pathname==="/")return new Response('<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/pi-visual.css"></head><body><div id="root"></div><script type="module" src="/pi-visual.js"></script></body></html>',{headers:{"content-type":"text/html"}});
-    const asset=Bun.file(join(root,url.pathname.slice(1)));return await asset.exists()?new Response(asset):new Response("Not found",{status:404});
+    if (url.pathname === "/api/pane/image" && request.method === "POST") {
+      uploads++;
+      const body = await request.json() as { pane_id: string; content_type: string; data_base64: string; name: string };
+      assert.equal(body.pane_id, pane.paneId);
+      assert.equal(body.content_type, "image/png");
+      assert.equal(body.name, `review-${digest.slice(0, 12)}.png`);
+      assert.ok(Buffer.from(body.data_base64, "base64").subarray(0, 24).equals(png.subarray(0, 24)), "PNG with the source dimensions");
+      return Response.json({ path: "/fixture/review.png" });
+    }
+    if (request.method !== "GET") unexpected.push(`${request.method} ${url.pathname}`);
+    if (url.pathname === "/v1/panes/w1%3Ap1/work") return Response.json({ tasks: [], plan: [] });
+    const asset = Bun.file(join(root, "dist", url.pathname === "/" || url.pathname === "/pane/w1%3Ap1" ? "index.html" : url.pathname));
+    return await asset.exists() ? new Response(asset) : new Response("Not found", { status: 404 });
   },websocket:{open(ws){ws.data.desktop.bind(ws);},message(ws,raw){if(dropSwitch&&String(raw).includes("pi-input"))return;ws.data.desktop.message(String(raw));},close(ws){service!.release(ws.data.desktop);}}});
   process.env["HERDR_PI_GUACD_ENABLED"]="1";
   browser=await chromium.launch({executablePath:chromePath(),headless:true,args:["--no-sandbox"]});
   for(const [name,width,height] of [["desktop",1440,1000],["mobile",390,844]] as const){
-    const context=await appContext(browser,{viewport:{width,height}});const page=await context.newPage();const failures:string[]=[];page.on("pageerror",error=>failures.push(error.message));
-    await page.goto(`http://127.0.0.1:${server.port}`);await page.getByText("Pi workers and desktop",{exact:true}).click();await page.getByText("Review the visual interface").waitFor();
-    await page.getByRole("button",{name:"Review fixture image"}).click();await page.getByRole("button",{name:"Add center comment"}).waitFor();
-    await page.waitForFunction(()=>{const image=document.querySelector(".pi-review-image img") as HTMLImageElement|null;return image?.complete&&image.naturalWidth;});
-    if(name==="desktop")await page.getByRole("button",{name:"Add center comment"}).click();
-    else assert.equal(await page.getByLabel("Comment 1",{exact:true}).inputValue(),"Move the marked part to the left (desktop).");
-    await page.getByLabel("Comment 1",{exact:true}).fill(`Move the marked part to the left (${name}).`);
-    await page.getByRole("button",{name:"Save",exact:true}).click();await page.getByText("Saved",{exact:true}).waitFor();
-    // no message box to show it in: refused where it is clicked, nothing uploaded or added, the review stays
-    const kept=`Keep this line (${name})`;await page.evaluate((text:string)=>localStorage.setItem("ovis:composer-draft:p1",text),kept);
-    const box=page.getByLabel("Message box available",{exact:true});const before:number=uploads;
-    await box.evaluate(el=>(el as HTMLInputElement).click());
-    await page.getByRole("button",{name:"Create feedback draft"}).click();await page.getByRole("alert").getByText("The message box is not available right now.",{exact:true}).waitFor();
-    assert.equal(uploads,before,"nothing is uploaded for a refused draft");assert.equal(await page.evaluate(()=>localStorage.getItem("ovis:composer-draft:p1")),kept);
-    assert.equal(await page.getByLabel("Comment 1",{exact:true}).inputValue(),`Move the marked part to the left (${name}).`);
-    await page.screenshot({path:join(outputs,`${name}-review-refused.png`)});
-    await box.evaluate(el=>(el as HTMLInputElement).click());
-    // with one: the review closes on its own and hands over to the message box, after what it held
-    await page.getByRole("button",{name:"Create feedback draft"}).click();await page.getByText("Message box shown 1",{exact:true}).waitFor();
-    await page.locator(".pi-review").waitFor({state:"detached"});
-    const draft=await page.evaluate(()=>localStorage.getItem("ovis:composer-draft:p1"));assert.ok(draft?.startsWith(`${kept}\n\nPlease revise the marked image`));assert.ok(draft?.includes("Move the marked part"));assert.ok(draft?.includes('"/fixture/review.png"'));
-    await page.screenshot({path:join(outputs,`${name}-review.png`)});
+    const context = await appContext(browser, { viewport: { width, height }, isMobile: name === "mobile", hasTouch: name === "mobile" });
+    const page = await context.newPage(), failures: string[] = [];
+    page.on("pageerror", error => { failures.push(error.message); console.error(error); });
+    const button = (label: string) => page.getByRole("button", { name: label, exact: true });
+    const box = page.getByLabel("Message box available", { exact: true });
+    const composer = page.getByRole("combobox", { name: "Message Pi…" });
+    const comment = page.getByLabel("Comment 1", { exact: true });
+    const review = async () => {
+      await button("Review fixture image").click();
+      await page.waitForFunction(() => document.querySelector<HTMLImageElement>(".pi-review-image img")?.naturalWidth === 800);
+    };
+    const kept = `Keep this line (${name})`, note = `Move the marked part to the left (${name}).`;
+    finished = false;
+    const initialPolls = polls;
+    await page.goto(`http://127.0.0.1:${server.port}`);
+    const tools = page.getByText("Pi workers and desktop", { exact: true });
+    await tools.waitFor();
+    assert.equal(polls, initialPolls, "the closed panel does not poll");
+    await tools.click();
+    await page.getByText("Review the visual interface", { exact: true }).waitFor();
+    await page.getByText("Running", { exact: true }).waitFor();
+    finished = true;
+    await page.getByText("Completed", { exact: true }).waitFor();
+    assert.ok(polls >= initialPolls + 2, "a second worker snapshot was rendered without reopening the panel");
+
+    await composer.fill(kept);
+    await box.uncheck();
+    await review();
+    if (name === "desktop") await button("Add center comment").click();
+    else assert.equal(await comment.inputValue(), "Move the marked part to the left (desktop).");
+    await comment.fill(note);
+    await button("Save").click();
+    await page.getByText("Saved", { exact: true }).waitFor();
+    const before = uploads;
+    await button("Create feedback draft").click();
+    await page.getByRole("alert").filter({ hasText: "The message box is not available right now." }).waitFor();
+    assert.equal(uploads, before, "nothing is uploaded for a refused draft");
+    assert.equal(await comment.inputValue(), note);
+    await page.screenshot({ path: join(outputs, `${name}-review-refused.png`) });
+
+    // Use the controls outside the modal only after closing it. Neither refusal nor reopening lost any text.
+    await button("Close").click();
+    await box.check();
+    assert.equal(await composer.inputValue(), kept);
+    await review();
+    assert.equal(await comment.inputValue(), note);
+    await button("Create feedback draft").click();
+    await page.locator(".pi-review").waitFor({ state: "detached" });
+    await page.waitForURL("**/pane/w1%3Ap1");
+    await composer.waitFor();
+    await page.waitForFunction(() => document.activeElement instanceof HTMLTextAreaElement && document.activeElement.selectionStart === document.activeElement.value.length);
+    const bounds = await composer.boundingBox();
+    assert.ok(bounds && bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width && bounds.y + bounds.height <= height, "the focused composer is on screen");
+    const draft = await composer.inputValue();
+    assert.equal(draft, `${kept}\n\nPlease revise the marked image using these comments:\n"/fixture/review.png"\nImage SHA-256: ${digest}\n1. [x,y,w,h normalized: 0.5000, 0.5000, 0.0000, 0.0000] ${note}`);
+    assert.equal(uploads, before + 1);
+    assert.equal(await page.locator("output").innerText(), "Messages sent: 0");
+    await page.screenshot({ path: join(outputs, `${name}-review.png`) });
     if(name==="desktop"){
       await page.getByRole("button",{name:"Open private desktop"}).click();await page.getByLabel("RDP port",{exact:true}).fill("3399");await page.getByLabel("One-time viewer password",{exact:true}).fill("fixture-secret");await page.getByLabel("Certificate SHA-256",{exact:true}).fill("ab".repeat(32));
       await page.getByRole("button",{name:"Connect",exact:true}).click();
@@ -117,7 +205,7 @@ try {
       assert.equal(desktopTickets,tickets,"no new ticket for a switch");
       assert.equal(await page.getByLabel("One-time viewer password",{exact:true}).inputValue(),"");
       assert.ok(!received.some(p=>p[0]==="pi-input"),"the switch never reaches guacd");
-      // an unanswered switch (an older bridge): stays view-only and says why
+      // An unanswered switch stays view-only and says why.
       dropSwitch=true;
       await toggle.click();
       await page.getByText(/did not confirm the input switch/).waitFor({timeout:10000});
@@ -160,7 +248,12 @@ try {
       assert.ok(!received.some(p=>p[0]==="key"&&p[1]==="65307"));
       assert.ok(!(await page.evaluate(()=>JSON.stringify(localStorage))).includes("fixture-control"));
     }
-    assert.deepEqual(failures,[]);await context.close();console.log(`PASS ${name}: image comments, persistence, feedback draft${name==="desktop"?", desktop handshake/render":""}`);
+    await page.reload();
+    assert.equal(await composer.inputValue(), draft, "the unsent draft survives reload");
+    assert.deepEqual(unexpected, [], "no message or other unexpected write reached the server");
+    assert.deepEqual(failures, []);
+    await context.close();
+    console.log(`PASS ${name}: worker polling, image review and persistence, refused feedback, visible unsent draft with prior text${name === "desktop" ? ", desktop handshake/render and input switching" : ""}`);
   }
   assert.equal(uploads,2);
 } finally {await browser?.close();void server?.stop(true);service?.close();for(const socket of sockets)socket.destroy();guacd.close();rmSync(root,{recursive:true,force:true});}

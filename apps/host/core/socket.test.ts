@@ -21,6 +21,17 @@ function socket(stopped: boolean, accountEnabled = false) {
 
 
 
+it("hands a private desktop socket only to its tunnel, with no session frames or terminal input", async () => {
+  const { handler, client } = socket(false), messages: string[] = [];
+  client.data.desktop = { bind: (web) => { expect(web).toBe(client); }, message: (text) => messages.push(text) };
+  const sent = spyOn(client, "send");
+  await handler.open(client);
+  await handler.message(client, "4.sync,1.0;");
+  await handler.message(client, '{"type":"ping","id":1}');
+  expect(messages).toEqual(["4.sync,1.0;", '{"type":"ping","id":1}']);
+  expect(sent).not.toHaveBeenCalled();
+});
+
 it("sends a roster notice the socket refused once the socket drains", async () => {
   const handler = createSocket({
     clients: new Set(), present: new Set(), stopped: () => false, admit: () => true, setRole() {}, watchable: () => true, terminalHistory: () => false, terminalModes: () => false, watchPane() {}, unwatchPane() {},
@@ -48,6 +59,19 @@ it("answers a frame that is JSON but no object as it answers one of no known typ
   const sent = spyOn(client, "send");
   for (const frame of ["null", "[]", "1", "\"x\"", "true", "{}"]) await handler.message(client, frame);
   expect(sent).not.toHaveBeenCalled();
+});
+
+it("somebody who has no sign-in here cannot say that a person looks at Ovis, which would hold its alerts back", async () => {
+  for (const stranger of [true, undefined] as const) {
+    const present = new Set<Client>(), heard: string[] = [], { client } = socket(false), handler = createSocket({
+      clients: new Set(), present, stopped: () => false, admit: () => true, setRole() {}, watchable: () => true, terminalHistory: () => false, terminalModes: () => false, watchPane() {}, unwatchPane() {},
+      end() {}, holdPending() {}, attachments: new Map(), clientSnapshot: async () => ({}) as SessionSnapshot, herdrLifetime: () => undefined, browserSnapshot: (snapshot) => snapshot, countVisit() {}, drainOutput() {}, frames: {} as never,
+    });
+    client.data.relay = { bind() {}, message(raw) { heard.push(String(raw)); }, close() {}, ...stranger && { stranger } };
+    const says = JSON.stringify({ type: "presence", active: true });
+    await handler.message(client, says);
+    expect([present.size, heard]).toEqual([stranger ? 0 : 1, [says]]);
+  }
 });
 
 it("closes only that socket with 1011 when a frame fails outside the frame handlers' own catch", async () => {
@@ -87,7 +111,7 @@ it("tells a new connection its features before its snapshot, which waits on herd
     const client: Client = { data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN, getBufferedAmount: () => 0, send: (raw: string) => { frames.push(JSON.parse(raw)); return raw.length; }, close: () => {} };
     const opened = handler.open!(client);
     expect(frames.map((frame) => frame.type)).toEqual(["features"]);
-    expect(frames[0]!.features).toEqual(expect.arrayContaining(["submit", "pending-input", "terminal-insert", "watch"]));
+    expect(frames[0]!.features).toEqual(expect.arrayContaining(["submit", "pending-input", "terminal-insert", "watch", "codex-text-paths"]));
     expect(frames[0]!.features).not.toContain("terminal-history");
     // herdr's attach never says how the program reads an arrow: the browser names it for herdr to encode
     expect(frames[0]!.features).not.toContain("terminal-modes");

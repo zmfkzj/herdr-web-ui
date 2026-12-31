@@ -7,8 +7,14 @@ export const CLAUDE_FOLDED_DRAFT_MESSAGE = "Claude Code's input box holds a past
 /** The bridge's `agent_not_ready` message when no agent is in front of the pane at all (#511); the same code also says an agent's input state is unknown. */
 export const NO_AGENT_MESSAGE = "No agent is in front of this pane now; nothing was typed";
 
+/** The bridge's `agent_not_ready` message on a first message whose agent did not come up in time (apps/host/core/claude-start.ts). */
+export const AGENT_NOT_STARTED_MESSAGE = "The agent has not finished starting; check it in the terminal, then send this message";
+
 /** The fallback paste finished, but the bridge deliberately did not send its separate Enter. */
 export const FALLBACK_ENTER_WITHHELD_MESSAGE = "The message was pasted, but the terminal menu could not be ruled out before Enter. Check the terminal before sending again.";
+
+export const WITHHELD_WORKING_MESSAGE = "Claude is working, and Esc would stop its turn, so nothing was pressed. Take it back once Claude is done.";
+export const WITHHELD_CHANGED_MESSAGE = "Ovis could not verify the pasted message in Claude Code. Check the terminal.";
 
 /**
  * The bridge's `submit_changed` message when Send now queued its message in a working Grok and pressed nothing more
@@ -49,10 +55,18 @@ export function submitNotTyped(code: string): boolean {
     // Claude Code's rewind dialog was on screen: nothing went into it
     "rewind_dialog_open",
     "held_input",
+    // the agent's own server refused a command sent as data before it ran (a Codex review), with its reason
+    "agent_refused",
     "not_transmitted",
     "capabilities_unknown",
+    // the message was changed in its box while it waited for the pane's terminal (wsSubmit)
+    "draft_changed",
     // a message for an agent alone was not sent to a bridge that cannot keep that rule (HerdrSocket)
     "agent_only_unsupported", "session_target_unsupported",
+    // Send it or Take it back was not sent to a PC that would paste the message again (wsSubmit)
+    "withheld_unsupported",
     // a hold that must never go on its own was not sent to a bridge that cannot hold one (HerdrSocket)
-    "pending_hold_unsupported"].includes(code);
+    "pending_hold_unsupported",
+    // Send it or Take it back on a withheld message found Claude Code's box changed, and pressed nothing
+    "input_changed"].includes(code);
 }

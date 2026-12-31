@@ -2,8 +2,11 @@ import type { ACCOUNT_OPENS_ALL_CAPABILITY, BlockReceipt, DeviceNotice, NoticeAn
 import type { HopMarks } from "./hop-marks.ts";
 import type { WriteStamp } from "./input-ledger.ts";
 import type { LeaseClientFrame, LeaseServerFrame } from "./typing-lease.ts";
-import type { MachineAction, MachineEvent } from "./machines.ts";
+import type { MachineEvent } from "./machines.ts";
 import type { CoreStatusTime, PaneContext, PlanSummary, SessionSnapshot } from "./protocol.ts";
+import type { TaskReceipt } from "./session-turn.ts";
+import type { DelegationsFrame } from "./delegation.ts";
+import type { FinishAlert } from "./notify-policy.ts";
 import type { AgentStatus } from "./runtime-api.ts";
 
 /** WebSocket at /ws
@@ -83,9 +86,10 @@ export type ClientMessage =
    * Subscribe to this connection server's authorized machine document; requires machine-events. `notify` (feature
    * "machine-events-notify"): each roster comes as its revision (machines-changed) for the client to read with GET
    * /api/machines, never whole; the other documents still come whole. An older server ignores it and sends the roster.
-   * `actions`: the PC actions this client words (MACHINE_ACTIONS, as a roster read's `actions=`); an older server ignores it.
+   * `browser_panels`: this client reads the browser panels again when told (`browser-panels` events, as the event
+   * stream's `browser_panels=1`); a client that does not say so is never sent one.
    */
-  | { type: "machine-events"; enabled: boolean; compact_agents?: boolean; notify?: boolean; actions?: readonly MachineAction[] }
+  | { type: "machine-events"; enabled: boolean; compact_agents?: boolean; notify?: boolean; browser_panels?: boolean }
   /** the typing lease (feature `typing-lease`, typing-lease.ts) */
   | LeaseClientFrame
   /** keep_size: the grid is covered (the chat lens), so the attach leaves the shared pty's size as it is */
@@ -96,7 +100,7 @@ export type ClientMessage =
    * `detached: true` (feature "conversation-watch-detached"): an interest that needs no attachment, for a client that
    * shows the chat and no terminal. It survives attaching and detaching the pane and ends with a `detached: true`
    * disable or the connection; at most 32 per connection (`too_many_conversation_watches`). */
-  | { type: "conversation-watch"; pane_id: string; enabled: boolean; detached?: boolean; visible_cards?: true }
+  | { type: "conversation-watch"; pane_id: string; enabled: boolean; detached?: boolean }
   /** feature "prompt-watch": a `prompt-changed` whenever the prompt on the pane's screen opens, closes or becomes
    * another one, without attaching the pane. Ends with a disable, the connection, or an error `prompt_watch_ended`
    * (the pane closed, or its screen could not be read 10 times in a row); at most 32 per connection
@@ -113,13 +117,16 @@ export type ClientMessage =
    * text was written or refused. Without it no input-result comes, as on an older bridge. */
   | { type: "input"; pane_id: string; text: string; stop?: true; automatic?: true; id?: number }
   /** `id` (feature "keys-receipt"): numbered with `input`'s ids, and answered with an input-result the same way once
-   * herdr or the attach took the keys, or they were refused. Without it no input-result comes, as on an older bridge. */
+   * herdr or the attach took the keys, or they were refused. Without it no input-result comes, as on an older bridge. An
+   * empty list is answered at once, ahead of keys sent before it. */
   | { type: "keys"; pane_id: string; keys: string[]; id?: number }
   /** a composer message, sent to servers whose snapshot lists "submit": the server types it and
    * its own Enter after a short gap, and answers with a submit-result of the same id. `text` is
    * the message as written (agent.prompt pastes it itself), `payload` the same shaped for the
-   * pane's bracketed-paste mode, typed when no agent is in front. `typed`: the terminal's own
-   * input line, which types `payload` like the keyboard would even into an agent's open menu.
+   * pane's bracketed-paste mode, typed where the runtime cannot prompt the agent. With only a plain
+   * shell in front nothing is typed (agent_not_ready), with or without `agent_only`. `typed`: the
+   * terminal's own input line, which types `payload` like the keyboard would, into a shell and even
+   * into an agent's open menu.
    * An immediate submit (no `delivery`, or `immediate`) is canonical or refused with invalid_submit_text before
    * anything is typed or a draft cleared: `text` holds no terminal control character but tab and newline (so no
    * paste marker), at most 20000 characters (32768 with `typed`) once trailing newlines are dropped and CRLF or a
@@ -162,22 +169,32 @@ export type ClientMessage =
    * `expected_target` (feature "session-target"): the selected live session, checked again after the
    * pane's input lane and typing lease admit an immediate agent-only send. A draft retry with the
    * same command_key must carry the same target.
-   * `pending_target` (feature "pending-target") binds a queued or held agent-only message and its saved resend to the
+   * `pending_target` (feature "pending-target") binds a queued or held message and its saved resend to the
    * conversation selected when the user pressed Send. The queue checks it before acceptance and delivery.
+   * Only OpenCode accepts a target without `agent_only`, so an ordinary message can use skill autocomplete.
    * `queue_agent` requests native delivery of an agent-only follow-up. The host verifies the named
-   * foreground agent and chooses its queue keys. Claude and session-bound Codex also require `pending_target`.
+   * foreground agent and chooses its queue keys. Claude, OpenCode and session-bound Codex require `pending_target`.
    * Older hosts ignore the hint and keep the message in the ordinary Ovis queue.
    * `command_key`: UUID of a draft send, kept across manual retries until edited or acknowledged.
    * The WebSocket upgrade's optional `receipt_resume_id` identifies the browser even before attach.
-   * A recent acceptance for this pane, device and browser answers `replayed`; an uncertain result
-   * repeats its refusal. Neither writes again. A replayed pending item is a copy, not a lease. */
-  | { type: "submit"; id: number; pane_id: string; text: string; payload: string; typed?: boolean; delivery?: "immediate" | "queue" | "hold"; queue_agent?: string; clear_draft?: string; send_anyway?: true; resend_id?: string; resend_generation?: number; agent_only?: true; command_key?: string; expected_target?: string; pending_target?: string }
+   * A recent acceptance for this pane, device and browser answers `replayed`, as does one whose message still waits in
+   * the queue or whose turn still runs (task-receipts); an uncertain result repeats its refusal. Neither writes again.
+   * A replayed pending item is a copy, not a lease.
+   * `withheld` (feature "withheld-enter"): the same message again, after a submit_partial whose message is
+   * FALLBACK_ENTER_WITHHELD_MESSAGE for a Claude Code pane: `send` presses Enter, `take_back` clears the box, each only
+   * while the Claude the text was pasted into still shows exactly that paste in its box (else input_changed, nothing
+   * pressed). Immediate only, with nothing else that changes delivery. Older servers ignore it and send the message again. */
+  | { type: "submit"; id: number; pane_id: string; text: string; payload: string; typed?: boolean; delivery?: "immediate" | "queue" | "hold"; queue_agent?: string; clear_draft?: string; send_anyway?: true; resend_id?: string; resend_generation?: number; agent_only?: true; command_key?: string; expected_target?: string; pending_target?: string; withheld?: "send" | "take_back" }
   /** `withdrawal_only`: Edit's discard may withdraw only queued/held input; uncertain text stays
    * with its owner and returns pending_uncertain, rather than being dismissed. Older servers ignore
    * this optional field and retain their existing discard behaviour, without this protection.
    * `launch_ended`: the client tells first_message_launch_ended apart; an older one, which would take that
    * unknown code as maybe typed, is answered pending_target_changed for it */
   | { type: "pending-action"; id: number; pane_id: string; pending_id: string; action: "steer" | "discard"; resend_generation?: number; launch_ended?: true; withdrawal_only?: true }
+  /** What became of the send whose `command_key` is `request_id` (feature "task-receipts"): answered with a
+   * task-receipt, and with each later one of that send while this connection lasts. It never sends input. Asked after
+   * a reconnect in place of sending the message again. */
+  | { type: "task-lookup"; pane_id: string; request_id: string }
   /** the terminal's input line typed into the pane without Enter (feature "terminal-insert"), answered
    * with an insert-result of the same id once herdr has the bytes. `text` is one line of the draft,
    * as written: a line break is refused (`unsafe_multiline`), since nothing reports whether the pane's
@@ -274,11 +291,22 @@ export interface ClientConnectionTrace {
  * `typing-lease`: the PC grants a pane's typing lease and holds every other Ovis writer at its write gate while it is
  * held (typing-lease.ts). Through another PC it holds only when each forwarding PC marked its hop in
  * `typing_lease_hops`.
+ * `task-receipts`: a `task-lookup` is answered (session-turn.ts). Listed only to a connection whose sends the PC can
+ * tell from another browser's: a paired device, or one behind a PC that names its browsers.
  */
-export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "input-ledger" | "typing-lease" | "submit" | "pending-input" | "pending-hold" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "session-target" | "pending-target" | "machine-events" | "machine-events-notify" | "terminal-history" | "terminal-modes" | "input-receipt" | "keys-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3";
+export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "input-ledger" | "typing-lease" | "submit" | "pending-input" | "pending-hold" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "session-target" | "codex-text-paths" | "pending-target" | "machine-events" | "machine-events-notify" | "terminal-history" | "terminal-modes" | "input-receipt" | "keys-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3" | "task-receipts" | "withheld-enter";
 
 /** Where a connection's machine events go on once the PC ends them on its socket (machine-events-ended). */
 export type MachineEventsFallback = "sse" | "poll";
+
+/** Full replacement for this exact history and byte count. Discard it on a new revision,
+ * empty text, disconnect or unwatch. Frames can be dropped. Expire the preview 3 seconds
+ * after the last matching frame even when no withdrawal or conversation change arrives. */
+interface ReplyPreview {
+  history_id: string;
+  transcript_bytes: number;
+  text: string;
+}
 
 export type ServerMessage =
   | { type: "machine-event"; event: MachineEvent }
@@ -332,6 +360,8 @@ export type ServerMessage =
    * the message's turn is written after it on that clock. An older server never sends it. */
   | { type: "submit-result"; id: number; pane_id: string; ok: boolean; pending?: PendingMessage; replayed?: true; typed_now?: true; sending_at?: string; code?: string; message?: string | undefined; draft?: string; box?: string }
   | { type: "pending-result"; id: number; pane_id: string; pending_id: string; ok: boolean; code?: string; message?: string }
+  /** the answer to a task-lookup, and each later state of that send (session-turn.ts) */
+  | TaskReceipt
   /** ok once herdr accepted the inserted bytes (`pane.send_text` answered), never that the program
    * took or ran them; a refusal names why and nothing was typed, except `insert_failed`, whose bytes
    * may or may not have arrived. Older bridges never send it. */
@@ -352,14 +382,15 @@ export type ServerMessage =
   /** this PC's clock (ms) as it sent a frame with held IDs: their ends are reckoned on the page's clock from it */ server_time?: number }
   | { type: "secret-result"; id: number; pane_id: string; ok: boolean; code?: string }
   /** agent-status push for ANY pane, attached or not (server-side status collector) */
-  | { type: "pane-status"; pane_id: string; agent_status: AgentStatus; finish_id?: number | undefined; finish_epoch?: string | undefined; /** a pane's running background tasks (OmO's, or a Claude Code pane's subagents and commands), when the frame is about them: it changes no status */ background_tasks?: number; /** every frame says it: absent, the pane does not wait on its turn's background work */ background_wait?: true; /** every frame says it: absent, the pane does not rest on a failed turn (HerdrPane.turn_failed) */ turn_failed?: true; /** a pane's plan, when the frame is about it (null: it keeps none now); it changes no status */ plan?: PlanSummary | null; /** a pane's context, when the frame is about it (null: none reported now); it changes no status */ context?: PaneContext | null; /** the hub's time of this status change (HerdrPane.changed_at), when the frame changes the status */ changed_at?: number }
+  | { type: "pane-status"; pane_id: string; agent_status: AgentStatus; finish_id?: number | undefined; finish_epoch?: string | undefined; /** a pane's running background tasks (OmO's, or a Claude Code pane's subagents and commands), when the frame is about them: it changes no status */ background_tasks?: number; /** every frame says it: absent, the pane does not wait on its turn's background work */ background_wait?: true; /** every frame says it: absent, the pane does not rest on a failed turn (HerdrPane.turn_failed) */ turn_failed?: true; /** every frame says it: absent, a finish of the pane is alerted as anybody's (HerdrPane.finish_alert) */ finish_alert?: FinishAlert; /** a pane's plan, when the frame is about it (null: it keeps none now); it changes no status */ plan?: PlanSummary | null; /** a pane's context, when the frame is about it (null: none reported now); it changes no status */ context?: PaneContext | null; /** the hub's time of this status change (HerdrPane.changed_at), when the frame changes the status */ changed_at?: number }
     & { core_status_time?: CoreStatusTime }
   /** Native transcript invalidation for an interested attached pane; signature is opaque, not a REST ETag. Refetch the existing conversation endpoint. */
   | { type: "conversation-changed"; pane_id: string; signature: string }
   /** Ephemeral live text/thinking chunk pushed for a watched pane while an assistant turn streams
    * (ACP chunks, Codex app-server deltas, OpenCode SSE deltas). Superseded by GET /api/pane/conversation;
    * `reset: true` clears the preview (`final: true` holds it until the authoritative transcript read lands). */
-  | { type: "conversation-delta"; pane_id: string; kind?: "text" | "thinking"; delta?: string; item_id?: string; reset?: true; final?: true; resync?: true }
+  | { type: "conversation-delta"; pane_id: string; kind?: "text" | "thinking"; delta?: string; item_id?: string; reset?: true; final?: true; resync?: true;
+      claude_preview?: ReplyPreview; codex_preview?: ReplyPreview }
   /** the prompt on a watched pane's screen (`prompt-watch`) opened, closed or became another one: read GET /api/pane/prompt
    * again. The first comes with the watch's first read. `signature` is opaque, the same for the same prompt text */
   | { type: "prompt-changed"; pane_id: string; signature: string }
@@ -373,6 +404,14 @@ export type ServerMessage =
   | { type: "terminals-lost" }
   /** session structure changed (pane created/closed): refetch /api/session */
   | { type: "session-changed" }
+  /** every delegated task the PC keeps, whole, after each change (delegation.ts); never sent while there is none */
+  | DelegationsFrame
+  /**
+   * The browser panels this PC's own Ovis keeps changed (browser-panel.ts): a window that shows them through another
+   * Ovis, one this PC is paired with, reads them again there. It says nothing of what changed. Older PCs never send it;
+   * older clients ignore it.
+   */
+  | { type: "browser-panels" }
   /**
    * herdr moved pane `from` to another workspace under the new ID `to`, wherever the move was made. Sent
    * before the `session-changed` of that move. The server's own state follows it: pending messages are
@@ -390,9 +429,7 @@ export type ServerMessage =
   | { type: "watch-end"; pane_id: string }
   /** the answer to a `ping`, with its id; only this frame, for a ping in flight, ends the client's liveness probe */
   | { type: "pong"; id: number }
-  /** Pi in this pane ran `/gui view <worker>` right after an Enter this connection delivered there
-   * (pi-gui's gui.log said so: apps/host/services/pi-visual/runs.ts); that desktop opens in this browser.
-   * Sent only to that connection; an older client ignores it. */
+  /** Pi logged `/gui view <worker>` after this connection's Enter; only that connection is told. */
   | { type: "gui-view"; pane_id: string; worker: string }
   /** device table P15, T57 (feature "account-opens-all/1"): one new journal entry, sent only by the server and only with the flag on */
   | { type: "device-notice"; notice: DeviceNotice }

@@ -1,9 +1,10 @@
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, isAbsolute } from "node:path";
+import { imageType } from "../../agents/common/codex-images.ts";
 import { GUI_VIEW_NAME, object, resolveViewer, reviewSource, type PiDesktopAutoRequest, type PiDesktopAvailability, type PiDesktopCommand, type PiDesktopRequest, type PiGuiViewers } from "../../../../packages/protocol/pi-visual.ts";
 import { jsonResponse } from "../../platform/http.ts";
 import { conversationImage } from "../../panes/transcript-images.ts";
-import { locateFile } from "../files/file-view.ts";
+import { locateFile, serverFileScope, type FileSafetyScope } from "../files/file-view.ts";
+import { FileSafetyError, openVerifiedPath, validateRelativeSegments } from "../files/fs-safety.ts";
 import { canSendSecret } from "../access/machine-security.ts";
 import { originalPi, PRIVATE_DESKTOP_TRANSPORT, VisualError, type PiPane } from "./identity.ts";
 import { readWorkers } from "./workers.ts";
@@ -22,6 +23,39 @@ async function body(request: Request): Promise<Record<string,unknown>> {
   } catch(error) { if(error instanceof VisualError) throw error; throw new VisualError("invalid_body","Invalid JSON body"); }
   finally { reader.releaseLock(); }
 }
+
+/** A review copies the image, not its path. Read the same verified handle the host's file policy approved. */
+async function reviewFile(input: string, cwd: string | null, scope: FileSafetyScope) {
+  const missing = () => new VisualError("image_not_found", "Image path is unavailable or ambiguous", 404);
+  try {
+    const name = input.trim();
+    if (!isAbsolute(name) && !name.startsWith("~")) validateRelativeSegments(name);
+    const found = await locateFile(input, cwd, false, scope);
+    if (!found || !("info" in found)) throw missing();
+    const opened = openVerifiedPath(found.info.path, cwd, "file", scope);
+    if (!opened) throw missing();
+    const { handle, stat } = opened;
+    try {
+      if (stat.size > MAX_REVIEW_IMAGE_BYTES) throw new VisualError("image_too_large", "Review images must be at most 16 MiB", 413);
+      const bytes = Buffer.alloc(stat.size);
+      let at = 0;
+      while (at < bytes.length) {
+        const got = handle.read(bytes, at, bytes.length - at, at);
+        if (!got) break;
+        at += got;
+      }
+      const after = handle.stat();
+      if (at !== stat.size || after.size !== stat.size || after.mtimeNs !== stat.mtimeNs) throw new VisualError("image_changed", "Image changed during read; reopen it", 409);
+      const mime = imageType(bytes);
+      if (!mime) throw new VisualError("unsupported_image", "Image reviews support PNG, JPEG, WebP and GIF");
+      return { bytes, mime, name: basename(opened.path) };
+    } finally { handle.close(); }
+  } catch (error) {
+    if (error instanceof FileSafetyError) throw missing();
+    throw error;
+  }
+}
+
 export function visualResponse(error: unknown): Response {
   const e=error instanceof VisualError ? error : new VisualError("pi_visual_unavailable","Pi visual tools are temporarily unavailable",503);
   return jsonResponse({error:{code:e.code,message:e.message}},e.status,{"cache-control":"no-store"});
@@ -46,9 +80,9 @@ export interface VisualCaller {
   relayed: boolean;
   /**
    * The `/gui view` this browser ran in this pane lately that may name `worker` (grants.ts), with
-   * its time on this server's clock; `consume` once a desktop ticket was issued for it.
+   * its time on this server's clock; consume at issue time, returning false if the grant was lost meanwhile.
    */
-  command?: (paneId: string, worker: string) => { worker: string | null; at: number; consume(): void } | undefined;
+  command?: (paneId: string, worker: string) => { worker: string | null; at: number; consume(): boolean | void } | undefined;
   /**
    * The browser reached this server over an encrypted link the URL does not show: straight over
    * Tailscale to its tailnet address (access.ts directTailnetRequest). HTTPS and localhost need no flag.
@@ -77,20 +111,21 @@ export class PiVisualService {
   private tunnels=new Set<DesktopTunnel>();
   private deps: VisualDependencies;
   private probed?: { at: number; state: Awaited<ReturnType<typeof probeGuacd>> };
-  constructor(stateDir: string,deps: Partial<VisualDependencies>={}) {
+  private readonly fileScope: FileSafetyScope;
+  constructor(stateDir: string,deps: Partial<VisualDependencies>={}, siblingStateDir?: string | null) {
+    this.fileScope = serverFileScope({ stateDir, siblingStateDir });
     this.store=new ReviewStore(stateDir);
     this.deps={guacdPort:4822,identity:originalPi,workers:readWorkers,image:conversationImage,viewers:paneId => discoverViewers(paneId),discovery:() => procViewerSystem.supported(),probe:probeGuacd,...deps};
   }
   /**
-   * The desktop switch, HERDR_PI_GUACD_ENABLED=1, for this server's own browsers and for a
-   * connection server alike: a bridge has it only when the connecting server started it so, for a
-   * PC whose desktop viewing its user turned on (MachineManager.setDesktop).
+   * The desktop switch, HERDR_PI_GUACD_ENABLED=1, is set on the PC serving the pane. A connection
+   * server must opt in independently and have the owner's permission for this pairing.
    */
   private desktopEnabled(): boolean { return process.env["HERDR_PI_GUACD_ENABLED"]==="1"; }
   /** Whether a desktop can stream from this PC now. guacd answering says nothing yet about H.264. */
   async availability(caller: VisualCaller): Promise<PiDesktopAvailability> {
     if(!this.desktopEnabled()) return caller.relayed
-      ? {state:"disabled",action:"enable_pc",message:"Desktop viewing is off for this PC. Turn it on here: its bridge restarts with it (herdr sessions keep running)."}
+      ? {state:"disabled",action:"enable_pc",message:"Desktop viewing is off on this PC. Start its Ovis with HERDR_PI_GUACD_ENABLED=1, then reconnect."}
       : {state:"disabled",message:"Desktop viewing is off on this web server. Start it with HERDR_PI_GUACD_ENABLED=1 after installing guacd 1.6+ built with H.264."};
     const now=Date.now();
     if(!this.probed || now-this.probed.at>15_000) this.probed={at:now,state:await this.deps.probe(this.deps.guacdPort)};
@@ -119,14 +154,7 @@ export class PiVisualService {
           const found=await this.deps.image(paneId,source.ref); if(!found) throw new VisualError("image_not_found","Image not found",404);
           image={bytes:found.bytes,mime:found.mediaType,name:typeof value.name==="string" ? value.name.slice(0,1024):"Image"};
         } else {
-          const found=await locateFile(source.path,pane.cwd);
-          if(!found || !("info" in found)) throw new VisualError("image_not_found","Image path is unavailable or ambiguous",404);
-          const fd=openSync(found.info.path,"r");
-          try { const stat=fstatSync(fd); if(!stat.isFile() || stat.size>MAX_REVIEW_IMAGE_BYTES) throw new VisualError("image_too_large","Review images must be at most 16 MiB",413);
-            const bytes=Buffer.alloc(stat.size); const size=readSync(fd,bytes,0,bytes.length,0);
-            if(size!==stat.size || fstatSync(fd).mtimeMs!==stat.mtimeMs) throw new VisualError("image_changed","Image changed during read; reopen it",409);
-            image={bytes,mime:found.info.mime,name:basename(found.info.path)};
-          } finally {closeSync(fd);}
+          image = await reviewFile(source.path, pane.cwd, this.fileScope);
         }
         await this.deps.identity(paneId,pane.session);
         return jsonResponse(this.store.open(pane.session,image.bytes,image.name,image.mime),200,{"cache-control":"no-store"});
@@ -179,8 +207,7 @@ export class PiVisualService {
             if(viewer.piStartedAt>command.at+COMMAND_SLACK_MS) throw new VisualError("gui_view_required",`This pane's Pi started after ${typed}; run it again`,403);
             await this.deps.identity(paneId,auto.session);
             requestFields={session:auto.session,port:viewer.port,password:viewer.password,fingerprint:viewer.fingerprint,readOnly:auto.readOnly,width:auto.width,height:auto.height};
-            const ticket=this.tickets.issue(pane,requestFields,desktopBinding(request,deviceId)); requestFields=undefined;
-            command.consume();
+            const ticket=this.tickets.issue(pane,requestFields,desktopBinding(request,deviceId),() => command.consume()); requestFields=undefined;
             return jsonResponse(ticket,200,{"cache-control":"no-store"});
           }
           requestFields=desktopRequest(value); value.password="";
@@ -198,11 +225,12 @@ export class PiVisualService {
     const ticket=this.tickets.take(new URL(request.url).searchParams.get("pi_desktop_ticket")??"",desktopBinding(request,deviceId));
     try {
       await this.deps.identity(ticket.pane.paneId,ticket.pane.session);
+      if(this.tunnels.size>=8) throw new VisualError("desktop_busy","Too many desktop connections",429);
       const tunnel=new DesktopTunnel(ticket,() => this.deps.identity(ticket.pane.paneId,ticket.pane.session),this.deps.guacdPort,mayInteract); this.tunnels.add(tunnel); return tunnel;
     } catch(error) {ticket.request.password=""; throw error;}
   }
   release(tunnel: DesktopTunnel): void {this.tunnels.delete(tunnel); tunnel.close();}
-  ended(paneId: string): void { for(const tunnel of this.tunnels) if(tunnel.pane.paneId===paneId) this.release(tunnel); }
+  ended(paneId: string): void { this.tickets.ended(paneId); for(const tunnel of this.tunnels) if(tunnel.pane.paneId===paneId) this.release(tunnel); }
   close(): void {this.tickets.close(); for(const tunnel of this.tunnels) tunnel.close(); this.tunnels.clear(); this.store.close();}
 }
 export type { PiPane };

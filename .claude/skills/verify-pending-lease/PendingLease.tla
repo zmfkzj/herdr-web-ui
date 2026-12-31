@@ -5,8 +5,7 @@
 (* message of a create request ("F").                                       *)
 (*                                                                          *)
 (* Every action is one stretch of code that runs without an `await` on      *)
-(* I/O. Each names the code it stands for. README.md beside this file lists *)
-(* what is covered, what is left out and how to read a result.              *)
+(* I/O. Each names the code it stands for.                                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -108,7 +107,7 @@ LeaseFailRetries(c, l) ==
   ELSE IF held THEN FALSE                    \* attach_held
   ELSE TRUE                                  \* input_not_ready
 
-\* pending-input.ts next(pane), without the agent's status and the turn gate of statuses (see README.md): of what holds
+\* pending-input.ts next(pane), without the agent's status and the turn gate of statuses: of what holds
 \* the queue for a turn, only the wait for an end the agent itself tells is here (turnWait)
 Queued == SelectSeq(order, LAMBDA m : st[m] = "queued")
 \* "review": uncertain, kept for review alone (pending-input.ts reviewOnly): it does not stop the queue (blocksQueue)
@@ -244,8 +243,7 @@ Restart ==
   /\ NoLoss
 
 ----------------------------------------------------------------------------
-(* Connections: socket.ts role, close; connections.ts end (a private desktop's socket, which types into no pane and
-   holds no message, ends only its desktop) *)
+(* Connections: socket.ts role, close; connections.ts end *)
 
 \* role observe: holdPending(client) for every pane, then the mode
 Observe(c) ==
@@ -592,8 +590,16 @@ FailedAfterPaste ==
   /\ lane.m # "none" /\ lane.pc \in {"pasted", "entered"}
   /\ Settle(IF BreakRetryAfterTyping /\ lane.pc = "pasted" /\ ~lane.direct THEN "retry" ELSE "uncertain") /\ Quiet
 
-\* paneSendKeys Enter with the guard `allowed`; a Claude Send now on a native Windows pane types its Ctrl+Enter key record
-\* with paneSendText under the same guard, the same step
+\* paneSendKeys Enter, or an agent's queue key, with the guard `allowed`; on herdr-core as bytes on its attach stream
+\* (`direct`). A Claude Send now on Herdr 1's native Windows pane types its Ctrl+Enter as text with paneSendText under
+\* the same guard, the same step.
+\* This proof is about the lease alone, read in that guard right before the write. It leaves out, and says nothing of, how a
+\* `direct` key gets there: hc's attach, its first paint with the program's keyboard mode, the attach's close, and the key
+\* sent by name where the mode gives no bytes, which hc can hold for about 3 s after the guard. Nor does it know what is
+\* in the agent's box, the last look at it (queueBoxHolds), or the waits for that box before and after the Enter of a Codex
+\* on Windows (keyed-paste.ts), which press nothing: a wait that fails is FailedAfterPaste. Tests hold those:
+\* core-wire.test.ts ("direct key"), native-queue.test.ts, keyed-paste.test.ts (and formal/keyed-paste.tla.ts), and
+\* "sends ... no queue key once" in pi-branch, pending-omp-start and pending-agent-only.test.ts
 Enter(ok) ==
   /\ SocketWrite("pasted", ok)
   /\ enters' = [enters EXCEPT ![lane.m] = Min(@ + 1, 2)]

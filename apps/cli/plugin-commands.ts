@@ -3,14 +3,18 @@
  * `phone-setup`, with what `link` needs of this terminal.
  */
 import { spawn } from "node:child_process";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import type { AgentSkillsResponse } from "../../packages/protocol/agent-skills.ts";
+import { agentSkillsStatus, installAgentSkills, removeAgentSkills } from "../host/services/agent-skills.ts";
+import { buildVersion } from "../host/services/updates/app-revision.ts";
 import type { RemoteAccess } from "../../packages/protocol/protocol.ts";
 import { activePluginScript } from "./plugin-runtime.ts";
 import { discardTyped } from "../../scripts/libc.ts";
 import { accountServiceOrigin, DEFAULT_ACCOUNT_SERVICE } from "../host/routes/static.ts";
 import { APP_STATE_DIR, env, GIVEN_STATE_DIR, GIVEN_STATE_DIR_VARIABLE, machineProfile, origin, pluginFile, port, ROOT } from "./plugin-context.ts";
 import { health, notRunning, ownerFetch, serverDoor, serverFetch } from "./plugin-server.ts";
-import { link, pair, pairingParts, profileRelayOnly } from "./plugin-pair.ts";
+import { link, pair, pairingParts, pairWithRelay, profileRelayOnly } from "./plugin-pair.ts";
 
 /**
  * Runs the release Settings → Updates installed (its apps/cli/plugin.ts, `active`) with `args` in this terminal, and gives
@@ -24,7 +28,7 @@ import { link, pair, pairingParts, profileRelayOnly } from "./plugin-pair.ts";
  * release left running: Bun runs the listener from the event loop, after `child` is set. A release that could not be
  * started has nothing to pass one on to, and the listeners go on every way out.
  */
-export async function handOn(active: string, args: readonly string[], rebind: Record<string, string> = {}): Promise<number> {
+export async function handOn(active: string, args: readonly string[], rebind: Record<string, string> = {}, cwd = ROOT): Promise<number> {
   let child: Bun.Subprocess | undefined;
   const pass = (signal: NodeJS.Signals) => () => { child?.kill(signal); };
   const handlers = { SIGINT: process.platform === "win32" ? () => undefined : pass("SIGINT"), SIGTERM: pass("SIGTERM"), SIGHUP: pass("SIGHUP") } as const;
@@ -32,7 +36,7 @@ export async function handOn(active: string, args: readonly string[], rebind: Re
   try {
     // the merged environment as it is (the release may not find a settings file named by a relative path), and the folder
     // this command was run with apart, to name both where it finds no machine profile (stateDirWayOut)
-    child = Bun.spawn([process.execPath, active, ...args], { cwd: ROOT, windowsHide: true, env: { ...env, [GIVEN_STATE_DIR_VARIABLE]: GIVEN_STATE_DIR, ...rebind }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+    child = Bun.spawn([process.execPath, active, ...args], { cwd, windowsHide: true, env: { ...env, [GIVEN_STATE_DIR_VARIABLE]: GIVEN_STATE_DIR, ...rebind }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
     return await child.exited;
   } finally {
     for (const [signal, handler] of Object.entries(handlers)) process.off(signal, handler);
@@ -98,13 +102,88 @@ export async function linkCommand(args: readonly string[]): Promise<number> {
     ...linkSettings(env),
     out: (text) => process.stdout.write(text),
     lines: console[Symbol.asyncIterator](),
-    // a pipe, a file or a closed stdin approves nothing, whatever it carries and whenever (`yes | ovis add`)
+    // a pipe, a file or a closed stdin confirms nothing, whatever it carries and whenever (`yes | ovis add`)
     terminal: process.stdin.isTTY === true,
     discard: discardTyped,
-    // the QR code that adds this PC is a key to it: drawn on a terminal only, unless --print asks for it anyway
     isTty: process.stdout.isTTY === true,
-    size: () => process.stdout.isTTY === true ? { rows: process.stdout.rows, columns: process.stdout.columns } : null,
   });
+}
+
+export async function pairRelayCommand(): Promise<number> {
+  const active = activePluginScript(ROOT, port, APP_STATE_DIR);
+  if (active !== join(resolve(ROOT), "scripts", "plugin.ts") && resolve(active) !== resolve(pluginFile)) return await handOn(active, ["pair", "--relay"]);
+  if (machineProfile) {
+    process.stderr.write(`${profileRelayOnly()}\n`);
+    return 1;
+  }
+  // load packages before contacting the server so a broken checkout changes nothing
+  const { linkSettings } = await import("./plugin-link-local.ts");
+  if (!(await health())) return notRunning();
+  const headers: Record<string, string> = {};
+  if ((env["OVIS_TOKEN"] ?? "") !== "") headers["authorization"] = `Bearer ${env["OVIS_TOKEN"]}`;
+  const signal = stopOnSignals();
+  return pairWithRelay({
+    ...ownerCalls(), headers, signal,
+    accountService: null,
+    ...linkSettings(env),
+    out: (text) => process.stdout.write(text),
+    lines: console[Symbol.asyncIterator](),
+    terminal: process.stdin.isTTY === true,
+    isTty: process.stdout.isTTY === true,
+  });
+}
+
+function skillLines(status: AgentSkillsResponse): string {
+  const lines = [`this ovis: ${status.app_version}`];
+  for (const skill of status.skills) {
+    lines.push(skill.name);
+    for (const copy of skill.copies) {
+      const state = copy.state === "installed" ? `installed ${copy.version ?? "(unstamped)"}` : copy.state === "customized" ? "customized (yours: Ovis leaves it as it is)" : "not installed";
+      lines.push(`  ${copy.path}: ${state}`);
+    }
+  }
+  if (status.removed) lines.push("removed: Ovis installs none until you run ovis skill install");
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * `ovis skill`: the agent skills of the release that runs (handOn, as link does), so a copy it writes matches that ovis;
+ * the same files and record as the server's Settings → Agents (apps/host/services/agent-skills.ts).
+ */
+export async function skillCommand(args: readonly string[]): Promise<number> {
+  // as the server's start and /api/agent-skills: the machine profile keeps no agent skills
+  if (machineProfile) {
+    process.stderr.write("ovis skill: the machine profile keeps no agent skills, so nothing was read or changed\n");
+    return 1;
+  }
+  const active = activePluginScript(ROOT, port, APP_STATE_DIR);
+  if (active !== join(resolve(ROOT), "scripts", "plugin.ts") && resolve(active) !== resolve(pluginFile)) return await handOn(active, ["skill", ...args]);
+  const json = args.includes("--json");
+  const words = args.filter((arg) => arg !== "--json");
+  const action = words[0] ?? "status";
+  if (words.length > 1 || (action !== "status" && action !== "install" && action !== "remove")) {
+    process.stderr.write(`ovis skill: unexpected argument ${words.at(-1)}\nRun ovis skill --help for what it takes.\n`);
+    return 2;
+  }
+  // the settings files merged in, as the server started from them reads CLAUDE_CONFIG_DIR and XDG_CONFIG_HOME
+  const places = { home: homedir(), env, version: buildVersion() };
+  let status: AgentSkillsResponse;
+  try {
+    status = action === "install" ? installAgentSkills(places, { automatic: false }) : action === "remove" ? removeAgentSkills(places) : agentSkillsStatus(places);
+  } catch (error) {
+    process.stderr.write(`ovis skill ${action}: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  process.stdout.write(json ? `${JSON.stringify(status)}\n` : skillLines(status));
+  return 0;
+}
+
+export async function browserCommand(args: readonly string[], path: string): Promise<number> {
+  const active = activePluginScript(ROOT, port, APP_STATE_DIR);
+  if (active !== join(resolve(ROOT), "scripts", "plugin.ts") && resolve(active) !== resolve(pluginFile)) return await handOn(active, ["browser", ...args], {}, process.cwd());
+  // Keep status and stop usable when an interrupted checkout has no dependencies.
+  const { runBrowserCommand } = await import("./browser-command.ts");
+  return runBrowserCommand(args, APP_STATE_DIR, { ...env, PATH: path });
 }
 
 export async function phoneSetup(): Promise<number> {

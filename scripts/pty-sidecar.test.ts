@@ -1,14 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../packages/protocol/fs-test-helpers.ts";
 import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { architectures, assetFile, bundleBinaries, bundleParts, crateTree, expectedArchitectures, install, OVIS_LAUNCHER, TREE_RELEASE, type Manifest } from "./pty-sidecar.ts";
+import { dirname, join, posix } from "node:path";
+import { architectures, assetFile, crateTree, expectedArchitectures, install, OVIS_LAUNCHER, TREE_RELEASE, type Manifest } from "./pty-sidecar.ts";
 
 import { parseWorkflow, runScript } from "./shell-workflow-rules.ts";
+import { importClosure, read } from "./source-scan.ts";
 import { tagTree } from "./tag-tree.ts";
 import { generateKeyPair, PTY_ASSETS, SERVER_PLATFORMS, releaseFile, DIST_ARCHIVE, signManifest, writeManifest, RELEASE_PUBLIC_KEY } from "./server-manifest.ts";
 import { testGitEnv } from "./test-git.ts";
+import { outsidePaths } from "./workflow-paths.test-helpers.ts";
 
 const version = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
 const HOST = "#!/bin/sh\nprintf 'pty-sidecar: usage: fixture\\n' >&2\nexit 2\n";
@@ -185,82 +188,6 @@ describe("install", () => {
       expect(readFileSync(path, "utf8")).toBe(LAUNCHER);
     });
   });
-
-  describe("a remote bundle's PTY host", () => {
-    const quiet = { log: () => {} };
-    const neverBuilt = () => { throw new Error("built"); };
-    // a binary of another PC: it does not answer here as the host would
-    const FOREIGN = "#!/bin/sh\nexit 0\n";
-    const ELF_X64 = (() => { const bytes = new Uint8Array(64); bytes.set([0x7f, 0x45, 0x4c, 0x46]); bytes[18] = 0x3e; return bytes; })();
-    const bundleDir = () => join(dir, crypto.randomUUID());
-
-    it("takes the release's binary, verified, with the record that vouches for it", async () => {
-      files.clear();
-      publish(HOST);
-      const at = bundleDir();
-      const carried = await bundleParts("linux-x64", at, { releases, host: "linux-x64", build: neverBuilt, ...quiet });
-      expect(carried).toEqual({ ptySidecar: { binary: join(at, "ovis-pty-sidecar-linux-x64"), record: join(at, "ovis-pty-sidecar-linux-x64.json"), sha256: sha256(HOST) } });
-      expect(JSON.parse(readFileSync(carried.ptySidecar.record!, "utf8"))).toEqual({ crate: tree, sha256: sha256(HOST), version });
-      // a rerun keeps what is verified
-      expect((await bundleParts("linux-x64", at, { releases, host: "linux-x64", build: neverBuilt, ...quiet })).ptySidecar.sha256).toBe(sha256(HOST));
-    });
-
-    it("takes another platform's binary on its SHA-256 alone, never running it", async () => {
-      files.clear();
-      publish(FOREIGN, { assets: { "linux-x64": { file: "ovis-pty-sidecar-linux-x64", sha256: sha256(FOREIGN) } } });
-      const at = bundleDir();
-      const carried = await bundleParts("linux-x64", at, { releases, host: "darwin-arm64", build: neverBuilt, ...quiet });
-      expect(carried).toEqual({ ptySidecar: expect.objectContaining({ sha256: sha256(FOREIGN) }) });
-      expect(readFileSync(carried.ptySidecar.binary, "utf8")).toBe(FOREIGN);
-      // for this PC the same binary must run as the host
-      let built = false;
-      await bundleParts("linux-x64", bundleDir(), { releases, host: "linux-x64", build: () => { built = true; }, ...quiet });
-      expect(built).toBe(true);
-    });
-
-    it("refuses another platform's binary whose SHA-256 differs, and builds nothing this PC cannot run", async () => {
-      files.clear();
-      publish(`${HOST}# tampered\n`);
-      const at = bundleDir();
-      const refused = bundleParts("linux-x64", at, { releases, host: "darwin-arm64", build: neverBuilt, ...quiet });
-      await expect(refused).rejects.toThrow("does not match its SHA-256");
-      await expect(bundleParts("linux-x64", at, { releases, host: "darwin-arm64", build: neverBuilt, ...quiet })).rejects.toThrow("this PC cannot build one for linux-x64: set HERDR_BUNDLE_PTY_SIDECAR");
-      expect(existsSync(join(at, "ovis-pty-sidecar-linux-x64"))).toBe(false);
-    });
-
-    it("builds it from these sources when no release has it, and says how to name one when that fails", async () => {
-      files.clear();
-      const at = bundleDir();
-      const carried = await bundleParts("linux-x64", at, { releases, host: "linux-x64", ...quiet, build: (asset, out) => {
-        expect([asset, out]).toEqual(["linux-x64", at]);
-        mkdirSync(out, { recursive: true });
-        writeFileSync(join(out, `ovis-pty-sidecar-${asset}`), "ovis-pty-sidecar");
-      } });
-      expect(carried).toEqual({ ptySidecar: { binary: join(at, "ovis-pty-sidecar-linux-x64") } });
-      await expect(bundleParts("linux-x64", bundleDir(), { releases, host: "linux-x64", ...quiet, build: () => { throw new Error("no musl target"); } }))
-        .rejects.toThrow(/HTTP 404.*building one failed \(no musl target\): set HERDR_BUNDLE_PTY_SIDECAR/);
-      await expect(bundleParts("win32-x64", bundleDir(), { releases, ...quiet })).rejects.toThrow("no Rust PTY host for win32-x64");
-    });
-
-    it("takes a named host as it is, carries nothing on Windows, and refuses another CPU's code", async () => {
-      files.clear();
-      const named = join(bundleDir(), "ovis-pty-sidecar-linux-x64");
-      mkdirSync(join(named, ".."), { recursive: true });
-      writeFileSync(named, ELF_X64);
-      const options = { releases, host: "linux-x64", build: neverBuilt, ...quiet };
-      expect(await bundleBinaries("linux-x64", named, bundleDir(), options)).toEqual({ ptySidecar: { binary: named } });
-      expect(await bundleBinaries("win32-x64", named, bundleDir(), options)).toBeUndefined();
-      expect(await bundleBinaries("win32-x64", undefined, bundleDir(), options)).toBeUndefined();
-      await expect(bundleBinaries("linux-arm64", named, bundleDir(), options)).rejects.toThrow("has no elf-aarch64 code: elf-x86_64");
-      await expect(bundleBinaries("darwin-x64", named, bundleDir(), options)).rejects.toThrow("has no macho-x86_64 code");
-    });
-
-    it("refuses a fetched binary without the platform's CPU code before anything is staged", async () => {
-      files.clear();
-      publish(HOST);
-      await expect(bundleBinaries("linux-x64", undefined, bundleDir(), { releases, host: "linux-x64", build: neverBuilt, ...quiet })).rejects.toThrow("has no elf-x86_64 code: unknown");
-    });
-  });
 });
 
 describe.skipIf(!("tree" in crateTree()) || !("tree" in crateTree(undefined, OVIS_LAUNCHER.crate)))("manifest", () => {
@@ -348,8 +275,10 @@ describe("pty-sidecar-attach.yml", () => {
       const log = join(dir, "gh.log");
       const assets = join(dir, "assets.txt");
       if (view !== null) writeFileSync(assets, view + "\n");
-      const answer = view === null ? 'echo "HTTP 502: Bad Gateway" >&2; exit 1' : 'cat "' + assets + '"';
-      writeFileSync(join(bin, "gh"), "#!/bin/sh\necho \"$*\" >> \"" + log + "\"\ncase \"$2\" in view) " + answer + " ;; download) cp \"" + docs + "/$5\" \"$7\" ;; upload) exit 0 ;; esac\n", { mode: 0o755 });
+      // release_files' lines (release-upload.sh): the digest is the published file's, if there is one
+      const answer = view === null ? 'echo "HTTP 502: Bad Gateway" >&2; exit 1'
+        : 'while read -r name; do digest=no-digest; [ ! -f "' + docs + '/$name" ] || digest="sha256:$(sha256sum <"' + docs + '/$name" | cut -d " " -f 1)"; echo "$name 1 1 $digest"; done <"' + assets + '"';
+      writeFileSync(join(bin, "gh"), "#!/bin/sh\necho \"$*\" >> \"" + log + "\"\ncase \"$1 $2\" in api*DELETE*|\"api --method\") exit 0 ;; api*) " + answer + " ;; *download) cp \"" + docs + "/$5\" \"$7\" ;; *upload) exit 0 ;; esac\n", { mode: 0o755 });
       const output = join(dir, "output");
       writeFileSync(output, "");
       const env = { PATH: bin + ":" + dirname(process.execPath) + ":" + process.env["PATH"], RELEASE_TAG: "v" + version, GH_REPO: "o/r", GH_TOKEN: "t" };
@@ -360,7 +289,7 @@ describe("pty-sidecar-attach.yml", () => {
       mkdirSync(runner);
       cpSync(join(checkout, "pty-sidecar-attach"), join(runner, "pty-sidecar-attach"), { recursive: true });
       between?.({ staged: join(runner, "pty-sidecar-attach"), assets, docs });
-      const attached = await runScript(ATTACH, runner, { ...env, SUMS: passed["sums"] ?? "", RELEASE_DOCS: passed["docs"] ?? "" });
+      const attached = await runScript(ATTACH, runner, { ...env, SUMS: passed["sums"] ?? "", RELEASE_DOCS: passed["docs"] ?? "", RELEASE_FILES: passed["files"] ?? "" });
       return { code: attached.code, uploads: uploads(log), stderr: attached.output, staged: true };
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
@@ -432,13 +361,62 @@ describe("pty-sidecar-attach.yml", () => {
     expect(result.uploads).toEqual([]);
   });
 
+  // `writer | grep -q` under pipefail misses a match when grep leaves before the writer is done: SIGPIPE ends the writer and
+  // the pipe fails. A listing longer than a pipe holds (64 KiB) makes the writer outlast grep every time.
+  const LONG_LISTING = ["ovis-pty-sidecar.json", ...Array.from({ length: 4_000 }, (_, index) => `another-asset-of-this-release-${index}.zip`)].join("\n");
+  it("uploads nothing to a release that already has the host, however much is listed after it", async () => {
+    const before = await attach(LONG_LISTING);
+    expect([before.staged, before.code, before.uploads]).toEqual([false, 1, []]);
+    const since = await attach("ovis-pty-sidecar-linux-x64", undefined, ({ assets }) => writeFileSync(assets, LONG_LISTING + "\n"));
+    expect([since.staged, since.code, since.uploads]).toEqual([true, 1, []]);
+  });
+
+  /** Each `| grep` of `script` told to be quiet, in any of grep's spellings and on whichever line it stands; `||` is no pipe. */
+  const quietPipes = (script: string): string[] =>
+    [...script.replace(/^\s*#.*\n/gm, "").replace(/\\\n/g, " ").matchAll(/(?<!\|)\|&?\s*[ef]?grep\b([^|;&\n]*)/g)]
+      .filter((pipe) => /\s(?:-[a-zA-Z]*q[a-zA-Z]*|--quiet|--silent)(?=\s|$)/.test(pipe[1]!.split(/\s--(?=\s|$)/)[0]!)).map((pipe) => pipe[0]);
+  it("never pipes into grep -q, which takes a match for a miss when it leaves before the writer", () => {
+    expect(quietPipes(STAGE + "\n" + ATTACH)).toEqual([]);
+  });
+
+  it.each([
+    ["one word of options", "list | grep -qx name"],
+    ["an option of its own", "list | grep -xF -q -- name"],
+    ["the long option", "list | grep --quiet name"],
+    ["the other long option", "list | grep -x --silent name"],
+    ["the next line, after the pipe", "list |\n  grep -q name"],
+    ["the next line, after a comment", "list |\n  # the name alone\n  grep -q name"],
+    ["the next line, before the pipe", "list \\\n  | grep -q name"],
+    ["the option last", "list | grep name -q"],
+    ["options on two lines", "list | grep -x \\\n  -q name"],
+    ["the errors too", "list |& grep -q name"],
+  ])("sees a pipe into a quiet grep written with %s", (_, script) => {
+    expect(quietPipes(script)).toHaveLength(1);
+  });
+
+  it.each([
+    ["a here-string", 'grep -qxF -- name <<<"$list"'],
+    ["an or", 'test -f name || grep -q name <<<"$list"'],
+    ["a grep that reads to the end", "list | grep -xF -- name"],
+    ["a pattern that looks like the option", "list | grep -x -- -q"],
+  ])("takes %s for no such pipe", (_, script) => {
+    expect(quietPipes(script)).toEqual([]);
+  });
+
+  // a dot in a pattern is any character: each of these names is another file than the one it looks like
+  it.each([["ovis-pty-sidecar-json"], ["ovis-server-json"]])("takes a listed name for the host's or the signed manifest's only when it is exactly that, unlike %s", async (listed) => {
+    const result = await attach(listed);
+    expect([result.staged, result.code], result.stderr).toEqual([true, 0]);
+    expect(result.uploads).toHaveLength(2);
+  });
+
   it("attaches the launchers, Windows' included, only to a release with their own signed companion", async () => {
     const result = await attach(SERVER + "\n" + COMPANION, "good");
     expect(result.code, result.stderr).toBe(0);
     expect(result.uploads).toHaveLength(3);
-    expect(result.uploads[0]).toMatch(/ovis-pty-sidecar-linux-x64 .*ovis-launcher-windows-x64\.exe .*SHA256SUMS --clobber$/);
+    expect(result.uploads[0]).toMatch(/ovis-pty-sidecar-linux-x64 .*ovis-launcher-windows-x64\.exe .*SHA256SUMS$/);
     expect(result.uploads[0]).not.toContain(".json");
-    expect(result.uploads[1]).toMatch(/ovis-launcher\.json --clobber$/);
+    expect(result.uploads[1]).toMatch(/ovis-launcher\.json$/);
     expect(result.uploads[2]).toMatch(/ovis-pty-sidecar\.json$/);
   });
 
@@ -521,7 +499,8 @@ describe("pty-sidecar-attach.yml", () => {
       const verifier = join(tree.root, "scripts", "server-manifest.ts");
       writeFileSync(verifier, readFileSync(verifier, "utf8").replace(RELEASE_PUBLIC_KEY, key.publicKey));
       spoil?.(docs);
-      return await run(tree.root, docs, readdirSync(docs).join("\n"));
+      // the release to repair lacks the binaries
+      return await run(tree.root, docs, readdirSync(docs).filter((name) => !name.startsWith("ovis-pty-sidecar") && !LAUNCHERS.includes(name)).join("\n"));
     } finally { rmSync(dir, { recursive: true, force: true }); tree.remove(); }
   }
   for (const [tag, commit] of CHECKERS) {
@@ -551,7 +530,7 @@ describe("pty-sidecar-attach.yml", () => {
     const result = await historical(...CHECKERS[1], true);
     expect(result.code, result.stderr).toBe(0);
     expect(result.uploads).toHaveLength(3);
-    expect(result.uploads[0]).toMatch(/ovis-launcher-windows-x64\.exe .*SHA256SUMS --clobber$/);
+    expect(result.uploads[0]).toMatch(/ovis-launcher-windows-x64\.exe .*SHA256SUMS$/);
     expect(result.uploads.join(" ")).not.toContain("keeper");
   });
 
@@ -565,29 +544,26 @@ describe("pty-sidecar-attach.yml", () => {
 });
 
 describe("crateTree", () => {
-  it("refuses crate sources that differ from HEAD", () => {
-    const repo = mkdtempSync(join(tmpdir(), "ovis-pty-sidecar-git-"));
-    try {
-      const git = (...args: string[]) => expect(Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, env: testGitEnv() }).exitCode).toBe(0);
-      git("init", "-q");
-      mkdirSync(join(repo, "crates/pty-sidecar/src"), { recursive: true });
-      writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() {}\n");
-      git("add", ".");
-      git("commit", "-qm", "crate");
-      expect("tree" in crateTree(repo)).toBe(true);
-      writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() { loop {} }\n");
-      expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
-      git("checkout", "-q", "--", ".");
-      writeFileSync(join(repo, "crates/pty-sidecar/src/extra.rs"), "");
-      expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
-      expect(crateTree(repo, OVIS_LAUNCHER.crate)).toEqual({ error: expect.stringContaining("not a git checkout") });
-      mkdirSync(join(repo, "crates/ovis-launcher/src"), { recursive: true });
-      writeFileSync(join(repo, "crates/ovis-launcher/src/main.rs"), "fn main() {}\n");
-      git("add", "crates/ovis-launcher");
-      git("commit", "-qm", "launcher");
-      expect("tree" in crateTree(repo, OVIS_LAUNCHER.crate)).toBe(true);
-    } finally { rmSync(repo, { recursive: true, force: true }); }
-  });
+  it("refuses crate sources that differ from HEAD", () => withTempDir("ovis-pty-sidecar-git-", (repo) => {
+    const git = (...args: string[]) => expect(Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, env: testGitEnv() }).exitCode).toBe(0);
+    git("init", "-q");
+    mkdirSync(join(repo, "crates/pty-sidecar/src"), { recursive: true });
+    writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() {}\n");
+    git("add", ".");
+    git("commit", "-qm", "crate");
+    expect("tree" in crateTree(repo)).toBe(true);
+    writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() { loop {} }\n");
+    expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
+    git("checkout", "-q", "--", ".");
+    writeFileSync(join(repo, "crates/pty-sidecar/src/extra.rs"), "");
+    expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
+    expect(crateTree(repo, OVIS_LAUNCHER.crate)).toEqual({ error: expect.stringContaining("not a git checkout") });
+    mkdirSync(join(repo, "crates/ovis-launcher/src"), { recursive: true });
+    writeFileSync(join(repo, "crates/ovis-launcher/src/main.rs"), "fn main() {}\n");
+    git("add", "crates/ovis-launcher");
+    git("commit", "-qm", "launcher");
+    expect("tree" in crateTree(repo, OVIS_LAUNCHER.crate)).toBe(true);
+  }));
 });
 
 describe("architectures", () => {
@@ -612,5 +588,31 @@ describe("architectures", () => {
     expect(architectures(file(fat)).sort()).toEqual(expectedArchitectures(["aarch64-apple-darwin", "x86_64-apple-darwin"]));
     expect(expectedArchitectures(["x86_64-unknown-linux-musl"])).toEqual(["elf-x86_64"]);
     expect(architectures(file(Buffer.from("#!/bin/sh\n")))).toEqual(["unknown"]);
+  });
+});
+
+describe("the launcher's test on Windows", () => {
+  const root = join(import.meta.dir, "..");
+  const test = "apps/host/services/updates/launcher.test.ts";
+  const workflow = parseWorkflow(join(root, ".github/workflows/pty-sidecar.yml"));
+
+  // imported, and yet nothing the test sees depends on it
+  const LEFT_OUT: Record<string, string> = {
+    "package.json": "its version, which only a compiled server reads there; every release changes it",
+  };
+
+  it("runs before a merge for a pull request that changes the launcher, the test or a file of Ovis the test runs", () => {
+    // what the server that the test writes imports: join(import.meta.dir, "<file>")
+    const written = [...read(test).matchAll(/import\.meta\.dir, "(\.{1,2}\/[^"]+\.ts)"/g)].map((found) => posix.join(posix.dirname(test), found[1]!));
+    expect(written).toContain("apps/host/platform/launcher-channel.ts");
+    const { reached } = importClosure([test, ...written], read);
+    expect(outsidePaths(workflow, ["crates/ovis-launcher/src/main.rs", "crates/ovis-launcher/Cargo.lock", ...reached])).toEqual(Object.keys(LEFT_OUT));
+  });
+
+  it("is a step of the Windows build", () => {
+    const job = workflow.jobs["build-windows"]!;
+    expect(job["runs-on"]).toStartWith("windows-");
+    expect(job.if).toBeUndefined();
+    expect((job.steps ?? []).filter((step) => step.run?.includes(test)).map((step) => step.if)).toEqual(["hashFiles('crates/ovis-launcher/Cargo.toml') != ''"]);
   });
 });

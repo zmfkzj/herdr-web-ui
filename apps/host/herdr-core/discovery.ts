@@ -12,6 +12,7 @@ import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { HerdrCoreFacts } from "../../../packages/protocol/machines.ts";
 import { loginPathProbe, loginShell } from "../platform/login-shell.ts";
+import { hcCliVersion } from "../../../packages/protocol/hc-version.ts";
 import { userHome } from "../../../packages/protocol/user-home.ts";
 import { coreSocket, plainSession } from "../../../packages/hc/core-socket.ts";
 import { harmlessGroups } from "../platform/harmless-groups.ts";
@@ -23,24 +24,17 @@ export interface FoundHc {
   bin: string;
   /** what its `--version` says after `hc ` */
   version: string;
-  /** the app's own hc (OVIS_HC_BIN with OVIS_HC_BIN_BUNDLED) that did not answer, when this one runs in its place */
-  insteadOf?: string;
 }
 
 export interface FindHcOptions {
   env?: Env;
-  /**
-   * what a candidate's `--version` runs in, when that is not `env`: `env` then only says which hc is looked for and
-   * where (OVIS_HC_BIN, the PATH), and nothing else of it reaches the candidate
-   */
-  versionEnv?: Env;
   home?: string;
   platform?: NodeJS.Platform;
   /** the PATH the user's login shell sets up, or null; the default asks `$SHELL -lc` */
   loginShellPath?: () => Promise<string | null>;
   /** where hc gets installed; the default is usualHcDirs */
   usualDirs?: readonly string[];
-  /** how long one --version may take; PROBE_TIMEOUT_MS unset. The app's own hc gets BUNDLED_PROBE_TIMEOUT_MS */
+  /** how long one --version may take; PROBE_TIMEOUT_MS unset */
   timeoutMs?: number;
   /** asks one candidate `--version`; the default is hcVersion */
   version?: (bin: string, env: Env, timeoutMs: number) => Promise<string | null>;
@@ -52,8 +46,6 @@ export interface FindHcOptions {
 
 /** a slow or interactive shell profile, or a hanging binary, must not hold the server up */
 export const PROBE_TIMEOUT_MS = 3_000;
-/** the hc the desktop app ships may be slow to answer its first --version (a fresh copy, a busy start) */
-export const BUNDLED_PROBE_TIMEOUT_MS = 10_000;
 /** how long output is still read after the probe exits: what it left behind holding stdout is not waited on */
 const EXIT_GRACE_MS = 500;
 /** a version line, and a PATH, are short: anything longer is not what was asked for */
@@ -62,9 +54,7 @@ const PROBE_OUTPUT_LIMIT = 64 * 1024;
 /**
  * The first herdr-core found, or null. OVIS_HC_BIN, when set, is the only place looked; else, in order: the usual install
  * places; this process's PATH; then the user's login shell's PATH (a server started by herdr's
- * plugin or a service may not carry it). The desktop app's own hc comes with OVIS_HC_BIN_BUNDLED=1
- * beside it: that one is given BUNDLED_PROBE_TIMEOUT_MS, and when it does not answer the usual
- * places are looked in after all, and what is found says so (`insteadOf`). In each folder `herdr-core` comes before `hc`, the name
+ * plugin or a service may not carry it). In each folder `herdr-core` comes before `hc`, the name
  * the core's installer gives it, and a candidate counts only when `--version` exits 0 and says
  * `hc …`: some window managers ship an unrelated `hc`.
  *
@@ -92,14 +82,13 @@ export async function findHc(options: FindHcOptions = {}): Promise<FoundHc | nul
   // starts hands that environment to every pane (connection.ts)
   let probeEnv: Env | undefined;
   const checkedDirs = (dirs: string[]) => dirs.map((dir) => resolve(dir)).filter((dir) => ownedByUser(dir, harmless!, true, acl));
-  const versionEnv = options.versionEnv ?? env;
-  const probing = () => probeEnv ??= harmless === null ? versionEnv : {
-    ...versionEnv,
+  const probing = () => probeEnv ??= harmless === null ? env : {
+    ...env,
     PATH: [...new Set(checkedDirs(dirsOn(env["PATH"])))].join(delimiter) || checkedDirs(SYSTEM_PATH).join(delimiter) || NO_PATH,
   };
   // Windows' trust boundary: the profile as the OS gives it, never a HOME the environment sets
   const profile = options.home ?? (env["USERPROFILE"] || homedir());
-  const pick = async (candidates: string[], named = false, timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS): Promise<FoundHc | null> => {
+  const pick = async (candidates: string[], named = false): Promise<FoundHc | null> => {
     for (const candidate of candidates) {
       // absolute: a terminal attach runs it from another folder (apps/host/core/terminal-process.ts),
       // and what is run is what was checked, whatever folder the server is in
@@ -112,7 +101,7 @@ export async function findHc(options: FindHcOptions = {}): Promise<FoundHc | nul
         options.onRefused?.(bin, checked.refused);
         continue;
       }
-      const version = await (options.version ?? hcVersion)(checked.bin, probing(), timeoutMs);
+      const version = await (options.version ?? hcVersion)(checked.bin, probing(), options.timeoutMs ?? PROBE_TIMEOUT_MS);
       if (version !== null) return { bin: checked.bin, version };
     }
     return null;
@@ -124,23 +113,11 @@ export async function findHc(options: FindHcOptions = {}): Promise<FoundHc | nul
   const named = !configured ? [] : !bare ? [configured]
     : dirsOn(env["PATH"]).map((dir) => join(dir, platform === "win32" && !/\.[^.]+$/.test(configured) ? `${configured}.exe` : configured));
   // a set OVIS_HC_BIN is the only hc: one that fails is reported, never swapped for another, which
-  // could be one the user set it to avoid (a wrapper that keeps Ovis's environment out, say). The
-  // app's own hc is the app's choice, not the user's: one that fails leaves the usual places
-  const bundled = !!configured && env["OVIS_HC_BIN_BUNDLED"] === "1";
-  if (configured && !bundled) return await pick(named, !bare);
-  if (bundled) {
-    const own = await pick(named, !bare, BUNDLED_PROBE_TIMEOUT_MS);
-    if (own !== null) return own;
-    const other = await usual();
-    return other === null ? null : { ...other, insteadOf: bare ? configured : resolve(configured) };
-  }
-  return await usual();
-
-  async function usual(): Promise<FoundHc | null> {
-    return await pick((options.usualDirs ?? usualHcDirs(home, platform, env)).flatMap(names))
+  // could be one the user set it to avoid (a wrapper that keeps Ovis's environment out, say)
+  if (configured) return await pick(named, !bare);
+  return await pick((options.usualDirs ?? usualHcDirs(home, platform, env)).flatMap(names))
     ?? await pick(dirsOn(env["PATH"]).flatMap(names))
-      ?? await pick(dirsOn(await (options.loginShellPath ?? (() => loginShellPath(env, platform)))() ?? "").flatMap(names));
-  }
+    ?? await pick(dirsOn(await (options.loginShellPath ?? (() => loginShellPath(env, platform)))() ?? "").flatMap(names));
 }
 
 /**
@@ -189,12 +166,38 @@ export function ownedByUser(path: string, harmless: (gid: number, path: string) 
 
 /** why ownedByUser refuses `path`, naming the entry and the rule it fails; null when it does not */
 export function trustRefusal(path: string, harmless: (gid: number, path: string) => boolean, asFolder = false, acl: AclReader = aclReader()): string | null {
+  return checkPath(path, { kind: asFolder ? "folder" : "file", harmless }, acl);
+}
+
+/** A permanent lock cannot live below even a sticky shared folder. Make a missing directory
+ * only after checking the path to it, and check the new directory's inherited ACL as well. */
+export function lockFolderRefusal(path: string, acl: AclReader, make: (folder: string) => void): string | null {
+  if (!isAbsolute(path)) return "a core lock needs an absolute folder path";
+  return checkPath(path, {
+    kind: "lock",
+    entry(at) {
+      const existing = lstatSync(at, { throwIfNoEntry: false });
+      if (existing) return existing;
+      make(at);
+      return lstatSync(at);
+    },
+  }, acl);
+}
+
+type PathCheck =
+  | { kind: "file" | "folder"; harmless: (gid: number, path: string) => boolean }
+  | { kind: "lock"; entry(path: string): Stats };
+
+function checkPath(path: string, check: PathCheck, acl: AclReader): string | null {
+  const lock = check.kind === "lock";
+  const harmless = lock ? () => false : check.harmless;
   const uid = process.getuid?.();
   if (uid === undefined) return "no user id to check against";
   const owned = (stats: Stats, at: string) => stats.uid === uid || stats.uid === 0 ? null : `${at} is owned by uid ${stats.uid}, not you or root`;
   const writable = (stats: Stats, at: string): string | null => {
     if ((stats.mode & 0o002) !== 0) return `${at} is writable by everyone`;
     const group = (stats.mode & 0o020) !== 0;
+    if (group && lock) return `${at} is group-writable`;
     // on Linux a path with an ACL shows its mask in the group bits: the owning group's own write is then the ACL's to say
     if (group && !harmless(stats.gid, at) && !acl.masks(at)) {
       return `${at} is group-writable by gid ${stats.gid}, not trusted as your own private group (it has other members, or /etc/nsswitch.conf reads accounts from more than files and systemd, as sss does)`;
@@ -216,20 +219,21 @@ export function trustRefusal(path: string, harmless: (gid: number, path: string)
       const folderOwner = owned(here, folder);
       if (folderOwner !== null) return folderOwner;
       const name = rest.shift();
-      if (name === undefined) return asFolder ? writable(here, folder) : `${path} is a folder`;
+      if (name === undefined) return check.kind !== "file" ? writable(here, folder) : `${path} is a folder`;
       // a sticky folder on the way: nobody may rename or replace what is not theirs in it
       const open = writable(here, folder);
-      if (open !== null && (here.mode & 0o1000) === 0) return open;
+      if (open !== null && (lock || (here.mode & 0o1000) === 0)) return open;
       if (name === "..") {
         folder = dirname(folder);
         here = statSync(folder);
         continue;
       }
       const entry = join(folder, name);
-      const stats = lstatSync(entry);
+      const stats = lock ? check.entry(entry) : lstatSync(entry);
       const entryOwner = owned(stats, entry);
       if (entryOwner !== null) return entryOwner;
       if (stats.isSymbolicLink()) {
+        if (lock && acl.darwin && acl.grantsWrite(entry, uid, harmless)) return `an ACL on ${entry} may let another account replace the link`;
         if (++links > MAX_LINKS) return `${path} goes through more than ${MAX_LINKS} links`;
         const target = readlinkSync(entry);
         rest.unshift(...parts(target));
@@ -240,7 +244,7 @@ export function trustRefusal(path: string, harmless: (gid: number, path: string)
         continue;
       }
       if (rest.length === 0 && !stats.isDirectory()) {
-        if (asFolder || !stats.isFile()) return `${entry} is not a regular file`;
+        if (check.kind !== "file" || !stats.isFile()) return `${entry} is not a regular file`;
         return writable(stats, entry) ?? open;
       }
       folder = entry;
@@ -265,8 +269,8 @@ const macAcls = new Map<string, { stamp: string; grants: boolean }>();
  */
 function aclStamp(path: string): string | null {
   try {
-    const stats = statSync(path);
-    return `${stats.ino}:${stats.ctimeMs}:${stats.mode}:${stats.uid}:${stats.gid}`;
+    const stats = lstatSync(path, { bigint: true });
+    return `${stats.dev}:${stats.ino}:${stats.ctimeNs}:${stats.mode}:${stats.uid}:${stats.gid}`;
   } catch {
     return null;
   }
@@ -274,7 +278,7 @@ function aclStamp(path: string): string | null {
 
 export interface AclReader {
   darwin: boolean;
-  /** whether an ACL lets anybody else write `path` (a file or folder, never a link) */
+  /** whether an ACL lets anybody else write `path` (a file, folder or macOS link) */
   grantsWrite(path: string, uid: number, harmless: (gid: number, path: string) => boolean): boolean;
   /** whether `path`'s group bits show a Linux ACL's mask rather than its owning group's own access */
   masks(path: string): boolean;
@@ -406,11 +410,10 @@ function isFile(path: string): boolean {
   try { return statSync(path).isFile(); } catch { return false; }
 }
 
-/** `0.1.17` when `bin --version` exits 0 and its output starts `hc 0.1.17`; null for anything else. The only hc command run here. */
+/** Identify even an old hc so Settings can offer an update instead of treating it as absent. Only probe --version. */
 export async function hcVersion(bin: string, env: Env, timeoutMs: number): Promise<string | null> {
   const text = await probe([bin, "--version"], env, timeoutMs);
-  const match = text === null ? null : /^hc (\d+\.\d+\.\d+[0-9A-Za-z.+-]*)(?:\s|$)/.exec(text);
-  return match ? match[1]! : null;
+  return text === null ? null : hcCliVersion(text);
 }
 
 /** the login shell's PATH through the probe Agents uses too (apps/host/platform/login-shell.ts): marked, bounded, its group killed */
@@ -492,12 +495,12 @@ export async function rediscoverHc(options: Omit<FindHcOptions, "loginShellPath"
   return discoverHc(options);
 }
 
-let running: { newer_waiting?: true; login_env_missing?: true } = {};
+let running: { login_env_missing?: true } = {};
 /** What the server running herdr-core found of its running core this run (runtime.ts), told with herdrCoreFacts. */
-export function runningCoreFacts(): { newer_waiting?: true; login_env_missing?: true } {
+export function runningCoreFacts(): { login_env_missing?: true } {
   return running;
 }
-export function setRunningCoreFacts(found: { newer_waiting?: true; login_env_missing?: true }): void {
+export function setRunningCoreFacts(found: { login_env_missing?: true }): void {
   running = found;
 }
 
@@ -510,5 +513,5 @@ export function herdrCoreFacts(): HerdrCoreFacts | undefined {
   if (found === null) return undefined;
   const socket = coreSocket();
   // hc takes only a plain folder name for a session; anything else is not told, so no path can be
-  return { version: found.hc?.version ?? null, session: plainSession(socket.session), running: socket.running, ...(found.hc?.insteadOf ? { bundled_unused: true } : {}), ...running };
+  return { version: found.hc?.version ?? null, session: plainSession(socket.session), running: socket.running, ...running };
 }

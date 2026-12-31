@@ -107,6 +107,7 @@ function qualifiedId(model: unknown): string | null {
 const MODEL_REFUSALS: Record<PiBridgeModelError, string> = {
   invalid_request: "A pid and one model or effort are required.",
   wrong_process: "Another pi process answers on this socket.",
+  wrong_session: "pi shows another session now.",
   not_offered: "pi does not offer this model.",
   unknown_model: "pi does not know this model.",
   no_login: "pi has no login for this model's provider.",
@@ -204,6 +205,9 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
     } catch { return null; }
   };
 
+  /** The entries pi itself records as a session starts (its model and thinking level), before anything is said. */
+  const isSetupEntry = (entry: unknown): boolean => isRecord(entry) && (entry["type"] === "model_change" || entry["type"] === "thinking_level_change");
+
   /** pi-ask's own rule, on the branch pi is on now: what it reopens on resume and what /tree changes. */
   const branchState = () => {
     try {
@@ -220,10 +224,10 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
         previousLeaf = typeof leaf === "string" ? leaf : undefined;
         const hasMessage = branch.some((entry: unknown) => isRecord(entry) && entry["type"] === "message");
         const selection = hasMessage && typeof leaf === "string" && leaf ? { generation, leaf } : null;
-        return { openCalls: branch.reduce<string[]>(piAskOpenCalls, []), selection };
+        return { openCalls: branch.reduce<string[]>(piAskOpenCalls, []), selection, fresh: branch.every(isSetupEntry), generation };
       }
-    } catch { return { openCalls: null, selection: null }; }
-    return { openCalls: null, selection: null };
+    } catch { return { openCalls: null, selection: null, fresh: false, generation }; }
+    return { openCalls: null, selection: null, fresh: false, generation };
   };
 
   /** The extension commands in pi's list, or null when pi cannot say (it throws before its runtime is bound). */
@@ -274,11 +278,14 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
     const model = isRecord(body) ? body["model"] : undefined;
     const effort = isRecord(body) ? body["effort"] : undefined;
     if (!isRecord(body) || typeof body["pid"] !== "number" || (typeof model === "string") === (typeof effort === "string")
-      || (model !== undefined && typeof model !== "string") || (effort !== undefined && typeof effort !== "string")) {
+      || (model !== undefined && typeof model !== "string") || (effort !== undefined && typeof effort !== "string")
+      || (body["sessionFile"] !== undefined && typeof body["sessionFile"] !== "string")) {
       return refuse(400, "invalid_request");
     }
     if (body["pid"] !== pid) return refuse(409, "wrong_process");
     const { state, offered } = await modelState(host);
+    // nothing is awaited from here to pi's own call, and what this pi offers says nothing of another session
+    if (body["sessionFile"] !== undefined && sessionFile() !== body["sessionFile"]) return refuse(409, "wrong_session");
     if (typeof model === "string") {
       if (!offered.has(model)) return refuse(200, "not_offered");
       const slash = model.indexOf("/");
@@ -355,9 +362,9 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
         }
       }
       if (request.url === "/v1/state" && request.method === "GET") {
-        const { openCalls, selection } = branchState();
+        const { openCalls, selection, fresh, generation: freshGeneration } = branchState();
         send(response, 200, { version: PI_ASK_BRIDGE_VERSION, pid, sessionFile: sessionFile(), flows: [...flows.values()], openCalls,
-          ...(request.headers["x-ovis-branch"] === "1" ? { selection } : {}) } satisfies PiAskBridgeState);
+          ...(request.headers["x-ovis-branch"] === "1" ? { selection, ...(fresh ? { fresh: true, freshGeneration } : {}) } : {}) } satisfies PiAskBridgeState);
         return;
       }
       if (request.url === "/v1/commands" && request.method === "GET") {

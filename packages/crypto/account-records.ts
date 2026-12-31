@@ -6,7 +6,7 @@
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { fromBase64Url, toBase64Url } from "./relay-pair-sas.ts";
+import { fromBase64Url, toBase64Url } from "./base64url.ts";
 
 /** Signing bytes start with this; `AUTH` signs `ovis-relay-auth/1 ...`, which differs at the sixth byte. */
 export const ACCOUNT_RECORD_PREFIX = "ovis-account/1";
@@ -206,9 +206,6 @@ export type PcAddPurpose = "admit" | "confirm" | "list";
 export function pcAddSigningBytes(purpose: PcAddPurpose, account: string, serverId: string, listingId: string, challengeId: string, challenge: string): Uint8Array<ArrayBuffer> {
   return signingBytes([purpose, account, serverId, listingId, challengeId, challenge], PC_ADD_PREFIX);
 }
-
-/** Device table P24 (rule R2): the kinds of the PC's safety log. */
-export type SafetyRecordKind = "block" | "freeze" | "lift" | "lock" | "unlock" | "forget";
 
 /** Device table P24: the fields every safety record has. `signed_at` is shown to people and orders nothing. */
 interface SafetyCommon {

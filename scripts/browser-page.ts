@@ -24,7 +24,6 @@ export interface BrowserPageOptions {
   readonly consoleErrors?: boolean | undefined;
   readonly url?: string | undefined;
   readonly waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit" | undefined;
-  readonly waitForLive?: boolean | string | undefined;
   readonly checkErrors?: boolean | string | undefined;
   readonly beforeGoto?: ((page: Page, context: BrowserContext) => Promise<void>) | undefined;
 }
@@ -49,16 +48,6 @@ export async function saveEvidence(
 ): Promise<void> {
   if (!evidence) return;
   await target.screenshot({ ...options, path: join(evidence, filename) });
-}
-
-export async function waitForAnimations(page: Page): Promise<void> {
-  await page.evaluate(() =>
-    Promise.all(
-      document.getAnimations()
-        .filter((animation) => animation.effect?.getTiming().iterations !== Infinity)
-        .map((animation) => animation.finished.catch(() => undefined)),
-    ),
-  );
 }
 
 export async function waitUntil(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 15_000): Promise<void> {
@@ -138,13 +127,7 @@ export async function withBrowserPage<T>(
       });
     }
     if (options.beforeGoto) await options.beforeGoto(page, context);
-    if (options.url !== undefined) {
-      await page.goto(options.url, options.waitUntil ? { waitUntil: options.waitUntil } : undefined);
-    }
-    if (options.waitForLive) {
-      const selector = typeof options.waitForLive === "string" ? options.waitForLive : ".conn-live";
-      await page.locator(selector).waitFor();
-    }
+    if (options.url !== undefined) await page.goto(options.url, options.waitUntil ? { waitUntil: options.waitUntil } : undefined);
     const result = await run({ context, page, errors });
     if (options.checkErrors) {
       const label = typeof options.checkErrors === "string" ? `${options.checkErrors}: no page errors` : "no page errors";

@@ -73,7 +73,7 @@ export function upstreamCloseCode(code: number): number {
 
 export class MachineOffline extends Error {}
 
-/** What a relay reports of the frames it passes (pi-visual/grants.ts RelayedGuiViews); `server` false keeps a frame from the browser. */
+/** Frames passed by this relay (pi-visual/grants.ts). A false answer suppresses a duplicate gui-view. */
 export interface RelayFrames { client(text: string): void; server(text: string): boolean | void }
 
 export class MachineRelay {
@@ -103,15 +103,13 @@ export class MachineRelay {
   /**
    * `browserSnapshot`: the PC's snapshot frame as the browser is told it, without the token values this
    * server's sidebar rows hide (#2160). Other frames pass as they came.
-   * `frames`: each frame the browser sent, once it went to the PC, and each the PC sent back (the
-   * `/gui view` grants read typing, submits and refusals there: pi-visual/grants.ts); made from the bridge
-   * connection this relay opens on when a function, as a grant is bound to that connection
    */
   constructor(manager: MachineManager, id: string, private readonly readOnly: boolean, private readonly browserSnapshot: (snapshot: SessionSnapshot) => SessionSnapshot,
     private readonly receiptId?: (browser: string) => string | undefined, browser?: string,
     frames?: RelayFrames | ((connection: { url: string; token: string }) => RelayFrames)) {
     const endpoint = manager.endpoint(id);
     if (!endpoint) throw new MachineOffline("This PC is disconnected");
+    // Grants for this browser apply only to this particular connection, never its successor.
     this.frames = typeof frames === "function" ? frames(endpoint) : frames;
     const target = new URL(endpoint.url.replace("http:", "ws:") + "/ws");
     const scoped = !readOnly && browser ? receiptId?.(browser) : undefined;
@@ -133,7 +131,6 @@ export class MachineRelay {
     this.upstream.onmessage = socketHandler((event: MessageEvent) => {
       const raw = this.told(String(event.data));
       if (this.closed || raw === null) return;
-      // a frame the browser is not to get (a `gui-view` its own keys already opened: grants.ts)
       if (this.frames?.server(raw) === false) return;
       if (!this.client) {
         const bytes = Buffer.byteLength(raw);
@@ -167,16 +164,27 @@ export class MachineRelay {
     // a key is unescaped only outside a JSON string: this finds the frame's own `writes`, never one in its data
     const writesAt = raw.indexOf('"writes":');
     const oddStamp = writesAt >= 0 && !STAMP_AS_SENT.test(raw.slice(writesAt));
-    if (!raw.includes('"tokens"') && !pasteDir && !tabs && vouched.length === 0 && !oddStamp) return raw;
+    const tokenKey = raw.includes('"tokens"');
+    let decoded: unknown;
+    // Snapshot keys may be JSON-escaped (for example, `"\\u0074okens"`). Decode those frames before the
+    // fast path so an escaped `tokens` key cannot bypass the browser's redaction transform.
+    if (!tokenKey && !pasteDir && !tabs && vouched.length === 0 && !oddStamp) {
+      try { decoded = JSON.parse(raw); } catch { return raw; }
+      if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded) || (decoded as { type?: unknown }).type !== "snapshot") return raw;
+    }
     let message: ServerMessage;
-    try { message = JSON.parse(raw) as ServerMessage; } catch { return raw; }
+    try { message = (decoded === undefined ? JSON.parse(raw) : decoded) as ServerMessage; } catch { return raw; }
     if (typeof message !== "object" || message === null || Array.isArray(message)) return raw;
-    if (message.type === "snapshot" && remoteSnapshot(message.snapshot) === null) return null;
     if (message.type === "pty-data" && message.writes !== undefined && parseWriteStamp(message.writes) === null) {
       const { writes: _notStamp, ...bytes } = message;
       return JSON.stringify(bytes);
     }
     let marked = false;
+    if (message.type === "snapshot") {
+      const snapshot = remoteSnapshot(message.snapshot);
+      if (snapshot === null) return null;
+      if (snapshot !== message.snapshot) { message = { ...message, snapshot }; marked = true; }
+    }
     if (message.type === "features" || message.type === "snapshot") {
       for (const feature of vouched) {
         if (!message.features?.includes(feature)) continue;
@@ -248,7 +256,7 @@ export class MachineRelay {
         text = JSON.stringify({ type: "role", mode: "observe" });
       } else if (message?.type === "browser-control" || message?.type === "browser-input") {
         // A PC from before the built-in browser's removal still acts on these, and cannot tell who sent them: the
-        // relayed socket arrives as this server's trusted bridge, whoever the open LAN or Portal let in.
+        // relayed socket arrives as this server's trusted bridge, whoever the open LAN let in.
         this.send(JSON.stringify({ type: "error", code: "browser_refused", message: "This server no longer drives a PC's browser tabs" }));
         return;
       }

@@ -57,9 +57,12 @@ export class GuiViewGrants {
     }
     return undefined;
   }
-  take(grant: Grant): void {
+  /** A lookup may have waited for Pi or another PC. Only the first still-valid claim can issue a ticket. */
+  take(grant: Grant): boolean {
+    if (!this.grants.includes(grant) || this.now() - grant.at >= GUI_VIEW_GRANT_MS) return false;
     this.grants = this.grants.filter((item) => item !== grant);
     this.taken = [...this.taken, grant].slice(-MAX_TAKEN);
+    return true;
   }
   /**
    * Pi logged that it ran `/gui view <worker>` after this browser's Enter at `since` (runs.ts): the

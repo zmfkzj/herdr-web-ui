@@ -39,30 +39,22 @@ Var pid
   !endif
 !macroend
 
-; Removing the app (not the old version's uninstall an update runs) stops the herdr-core server of
-; the hc session the app recorded as its own, with the terminals in it, and never a core on another
-; session (stop-ovis-core.ps1 says when it stops nothing, README.md "Removing the app"): quitting the app leaves it running on purpose,
-; but with the app gone nothing could stop or update it. Best effort, at most 15 seconds, and the
-; removal goes on whatever it answers. Then the folder electron-builder
-; keeps the installer's copy in for later updates (about 170 MB) goes, with any update downloaded
-; there: it is named after this package (package.json name, as electron-updater names it).
+; Where the app is removed, and not for a newer one, the Ovis that it set up goes too (apps/cli/setup/remove.ts): settings,
+; account and terminals stay. That Ovis does it itself, from a copy, as Windows deletes no program that runs. Then what the
+; updater keeps, the start at sign-in and the ovis:// links, where they lead to this very app.
 !macro customUnInstall
   ${ifNot} ${isUpdated}
-    InitPluginsDir
-    File "/oname=$PLUGINSDIR\stop-ovis-core.ps1" "${PROJECT_DIR}\windows\stop-ovis-core.ps1"
-    ; the native PowerShell: the script reads the core's memory as a 64-bit process. A 32-bit uninstaller's $SYSDIR is
-    ; SysWOW64, and Sysnative names System32 for it; a 64-bit one sees no Sysnative
-    StrCpy $3 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
-    ${if} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-      StrCpy $3 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    ${if} ${FileExists} "$LOCALAPPDATA\ovis\by-app"
+    ${andIf} ${FileExists} "$LOCALAPPDATA\ovis\bin\ovis-server.exe"
+      InitPluginsDir
+      CopyFiles /SILENT "$LOCALAPPDATA\ovis\bin\ovis-server.exe" "$PLUGINSDIR\ovis-setup.exe"
+      nsExec::ExecToLog /TIMEOUT=60000 '"$PLUGINSDIR\ovis-setup.exe" setup remove'
+      Pop $0
+      DetailPrint "Removing the Ovis of this app: $0"
     ${endIf}
-    nsExec::ExecToLog /TIMEOUT=15000 '"$3" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\stop-ovis-core.ps1" -Data "$APPDATA\${PRODUCT_NAME}"'
-    Pop $0
-    DetailPrint "Stopping the herdr-core server of the app's session: $0"
     RMDir /r "$LOCALAPPDATA\${APP_PACKAGE_NAME}-updater"
-    ; the ovis:// links the app registered for itself as it started (src/main.ts setAsDefaultProtocolClient),
-    ; only when they still start this install: its command is "$INSTDIR\Ovis.exe" -- "%1". Another
-    ; program's registration, or another install's, stays (NSIS compares strings without case)
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_ID}"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${APP_ID}"
     ReadRegStr $0 HKCU "Software\Classes\ovis\shell\open\command" ""
     StrCpy $1 '"$INSTDIR\'
     StrLen $2 $1

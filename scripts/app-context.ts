@@ -1,5 +1,5 @@
-import assert from "node:assert/strict";
-import type { Browser, BrowserContext, BrowserContextOptions, Page } from "playwright-core";
+import type { Browser, BrowserContext, BrowserContextOptions } from "playwright-core";
+import { closeSaid } from "./slow-step.ts";
 
 /**
  * What every browser script's context starts from, so two scripts differ only where one says so:
@@ -12,53 +12,25 @@ import type { Browser, BrowserContext, BrowserContextOptions, Page } from "playw
  */
 export const APP_CONTEXT = { serviceWorkers: "block", locale: "en-US" } as const satisfies BrowserContextOptions;
 
-/** Pages of an appContext context that have not been sent anywhere yet: no goto, no setContent. */
-const fresh = new WeakSet<Page>();
-
 /**
- * The terminal renderer a run asks every page for, as Settings > Terminal stores it: `OVIS_TEST_RENDERER=webgl2|dom` runs
- * the browser scripts in that mode, unset leaves Auto (which picks DOM on a runner's software GPU).
+ * Only the first navigation gets a longer timeout while CI workers compile and boot the app.
  */
-const TEST_RENDERER = process.env["OVIS_TEST_RENDERER"];
+export const FIRST_LOAD_TIMEOUT_MS = 45_000;
 
-/**
- * A context that starts from APP_CONTEXT. `overrides` are the script's own choices and win, key by key. A script that
- * picks the renderer itself (Auto included) passes `{ testRenderer: false }`, so OVIS_TEST_RENDERER leaves it alone.
- */
-export async function appContext(browser: Browser, overrides: BrowserContextOptions = {}, { testRenderer = true } = {}): Promise<BrowserContext> {
+export async function appContext(browser: Browser, overrides: BrowserContextOptions = {}): Promise<BrowserContext> {
   const context = await browser.newContext({ ...APP_CONTEXT, ...overrides });
-  if (testRenderer && (TEST_RENDERER === "webgl2" || TEST_RENDERER === "dom")) {
-    await context.addInitScript((choice) => {
-      localStorage.setItem("ovis:renderer", JSON.stringify(choice));
-      if (choice !== "webgl2") return;
-      // the choice is a request: a pane that draws with DOM without naming why (data-renderer-fallback, set with the kind)
-      // fails the run as a page error, so a run asked for WebGL2 never passes having drawn with DOM
-      new MutationObserver((changes) => {
-        for (const { target } of changes) {
-          const pane = target as Element;
-          if (pane.getAttribute("data-renderer-kind") !== "dom" || pane.hasAttribute("data-renderer-fallback")) continue;
-          queueMicrotask(() => { throw new Error("OVIS_TEST_RENDERER=webgl2: a pane draws with DOM and names no reason"); });
-        }
-      }).observe(document, { subtree: true, attributes: true, attributeFilter: ["data-renderer-kind"] });
-    }, TEST_RENDERER);
-  }
+  const close = context.close.bind(context);
+  context.close = (options) => closeSaid(context, () => close(options));
   context.on("page", (page) => {
-    fresh.add(page);
+    let fresh = true;
     const goto = page.goto.bind(page);
-    page.goto = (url, options) => { fresh.delete(page); return goto(url, options); };
+    page.goto = (url, options) => {
+      const first = fresh;
+      fresh = false;
+      return goto(url, first && options?.timeout === undefined ? { ...options, timeout: FIRST_LOAD_TIMEOUT_MS } : options);
+    };
     const setContent = page.setContent.bind(page);
-    page.setContent = (html, options) => { fresh.delete(page); return setContent(html, options); };
+    page.setContent = (html, options) => { fresh = false; return setContent(html, options); };
   });
   return context;
-}
-
-/**
- * Starts Playwright's clock on a page that has loaded nothing yet: one an appContext context made, before its first
- * goto or setContent (setContent loads a document, and its scripts may leave no node behind, while the address stays
- * about:blank). A clock that starts or moves under a loaded page lets that page's timers take the new time before the
- * next navigation unloads it (#4795), so it is refused there.
- */
-export async function installClock(page: Page, options?: Parameters<Page["clock"]["install"]>[0]): Promise<void> {
-  assert.ok(fresh.has(page) && page.url() === "about:blank", "installClock: start the clock before the page loads anything (a goto, a setContent), on a page of an appContext context");
-  await page.clock.install(options);
 }

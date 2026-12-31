@@ -1,14 +1,18 @@
 /**
- * Another PC's own Ovis added by its address (Add a connection → Direct, docs/remote-pcs.md). This server pairs with it
+ * Another PC's own Ovis added by its address (Add a connection → Address). This server pairs with it
  * the way a script does (#2744): that PC shows a six-digit code, its POST /api/devices/pair answers this server's device
  * token in JSON, and every later request carries it as `Authorization: Device <token>`. That PC lists this one as one
  * more paired device that drives it, which it can revoke. A loopback forward then gives the PC the same `{ url, token }`
- * endpoint an SSH local forward or a relay tunnel gives (machines.ts), so everything that reads a remote PC through its
+ * endpoint a relay tunnel gives (machines.ts), so everything that reads a remote PC through its
  * endpoint (its roster, status socket, API routes and terminals) runs unchanged.
  *
  * Nothing of this server's own callers crosses to that PC: requests and answers pass only the relay's header allowlists
  * (packages/mux/relay-mux.ts), so no cookie, Authorization or forwarding header goes either way, and the device token is
  * read from its 0600 file only into the forward's upstream requests.
+ *
+ * An SSH PC (ssh-pc.ts) is reached the same way: its origin is the other PC's own loopback, by way of a `socket` here that
+ * leads there. What comes out of that socket looks to that PC like a program of its own, which it lets in without a
+ * device, so each request says that it was forwarded: a device revoked there is let in no more.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
@@ -17,6 +21,7 @@ import { BlockList, isIP } from "node:net";
 
 import type { AddressPcFailure } from "../../../../packages/protocol/machines.ts";
 import { MAX_LARGE_WS_MESSAGE_BYTES, REQUEST_HEADERS, RESPONSE_HEADERS } from "../../../../packages/mux/relay-mux.ts";
+import { PI_SESSION_HEADER } from "../../../../packages/protocol/terminal-images.ts";
 import { OUTPUT_STALLED_CLOSE_CODE } from "../../../../packages/protocol/terminal-flow.ts";
 import { OUTPUT_HARD_BYTES } from "../../terminal/output-window.ts";
 import { writePrivateState } from "../../platform/private-state.ts";
@@ -50,8 +55,16 @@ export class AddressPcRefused extends Error {
   }
 }
 
+/** A person asks for this, and no agent of this PC. */
+export const PERSON_HEADER = "x-ovis-person";
+/** What the new Ovis edits files with (packages/wire/v1.ts), and by which it knows a person, beside what the relay carries. */
+const FORWARDED = [...REQUEST_HEADERS, "if-match", PERSON_HEADER], ANSWERED = [...RESPONSE_HEADERS, "allow"];
+
 const PAIR_MS = 15_000;
-const WAITING_BYTES = 1024 * 1024;
+/** So much may wait for a PC that takes it slowly, or whose line is still opening, before one thing more is too much: as large as one message can be, so that a large paste is not. */
+export const INPUT_HARD_BYTES = 16 * 1024 * 1024;
+/** What it costs to keep a message until then, besides what is in it. */
+export const MESSAGE_BYTES = 256;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /**
@@ -98,10 +111,21 @@ export async function checkAddressTarget(origin: string, resolve: typeof lookup 
   if (addresses.length === 0 || addresses.some(refusedAddress)) throw new AddressPcError("target");
 }
 
+const by = (socket: string | undefined): { unix?: string } => socket === undefined ? {} : { unix: socket };
+/** How the other PC knows what came over SSH from what runs there (cameThroughProxy, ../access/access.ts). */
+const FORWARDED_HERE = { "x-forwarded-for": "127.0.0.1" };
+
+const ownHeaders = (deviceToken: string, socket: string | undefined): Record<string, string> => ({ authorization: `Device ${deviceToken}`, ...(socket === undefined ? {} : FORWARDED_HERE) });
+/** Whether the Ovis at `origin` is one that gave this server that token. One that has no device yet refuses nobody, and does not know it either. */
+export async function knowsToken(origin: string, deviceToken: string, socket?: string): Promise<boolean> {
+  const response = await fetch(`${origin}/api/health?scope=bridge`, { ...by(socket), headers: ownHeaders(deviceToken, socket), redirect: "error", signal: AbortSignal.timeout(PAIR_MS) });
+  return (await readCappedJson<{ auth?: { via?: unknown } } | null>(response, REMOTE_LIMITS.health))?.auth?.via === "device";
+}
+
 /** The boot id of the Ovis at `origin` (its open health answer), or null: this server's own says the address is itself. */
-export async function addressBootId(origin: string): Promise<string | null> {
+export async function addressBootId(origin: string, socket?: string): Promise<string | null> {
   try {
-    const response = await fetch(`${origin}/api/health?scope=bridge`, { redirect: "error", signal: AbortSignal.timeout(PAIR_MS) });
+    const response = await fetch(`${origin}/api/health?scope=bridge`, { ...by(socket), redirect: "error", signal: AbortSignal.timeout(PAIR_MS) });
     const health = await readCappedJson<{ web_ui?: { boot_id?: unknown } } | null>(response, REMOTE_LIMITS.health);
     return typeof health?.web_ui?.boot_id === "string" ? health.web_ui.boot_id : null;
   } catch { return null; }
@@ -109,20 +133,23 @@ export async function addressBootId(origin: string): Promise<string | null> {
 
 /**
  * Pairs this server with the PC at `origin` with the code that PC shows, and answers the device token it gave. Only the
- * code and this server's label are sent; that PC's own words are not passed on, only what they mean.
+ * code and this server's label are sent; that PC's own words are not passed on, only what they mean. With no code, that
+ * PC decides: it pairs only a caller it lets in by its own Tailscale login (device-requests.ts), and any other PC, an
+ * older one included, asks for its code.
  */
-export async function pairAddressPc(origin: string, code: string, label: string, signal?: AbortSignal): Promise<string> {
+export async function pairAddressPc(origin: string, code: string | undefined, label: string, socket?: string): Promise<string> {
   let response: Response;
   try {
     response = await fetch(`${origin}/api/devices/pair`, {
-      method: "POST", redirect: "error",
-      headers: { accept: "application/json", "content-type": "application/json" },
+      ...by(socket), method: "POST", redirect: "error",
+      headers: { accept: "application/json", "content-type": "application/json", "x-herdr-machine": "1" },
       body: JSON.stringify({ code, label, kind: "computer" }),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(PAIR_MS)]) : AbortSignal.timeout(PAIR_MS),
+      signal: AbortSignal.timeout(PAIR_MS),
     });
   } catch { throw new AddressPcError("unreachable"); }
   const answer = await readCappedJson<{ token?: unknown; error?: { code?: unknown } } | null>(response, REMOTE_LIMITS.bridgeError).catch(() => null);
   if (response.status === 401 && answer?.error?.code === "invalid_code") throw new AddressPcError("wrong_code");
+  if (code === undefined && response.status === 400 && answer?.error?.code === "missing_code") throw new AddressPcError("code");
   if (response.status === 429) throw new AddressPcError("waiting");
   if (response.ok && typeof answer?.token === "string" && /^[A-Za-z0-9_-]{16,256}$/.test(answer.token)) return answer.token;
   throw new AddressPcError("not_ovis");
@@ -160,28 +187,27 @@ export interface AddressPcForward {
 }
 
 type Forwarded = { target: string; upstream?: WebSocket; opened: boolean; waiting: (string | Uint8Array<ArrayBuffer>)[]; waitingBytes: number };
-/** frames a socket may send before that PC's end is open, whatever their size */
-const WAITING_FRAMES = 1024;
 
 /**
  * The loopback endpoint for the PC at `origin`: 127.0.0.1 on a free port, behind a bearer made fresh for this forward,
  * whose requests and sockets go to that PC with this server's device token. A 401 there is that PC refusing this one
  * (revoked): `onLost` hears AddressPcRefused and the forward closes.
  */
-export function openAddressPcForward(origin: string, deviceToken: string, onLost: (error: Error) => void): AddressPcForward {
+export function openAddressPcForward(origin: string, deviceToken: string, onLost: (error: Error) => void, socket?: string): AddressPcForward {
   const token = randomBytes(32).toString("base64url");
   const expected = Buffer.from(`Bearer ${token}`);
   const authorized = (request: Request): boolean => {
     const given = Buffer.from(request.headers.get("authorization") ?? "");
     return given.length === expected.length && timingSafeEqual(given, expected);
   };
+  const own = ownHeaders(deviceToken, socket);
   const upstreamHeaders = (from: Headers): Headers => {
     const headers = new Headers();
-    for (const name of REQUEST_HEADERS) {
+    for (const name of FORWARDED) {
       const value = from.get(name);
       if (value !== null && name !== "content-length") headers.set(name, value);
     }
-    headers.set("authorization", `Device ${deviceToken}`);
+    for (const [name, value] of Object.entries(own)) headers.set(name, value);
     return headers;
   };
   let closed = false;
@@ -200,7 +226,7 @@ export function openAddressPcForward(origin: string, deviceToken: string, onLost
   const checkRefused = async (): Promise<void> => {
     if (closed) return;
     try {
-      const response = await fetch(`${origin}/api/session/passive`, { headers: { authorization: `Device ${deviceToken}` }, redirect: "error", signal: AbortSignal.timeout(PAIR_MS) });
+      const response = await fetch(`${origin}/api/session/passive`, { ...by(socket), headers: own, redirect: "error", signal: AbortSignal.timeout(PAIR_MS) });
       void response.body?.cancel();
       if (response.status === 401) refused();
     } catch { }
@@ -221,16 +247,22 @@ export function openAddressPcForward(origin: string, deviceToken: string, onLost
       let response: Response;
       try {
         response = await fetch(origin + target, {
-          method: request.method, headers: upstreamHeaders(request.headers), redirect: "error", signal: request.signal,
+          ...by(socket), method: request.method, headers: upstreamHeaders(request.headers), redirect: "error", signal: request.signal,
           body: request.method === "GET" || request.method === "HEAD" ? null : request.body,
         });
       } catch { return new Response(null, { status: 502 }); }
       if (response.status === 401) await checkRefused();
       // the body arrives decoded, so its encoding and length are this server's to frame again
       const headers = new Headers();
-      for (const name of RESPONSE_HEADERS) {
+      for (const name of ANSWERED) {
         const value = response.headers.get(name);
         if (value !== null && name !== "content-length") headers.set(name, value);
+      }
+      // Only the bound inline image route can attest which Pi session its bytes came from.
+      // Do not synthesize the echo for an older PC, or pass this header through for other resources.
+      if (url.pathname === "/api/pane/conversation/image" && response.ok) {
+        const session = response.headers.get(PI_SESSION_HEADER);
+        if (session && session === url.searchParams.get("session") && url.searchParams.has("digest")) headers.set(PI_SESSION_HEADER, session);
       }
       return new Response(response.body, { status: response.status, headers });
     },
@@ -238,7 +270,7 @@ export function openAddressPcForward(origin: string, deviceToken: string, onLost
       open(local) {
         sockets.add(local);
         const RuntimeSocket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
-        const upstream = new RuntimeSocket(origin.replace(/^http/, "ws") + local.data.target, { headers: { authorization: `Device ${deviceToken}` } });
+        const upstream = new RuntimeSocket((socket === undefined ? origin.replace(/^http/, "ws") : `ws+unix://${socket}:`) + local.data.target, { headers: own });
         upstream.binaryType = "arraybuffer";
         local.data.upstream = upstream;
         const failed = () => { local.close(1011, "Connection to that PC failed"); upstream.close(); };
@@ -259,16 +291,12 @@ export function openAddressPcForward(origin: string, deviceToken: string, onLost
       },
       message(local, message) {
         const data = typeof message === "string" ? message : new Uint8Array(message);
-        const upstream = local.data.upstream;
-        if (upstream?.readyState === WebSocket.OPEN) {
-          // input that piles up toward that PC is not dropped quietly either: the socket ends and the app reconnects
-          if (upstream.bufferedAmount > OUTPUT_HARD_BYTES) { local.close(1009, "input to the PC backed up"); return; }
-          upstream.send(data);
-          return;
-        }
-        local.data.waitingBytes += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
-        if (local.data.waitingBytes > WAITING_BYTES || local.data.waiting.length >= WAITING_FRAMES) { local.close(1009, "too much sent before the PC answered"); return; }
+        const upstream = local.data.upstream, open = upstream?.readyState === WebSocket.OPEN;
+        // input that piles up toward that PC is not dropped quietly either: the socket ends and the app reconnects
+        if ((open ? upstream.bufferedAmount : local.data.waitingBytes) > INPUT_HARD_BYTES) { local.close(1009, "input to the PC backed up"); return; }
+        if (open) { upstream.send(data); return; }
         local.data.waiting.push(data);
+        local.data.waitingBytes += (typeof data === "string" ? Buffer.byteLength(data) : data.byteLength) + MESSAGE_BYTES;
       },
       close(local, code, reason) {
         sockets.delete(local);

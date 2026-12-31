@@ -24,9 +24,6 @@
       "path": "./packages/hc/tsconfig.bun.json"
     },
     {
-      "path": "./packages/fap-link/tsconfig.bun.json"
-    },
-    {
       "path": "./packages/crypto/tsconfig.bun.json"
     },
     {
@@ -34,6 +31,18 @@
     },
     {
       "path": "./packages/mux/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/browser/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/wire/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/agents/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/api/tsconfig.bun.json"
     }
   ],
   "include": [

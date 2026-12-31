@@ -12,7 +12,7 @@ terminal references (below); without them the terminal behaves as before.
 Pictures the user pastes (the images extension's preview above the editor, and its `pasted-images`
 entry once the message is sent) appear the same way: the extension draws them natively and names
 them by their file (`file:` refs, below). A click on any of these pictures opens it in the image
-viewer the chat uses (ImageLightbox): enlarge, download, and pi's image comments (ImageReview).
+viewer the chat uses: enlarge, download, and Pi's image comments.
 
 Not covered: images of other programs (any Kitty/SIXEL/iTerm2 output that is not pi's), images of
 nested tool calls, and other agents (omp, Claude, Codex...).
@@ -22,9 +22,9 @@ nested tool calls, and other agents (omp, Claude, Codex...).
 herdr 0.9.5 does not forward graphics. `herdr terminal attach` re-renders the pane as cells, cursor
 and OSC 8 hyperlinks ([`render.rs`](https://github.com/herdrdev/herdr/blob/v0.9.5/src/server/headless/render.rs#L760-L811),
 [`render_ansi.rs`](https://github.com/herdrdev/herdr/blob/v0.9.5/src/protocol/render_ansi.rs)); Kitty
-uploads and placements reach only herdr's own client (reproduced: `scripts/terminal-image-diagnostic.ts`
-still exits 2), and xterm.js 5.5 has no Kitty renderer. Switching pi to iTerm2 or SIXEL does not help
-(not runtime-verified: herdr's terminal keeps Kitty state only). herdr itself is unchanged.
+uploads and placements reached only herdr's own client in that version. The new browser terminal
+uses libghostty and can draw native graphics when a runtime forwards them. Marker pictures are
+separate: they also work when the attachment carries no graphics payload at all.
 
 What herdr does keep is OSC 8. Measured on an isolated herdr 0.9.5 through the server's WebSocket
 and a `MachineRelay` (byte-identical): a custom-scheme link on a single blank cell keeps its exact
@@ -63,34 +63,29 @@ characters gets no marker; the extension then draws the text-cell preview instea
 pi's fullscreen mode puts a cropped image line there.
 
 `packages/protocol/terminal-images.ts` parses it strictly (six keys once each, pi's session-id rule, the ref
-grammar of the image endpoint, 1–1000 cells); anything else is no marker. Such links are swallowed
-like other links this app cannot open, so they are never drawn as links. The image endpoint, the
+grammar of the image endpoint, 1–1000 cells); anything else is no marker. The terminal keeps
+the link on its cell but never treats this scheme as a clickable URL. The image endpoint, the
 chat's tool images and a pi tool's whole output take the same id rule (`parsePiImageRef`,
 `isPiToolCallId`) and compare the id whole; other agents keep their own, narrower refs.
 
 ## What the browser does
 
-`apps/web/src/lib/terminalImages.ts`, wired in `PaneTerminal.tsx`:
+`apps/web/client/terminal/box.ts` watches the pane list for the same owner as the image viewer.
+Only an interactive, live Pi pane in the PC-served browser gets a layer. It supports this PC
+(`""`) and one paired PC (`/pc/<encoded id>`). Nested PCs, invalid addresses and a remote `local`
+are not mapped to a different PC. Explicitly disabling terminal pictures disables these too.
 
-- **Which cells are markers.** herdr's attach stream only places the cursor (`CSI row;col H`), sets
-  styles and modes, erases (`CSI 2 J` on a full frame) and writes cells; a cell whose text, style or
-  link changed is written again, with its link or without one. Measured on herdr 0.9.5
-  (`scripts/terminal-image-attach-probe.ts`): a marker cell rewritten as the same U+2800 without the
-  link comes as `ESC]8;;ESC\` (the previous link ended), `CSI 9;15 H`, the style and a bare U+2800.
-  So a cell is a marker exactly when the last print over it was the single character printed
-  first under a marker link. The browser follows the parser as it writes: an OSC 8 opens or ends
-  the current link; each print covers the cells between the cursor before and after it, which stop
-  being markers, except a lone cell printed first under a fresh marker link, which becomes one.
-  Erases are caught by the cell no longer showing U+2800. Anything that moves rows or shifts cells
-  (a scroll from a line feed or a wrapping print, `IND`/`NEL`/`RI`, `SU`/`SD`, `IL`/`DL`,
-  `ICH`/`DCH`) forgets the markers it may have moved; RIS, a pane switch, a resize and a buffer switch
-  forget them all, until herdr's next frame writes them again. At most 2048 marker cells are kept.
-  A U+2800 still showing where the marker was proves nothing.
-- **Fail closed.** xterm.js 5.5 has no public print hook, so the browser wraps that terminal's own
-  `InputHandler.print` (`followTerminalWrites`; the parser calls it through the instance, and the
-  wrapper is removed on dispose). Where that internal is missing (another xterm build), no image is
-  drawn. The marker link itself never reaches xterm (it is swallowed like other links this app cannot
-  open), so it is neither underlined nor clickable.
+- **Which cells are markers.** `packages/terminal/index.ts` and `terminalImages.ts` watch OSC 8
+  without consuming it. The hook is installed only for Pi. libghostty keeps the current link on
+  the cell, including in scrollback. Once a marker passes, the layer reads the visible rows after
+  output, resize and scrolling. If the first screen arrived before Pi was reported, the layer
+  checks that screen too. A lone linked U+2800 is required: two adjacent blanks under the same
+  link are not markers. At most 2,048 marker cells are read.
+- **Invalidation.** Overwriting a marker with a bare U+2800 or another link removes it even
+  though the glyph is unchanged. Erasing removes it; scrolling, inserting cells and reflow move
+  it with its row. The resize paint comparison includes the marker links. A replacement screen,
+  server or pane change, leaving Pi or closing the terminal drops the old layer, cancels its
+  requests and releases its blob URLs. A late response cannot put back an erased image.
 - **Placement.** Cells of one footprint (`left = x - c`, `top = y - row`) form a placement; the same
   picture can stand in two places. An image shows on the rows that carry its marker and on the row
   above the first of them (the image line), unless that row's marker cell shows a bare U+2800 (a
@@ -98,44 +93,35 @@ chat's tool images and a pi tool's whole output take the same id rule (`parsePiI
   rows; a row whose marker was overwritten is not drawn, and the rows around it are drawn apart.
 - The image is fetched from **the terminal's own PC and pane** (never from the marker):
   `GET /api[/machines/<id>]/pane/conversation/image?pane_id=…&ref=…&session=<s>&digest=<h>`. The server
-  answers only when the pane runs pi now, its transcript header id is `s`, `ref` resolves on the
-  active branch, and the bytes' digest is `h`; it echoes `x-herdr-pi-session` and sends `no-store`.
-  The browser draws nothing without that echo (an older remote bridge), for another MIME type, over
-  8 MiB, over 4096×4096 pixels or 8192 per side (read from the header before decoding), or when
-  decoding fails. Two images load at a time; 32 decoded images / 48 MiB are cached per terminal,
-  never evicting one on screen. A missing image is asked again after 1, 4 and 15 s (pi may draw a
-  result before writing it); a refused one is not, so a forged marker costs one request.
-- Images are drawn in a layer inside `.xterm-screen`, clipped to it, below xterm's IME helpers, with
-  `pointer-events: none` except on the drawn pictures; each keeps its aspect ratio from the top left
-  of its `c × r` cells.
-- **Opening a picture.** A click on a drawn picture (any visible row of it, the image line and a
-  one-row image included) opens it in the image viewer over the page; a press there starts no
-  terminal selection, and the wheel still scrolls the terminal. The viewer is named by the server
-  URL the chat uses, never the terminal's decoded copy: a tool image by
-  `pane/conversation/image?pane_id&ref` (comments take it as a conversation source), a pasted
-  picture by `fs/file?path&pane_id` (as an `@path` mention; comments take it as a file source). The
-  comment button shows for a pi pane on an interactive device; feedback goes to the message draft,
-  never sent automatically, and the pane switches to its chat lens to show it in the message box. Another pane or PC closes what was open. The
-  attach stream stays the only source of the screen: `scrollback: 0`, no `pane.read` rebuild, no
-  file or URL reads, and ACKs are never held for an image.
-
-Limits: the browser's cell aspect differs from the one pi assumed, so a picture can leave a margin
-in its cells. After pi quits, markers it leaves on screen keep their images while this page has them
-(as a native terminal keeps the Kitty image); a reload then finds no pi session and draws nothing
-there. Images appear once pi's extension has indexed the result; a just-finished result can take a
-second. The marker tracking relies on herdr never scrolling the attach stream (measured on 0.9.5;
-any scroll makes it forget, so another herdr that scrolled would hide images until its next frame,
-not show stale ones).
+  checks that the pane runs Pi, its transcript header id is `s` and the bytes' digest is `h`.
+  Tool results must be on the active branch; files follow the rules above. The server echoes
+  `x-herdr-pi-session` and sends `no-store`. A missing or different echo, unsupported content
+  type, oversized response, implausible header or decode failure leaves the cells blank. Where
+  Web Crypto is available, the browser also checks the digest of the received bytes.
+- **Limits.** Each image is at most 8 MiB, 16,777,216 pixels and 8,192 pixels on either side.
+  Dimensions are checked before and after decoding. Two images load at a time. The terminal
+  keeps up to 32 decoded images and 48 MiB of encoded data, discarding off-screen images first.
+  A missing result may not have been written yet: retries are spaced 1, 4 and 15 seconds apart.
+  Permanent refusals are remembered, up to 256 keys. The attach stream and its acknowledgements
+  do not wait for image requests or decoding.
+- **Placement on the page.** The `.terminal-image-layer` sits inside `.xterm-screen`, clipped
+  to the grid and below the input helpers. Each picture keeps its aspect ratio from the top left
+  of its `c × r` cells; a different cell aspect can leave a margin. A view that folds a wide grid
+  into extra text lines hides the layer rather than covering unrelated text. Choose the original
+  or fitted grid to see the pictures there.
+- **Opening a picture.** Only the picture takes a click, including its first visible row or a
+  one-row image. A press starts no text selection; the wheel still scrolls the terminal.
+  `apps/web/client/terminal/pi-images.ts` sends `ovis-pi-image` with the PC address, stable v1
+  pane id, ref, type, name and the same session- and digest-bound server URL used for the read.
+  Even a pasted picture never falls back to a direct file URL. If the pane moved workspaces the
+  URL uses herdr's current id while the event still names the original v1 pane. The viewer checks
+  the owner again. Image feedback goes to the message draft, never directly to Pi.
 
 ## Setup
 
-1. **Web UI / bridge (this repository):** rebuild and restart the server you run (`bun run build`,
-   then your usual `bun run start` or service restart; nothing restarts automatically). Remote PCs
-   need a bridge bundle built from this branch (see [Remote PCs](remote-pcs.md)); an upstream
-   `remote-v29` bundle ignores `session`/`digest`, sends no echo, and its pane shows no images. A
-   remote PC resolves its images itself, so a fix to the id rule reaches it only with a new bridge:
-   `bun run build:remote <target>` on the connection server, then update that PC's bridge
-   (`POST /api/machines/<id>/update-bridge` with `{ "feature": "pi-visual" }`, which installs over the same version).
+1. **Web UI and server:** build and run this branch on the serving PC and on each
+   [paired PC](guide.md#remote-pcs). Each PC resolves its own pictures. A server that ignores the
+   session and digest and sends no echo cannot supply inline images.
 2. **Pi on every PC (local and remote) where images should show:** pi 1.3.x and the pi images
    extension with terminal references (`oh-my-pi-extensions/images`, `src/terminal-refs.ts`, from
    its commit d264707). It writes markers only when pi uses Kitty images inside a herdr pane
@@ -146,24 +132,21 @@ not show stale ones).
    herdr's pi integration (installed by herdr) must report the session, as it does for Chat. That
    extension already escapes `|`; an id with `!'()*` gets a marker only from a version that escapes
    those too (RFC 3986). Ids such as `call_…|fc_…` need no extension update and no pi restart:
-   images that came up blank for them show once this server (and a remote PC's bridge) runs the
-   fixed build.
-3. herdr: unchanged (0.9.5 verified).
+   images that came up blank for them show once both servers use the fixed build.
 
 ## Checks
 
-- `bun test packages/protocol/terminal-images.test.ts apps/web/src/lib/terminalImages.test.ts`: contract parsing, forged
-  and oversized markers, placement, clipping and split rows, loader limits, retries and PC/pane keys;
-  marker tracking on a real (headless) xterm 5.5: overwrites by a bare U+2800, another link or a run,
-  erase, scroll, inserted characters and reset; and herdr 0.9.5's own captured attach bytes for a
-  marker rewritten without its link, fed whole and one character per write.
+- `bun test packages/protocol/terminal-images.test.ts packages/terminal/terminalImages.test.ts packages/terminal/ghostty/painted.test.ts apps/web/client/terminal/pi-images.test.ts`:
+  contract parsing, clipping and split rows, request limits, checks, retries and teardown, PC and
+  pane identity, viewer events, resize comparisons and real headless libghostty cells. Includes
+  captured herdr 0.9.5 bytes replayed whole and one character per write.
 - `apps/host/agents/pi/pi.contract.test.ts`, `apps/host/agents/pi/pi.test.ts`, `apps/host/routes/machine-proxy.test.ts`: session/digest
   binding, a reused tool call id in another session, the echo through a PC's proxy; provider ids
   (`call_…|fc_…`, `toolu_…|fc_…`, punctuation, quotes and backslashes, the 1024-character bound)
   for the chat's images and whole output and for a marker's read, here and through a PC.
 - `bun run check run bun scripts/terminal-image-attach-probe.ts`: captures what herdr sends for
-  markers drawn, rewritten bare and restored (server WebSocket and a loopback relay), and what the
-  tracking makes of it.
+  markers drawn, rewritten bare and restored through local and paired loopback v1 terminal sockets.
+  Checks the resulting cells and placements and compares with a new attachment.
 - End to end, with a real pi and the extension (both read-only), an isolated herdr and Chromium:
 
   ```sh
@@ -171,13 +154,10 @@ not show stale ones).
     bun run check run --build bun scripts/terminal-image-regression.ts   # PI_TUI_MODE=regular too
   ```
 
-  It checks pixels and placement against the marker cells locally and through a remote PC's bridge
-  (a loopback fake SSH forward, not a real SSH host), after resize, scroll, reload and a dropped
-  socket; then, after pi quits, overwrites one image's marker cells with a bare U+2800 (the glyph
-  stays, the image and its pixels go, the others stay), overwrites another's middle marker (it is
-  drawn in two parts), writes the markers again (the image is back); removal on `clear`; forged
-  markers; a later session reusing a tool call id; and that herdr's attach stream never scrolled or
-  shifted cells in the whole run. Screenshots and `result.json` go to `TERMINAL_IMAGE_EVIDENCE_DIR`.
+  It checks pixels and placement locally and on the paired loopback PC, resizing, scrolling,
+  reload and reconnect, the bound viewer URL and downloaded bytes, saved comments and drafts,
+  forged markers outside Pi and a later session reusing a tool call id. Screenshots and
+  `result.json` go to `TERMINAL_IMAGE_EVIDENCE_DIR`.
 - End to end for the ids providers give, with pi started fresh at its default image width and the
   extension loaded as an installed package:
 
@@ -189,8 +169,8 @@ not show stale ones).
   The model is simulated (a loopback server speaking the OpenAI Responses stream with a dummy key,
   `scripts/fixtures/responses-provider.ts`); pi itself builds and stores the ids `call_…|fc_…` and
   `toolu_…|fc_…` while its `read` tool opens a PNG and a JPEG. With the browser on the terminal
-  before the reads, it checks pixels and placement locally and through a remote PC's bridge (loopback
-  fake SSH), the chat's images and whole output for those ids, and the pictures again after pi's
+  before the reads, it checks pixels and placement locally and on the paired loopback PC,
+  the chat's images and whole output for those ids, and the pictures again after Pi's
   `/reload` plus a read after it. `PI_IMAGES_PUNCTUATION=1` also expects an id with `!'()*` to draw
   (an extension that escapes them); otherwise it must draw nothing.
 - `scripts/terminal-image-diagnostic.ts` still documents that raw Kitty bytes never reach the attach

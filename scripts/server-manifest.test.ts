@@ -342,12 +342,12 @@ describe("the Rust PTY hosts in the signed manifest", () => {
 });
 
 describe("the git trees a checkout's release binary is tied to", () => {
-  it("bind both host workspaces, hc, the old entries and shared in this folder, even in a nested checkout", () => {
+  it("bind both host workspaces, hc, the old entries, the skills, the new Ovis and shared in this folder, even in a nested checkout", () => {
     const repo = mkdtempSync(join(tmpdir(), "ovis-source-trees-"));
     dirs.push(repo);
     const plugin = join(repo, "plugin");
-    const server = ["apps/cli", "packages/hc", "apps/host", "server"];
-    const packages = ["packages/protocol", "packages/crypto", "packages/mux", "packages/ghostty-wasm"];
+    const server = ["packages/agents", "packages/api", "apps/web/bridge", "apps/cli", "apps/web/client", "apps/web/demo", "packages/hc", "apps/host", "server", "skills", "apps/web/ways", "packages/wire"];
+    const packages = ["packages/browser", "packages/protocol", "packages/crypto", "packages/mux", "packages/ghostty-wasm"];
     for (const prefix of ["", "plugin/"]) for (const folder of [...server, ...packages]) {
       const dir = prefix + folder, text = dir;
       mkdirSync(join(repo, dir), { recursive: true });

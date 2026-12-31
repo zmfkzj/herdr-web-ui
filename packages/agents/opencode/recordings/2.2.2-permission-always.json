@@ -1,0 +1,34 @@
+{
+ "question": {
+  "text": "Permission required",
+  "about": null,
+  "cut": true,
+  "called": {
+   "part": ""
+  },
+  "many": false,
+  "write": false,
+  "options": [
+   {
+    "id": "1",
+    "label": "Allow once",
+    "detail": null
+   },
+   {
+    "id": "2",
+    "label": "Always allow",
+    "detail": null
+   },
+   {
+    "id": "3",
+    "label": "Reject",
+    "detail": null
+   }
+  ],
+  "under": {
+   "2": "This will always allow the following patterns for this project.\n- echo *\n- ls *"
+  }
+ },
+ "input": null,
+ "suggestion": null
+}

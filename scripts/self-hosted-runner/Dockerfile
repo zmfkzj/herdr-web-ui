@@ -12,6 +12,10 @@ ARG GH_SHA256=bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386
 ARG PLAYWRIGHT_VERSIONS="1.63.0 1.65.2"
 ARG BUN_VERSION=1.4.4
 ARG BUN_SHA256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+# Other Bun releases a job may ask for (setup-ci's bun-version), each "<version>:<SHA-256 of bun-linux-x64.zip>", under
+# /opt/bun/<version>; scripts/ci-preinstalled-tools.sh puts the one asked for first on PATH. A bump lists the new
+# release here first and moves BUN_VERSION to it last, as older checkouts check BUN_VERSION only (README "Bun bump").
+ARG BUN_MORE_VERSIONS="1.4.5:94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb 1.5.0:a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e"
 ARG NODE_VERSION=22.23.3
 ARG NODE_SHA256=1084aa36196bba4c3a5e69a1ee388a6e4ff729dad09445fbcd434b28fe3c24af
 ARG HERDR_VERSION=0.9.3
@@ -29,7 +33,6 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq unzip xz-utils tar ffmpeg python3 tini \
       openssh-client openssh-server iproute2 binutils tmux procps \
- && mkdir -p /run/sshd \
  && rm -rf /var/lib/apt/lists/*
 
 # Install fixed Bun and Node releases system-wide so the unprivileged runner can use them.
@@ -40,6 +43,17 @@ RUN curl -fsSL -o /tmp/bun.zip \
  && install -m 0755 /tmp/bun-linux-x64/bun /usr/local/bin/bun \
  && ln -s /usr/local/bin/bun /usr/local/bin/bunx \
  && rm -rf /tmp/bun.zip /tmp/bun-linux-x64
+
+RUN for pin in ${BUN_MORE_VERSIONS}; do \
+      version="${pin%%:*}"; sha="${pin#*:}"; \
+      curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-linux-x64.zip" \
+      && echo "${sha}  /tmp/bun.zip" | sha256sum -c - \
+      && unzip -q /tmp/bun.zip -d /tmp \
+      && install -D -m 0755 /tmp/bun-linux-x64/bun "/opt/bun/${version}/bun" \
+      && ln -s bun "/opt/bun/${version}/bunx" \
+      && [ "$("/opt/bun/${version}/bun" --version)" = "${version}" ] \
+      && rm -rf /tmp/bun.zip /tmp/bun-linux-x64 || exit 1; \
+    done
 
 RUN curl -fsSL -o /tmp/node.tar.gz \
       "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
@@ -57,18 +71,12 @@ RUN curl -fsSL -o /tmp/herdr \
  && install -m 0755 /tmp/herdr /usr/local/bin/herdr \
  && rm /tmp/herdr
 
-# Pre-baked checksum-pinned herdr-core archives for ci.yml's herdr-core-live job so self-hosted runs
-# skip actions/cache network restores (ci.yml still verifies sha256sum on every run).
+# ci.yml checks this archive again on every run. An older checkout can download its own pin.
+ARG HC_VERSION=0.1.23
+ARG HC_SHA256=c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d
 RUN mkdir -p /opt/hc-archives \
- && for entry in \
-      "0.1.17:82ec44043f6894bfdb716b979b87cda43fd7fa46b0104e7b7bd93e64d1a9b877" \
-      "0.1.18:5b2f97cb4b2a9d7a6b2cc5942628203ed9fbb7cc0c2b4b09ad8a6f5648e246b7" \
-      "0.1.23:c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"; do \
-      v="${entry%%:*}"; sha="${entry#*:}"; \
-      curl -fsSL --retry 3 "https://releases.herdr.dev/core/${v}/herdr-core-linux-x86_64.tar.gz" -o "/opt/hc-archives/${v}.tar.gz" \
-      && echo "${sha}  /opt/hc-archives/${v}.tar.gz" | sha256sum -c - \
-      || exit 1; \
-    done \
+ && curl -fsSL --retry 3 "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "/opt/hc-archives/${HC_VERSION}.tar.gz" \
+ && echo "${HC_SHA256}  /opt/hc-archives/${HC_VERSION}.tar.gz" | sha256sum -c - \
  && chmod -R a+rX /opt/hc-archives
 
 RUN useradd --create-home --uid 1001 --shell /bin/bash runner \
@@ -100,7 +108,7 @@ RUN for version in ${PLAYWRIGHT_VERSIONS}; do \
  && chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}" \
  && rm -rf /root/.bun /root/.cache /var/lib/apt/lists/*
 
-# Rust for the Rust PTY host job and for the static (musl) Linux PTY host a remote bundle carries (scripts/pty-sidecar.ts
+# Rust for the Rust PTY host job and for the static (musl) Linux PTY host a release carries (scripts/pty-sidecar.ts
 # build linux-x64, so its target is installed here), after every other tool so a change here reuses the layers before
 # it. The toolchain is root's and read-only to jobs; cargo keeps a job's registry downloads in the runner's own
 # ~/.cargo (CARGO_HOME is left unset), which ends with the container. gcc links.
@@ -119,15 +127,6 @@ RUN apt-get update \
  && chmod -R a+rX /opt/rustup /opt/cargo \
  && rustc --version && cargo --version && cargo fmt --version && cargo clippy --version \
  && rustup target list --installed | grep -qx x86_64-unknown-linux-musl
-
-# Pre-baked checksum-pinned static ffmpeg archive for scripts/ci-ffmpeg.sh so self-hosted
-# browser-other shards skip 40 MB GitHub downloads (ci-ffmpeg.sh still verifies sha256sum every run).
-RUN mkdir -p /opt/ffmpeg-static/b6.1.1 \
- && curl -fsSL --retry 3 \
-      "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz" \
-      -o /opt/ffmpeg-static/b6.1.1/ffmpeg.gz \
- && echo "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa  /opt/ffmpeg-static/b6.1.1/ffmpeg.gz" | sha256sum -c - \
- && chmod -R a+rX /opt/ffmpeg-static
 
 # Jobs check out under /w: check.ts puts herdr's socket under the workspace's .ci/, and a unix
 # socket path is limited to about 100 bytes (the default _work under actions-runner is too long).

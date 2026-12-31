@@ -70,6 +70,16 @@ export interface PiAskBridgeState {
   sessionFile: string | null;
   /** Absent on older bridges, null when Pi cannot name a live entry. */
   selection?: PiBranchSelection | null;
+  /**
+   * True only when Pi read its live branch (`getBranch()`) and it holds nothing but the model and thinking-level entries Pi records as a session starts: a session where nothing was said yet.
+   * Absent on older bridges, and absent or false whenever the branch cannot be read or holds anything.
+   */
+  fresh?: boolean;
+  /**
+   * The bridge's current branch generation while `fresh` is true: preserved when the first message appends to the
+   * same branch, changed on `/tree` navigation or session restart. Absent on older bridges or when not `fresh`.
+   */
+  freshGeneration?: string;
   flows: PiAskFlow[];
   /**
    * The ask_user calls pi-ask still waits on, read from pi's live branch (`getBranch()`): a /tree
@@ -142,12 +152,20 @@ export interface PiBridgeModelState {
   thinkingLevel: string | null;
 }
 
-/** The pid is the process the caller resolved: another pi answering on the socket refuses. */
-export type PiBridgeModelChange = { pid: number; model: string } | { pid: number; effort: string };
+/**
+ * The pid is the process the caller resolved: another pi answering on the socket refuses.
+ *
+ * `sessionFile`: the session the change was picked for (PiAskBridgeState), compared right before it is applied; in any
+ * other session it is refused as `wrong_session`. Without it the change goes to whichever session pi has by then, as
+ * before the field: an older Ovis sends none, a newer one sends none for a session pi keeps in no file, and an older
+ * extension ignores it.
+ */
+export type PiBridgeModelChange = { pid: number; sessionFile?: string } & ({ model: string } | { effort: string });
 
 export type PiBridgeModelError =
   | "invalid_request"
   | "wrong_process"
+  | "wrong_session"
   | "not_offered"
   | "unknown_model"
   | "no_login"

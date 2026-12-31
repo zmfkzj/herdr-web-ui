@@ -1010,7 +1010,7 @@ describe("page files read through the descriptor that was validated", () => {
       try {
         const full = await fetch(url);
         expect(full.status).toBe(200);
-        // Bun sends a body of more than one chunk as chunked, whatever length it was given; HEAD and a one-chunk range keep it
+        // Bun sends an async ReadableStream body as chunked (in 1.4 only multi-chunk, in 1.5 any async pull); HEAD keeps Content-Length
         expect(full.headers.get("accept-ranges")).toBe("bytes");
         expect(full.headers.get("content-type")).toBe("video/mp4");
         expect(full.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
@@ -1025,7 +1025,9 @@ describe("page files read through the descriptor that was validated", () => {
           const part = await fetch(url, { headers: { range } });
           expect(part.status).toBe(206);
           expect(part.headers.get("content-range")).toBe(`bytes ${start}-${end}/${BIG}`);
-          if (end - start < 256 * 1024) expect(part.headers.get("content-length")).toBe(String(end - start + 1));
+          const contentLength = part.headers.get("content-length");
+          if (contentLength !== null) expect(contentLength).toBe(String(end - start + 1));
+          else expect(part.headers.get("transfer-encoding")).toBe("chunked");
           expect(Buffer.from(await part.arrayBuffer()).equals(bytes.subarray(start, end + 1))).toBe(true);
           await closing(opened.at(-1)!);
         }
@@ -1557,6 +1559,29 @@ describe("Claude scratch fallback served from what it opened in its folder (#225
         expect(part.headers.get("content-range")).toBe(`bytes ${first}-${last}/${size}`);
         expect(part.headers.get("content-length")).toBe(String(last - first + 1));
         expect(Buffer.from(await part.arrayBuffer()).equals(bytes.subarray(first, last + 1))).toBe(true);
+      } finally { await server.stop(true); }
+    })();
+    await bodiesCollected();
+  });
+
+  it("tells how long a file is, but to whoever can lose the right to it of no more than 4 MiB: that has to stop then", async () => {
+    // only Linux names an open file by its descriptor (`/proc/self/fd`); elsewhere it is streamed without one
+    if (process.platform !== "linux") return;
+    const most = 4 * 1024 * 1024, input = join(fixture("big.bin", "", "OUTSIDE-SECRET").scratch, "big.bin");
+    truncateSync(input, most + 1);
+    pageFileHooks.fastDiskMs = 60_000;
+    await (async () => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => fileView.serveVerifiedRoute({
+        mode: "file", input, cwd: null, paneUnread: false, scratchFolder: async () => null, download: true, render: false, media: null,
+        request, watch: { since: 0, done: () => {} }, stream: false, scope: {}, until: request.headers.has("x-device") ? () => () => {} : undefined,
+      }) });
+      const lengthOf = async (headers: Record<string, string>) => {
+        const answer = await fetch(server.url, { headers });
+        await answer.arrayBuffer();
+        return answer.headers.get("content-length");
+      };
+      try {
+        expect([await lengthOf({}), await lengthOf({ "x-device": "1" }), await lengthOf({ "x-device": "1", range: `bytes=1-${most}` })]).toEqual([String(most + 1), null, String(most)]);
       } finally { await server.stop(true); }
     })();
     await bodiesCollected();

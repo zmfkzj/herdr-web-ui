@@ -3,9 +3,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, w
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRevision, buildVersion } from "../apps/host/services/updates/app-revision.ts";
+import { buildVersion } from "../apps/host/services/updates/app-revision.ts";
 import { taggedVersion } from "../packages/protocol/update.ts";
-import { parseWorkflow, root, runScript, scriptProblems, stepList, type Job, type Step, type Workflow } from "./shell-workflow-rules.ts";
+import { BEFORE_MARK } from "./before-shell.ts";
+import { parseWorkflow, root, runScript, scriptProblems, type Job, type Step, type Workflow } from "./shell-workflow-rules.ts";
 import { evaluateValue, truthy } from "./workflow-expression.ts";
 
 const loadBeta = (): Workflow => parseWorkflow(join(root, ".github/workflows/beta.yml"));
@@ -43,24 +44,19 @@ test("the scheduled beta runs only while the repository variable BETA_NIGHTLY is
   ]).toEqual([false, false, true, false, true, true]);
 });
 
-test("native build jobs resolve the layout of the revision being built", async () => {
+test("the picker resolves the mobile layout of the revision being built", async () => {
   const beta = loadBeta().jobs;
-  const stable = parseWorkflow(join(root, ".github/workflows/desktop.yml")).jobs;
   const mobile = findStep(beta["pick"]!, (step) => step.id === "mobile").run!;
-  const desktops = [beta["desktop"]!, stable["build"]!, stable["feed"]!]
-    .map((job) => findStep(job, (step) => step.id === "desktop").run!);
   await withDir(async (dir) => {
     git(dir, "init", "-q");
     git(dir, "commit", "-q", "--allow-empty", "-m", "no native apps");
     const empty = git(dir, "rev-parse", "HEAD");
-    for (const path of ["app/android/app", "app/electron/scripts"]) mkdirSync(join(dir, path), { recursive: true });
+    mkdirSync(join(dir, "app/android/app"), { recursive: true });
     writeFileSync(join(dir, "app/android/app/build.gradle"), "OVIS_NIGHTLY_VERSION_CODE\n");
-    writeFileSync(join(dir, "app/electron/scripts/build.ts"), "");
     git(dir, "add", "app");
     git(dir, "commit", "-qm", "legacy layout");
     const legacy = git(dir, "rev-parse", "HEAD");
     mkdirSync(join(dir, "apps"));
-    git(dir, "mv", "app/electron", "apps/desktop");
     git(dir, "mv", "app", "apps/mobile");
     git(dir, "commit", "-qm", "moved layout");
     const moved = git(dir, "rev-parse", "HEAD");
@@ -79,130 +75,75 @@ test("native build jobs resolve the layout of the revision being built", async (
     };
     // The picker has main checked out, not the commit it selected.
     for (const [sha, path] of [[legacy, "app"], [moved, "apps/mobile"], [empty, null]] as const) await resolve(mobile, sha, path);
-    for (const [sha, path] of [[legacy, "app/electron"], [moved, "apps/desktop"], [empty, null]] as const) {
-      git(dir, "checkout", "-q", "--detach", sha);
-      for (const script of desktops) await resolve(script, sha, path);
-    }
   });
 });
 
-test("Beta desktop build jobs check out the beta tag, gate it, stage on a clean base package.json, verify the stamp, and only then bump package.json", () => {
-  const beta = loadBeta();
-  expect(scriptProblems(beta)).toEqual([]);
-
-  const stagingJobs = Object.entries(beta.jobs).filter(([, job]) =>
-    job.steps?.some((step) => step.run?.includes("scripts/build.ts stage")));
-  expect(stagingJobs.map(([id]) => id)).toEqual(["desktop"]);
-
-  for (const [, job] of stagingJobs) {
-    expect([job.needs ?? []].flat()).toEqual(["pick", "tag"]);
-    const checkout = findStep(job, (step) => step.uses?.startsWith("actions/checkout@") === true);
-    expect(checkout.uses).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
-    expect(checkout.with).toEqual({
-      ref: "refs/tags/${{ needs.pick.outputs.tag }}",
-      "persist-credentials": false,
-    } as unknown as Record<string, string>);
-
-    const names = stepList(job);
-    const checkoutAt = names.indexOf("actions/checkout");
-    const tagGateAt = names.indexOf("Require the beta tag's commit");
-    const installClientAt = names.indexOf("Install the client's packages");
-    const installAppAt = names.indexOf("Install the app's packages");
-    const stageAt = names.indexOf("Stage hc, Bun and the server");
-    const stampGateAt = names.indexOf("Require the staged beta stamp");
-    const setVersionAt = names.indexOf("Set the app's beta version");
-    const buildAt = names.findIndex((name) => name.startsWith("Build "));
-
-    expect(checkoutAt).toBe(0);
-    expect(tagGateAt).toBeGreaterThan(checkoutAt);
-    expect(tagGateAt).toBeLessThan(installClientAt);
-    expect(installClientAt).toBeLessThan(installAppAt);
-    expect(installAppAt).toBeLessThan(stageAt);
-    expect(stampGateAt).toBe(stageAt + 1);
-    // Editing package.json before staging would dirty the tree (dropping buildRevision())
-    // and make pty-sidecar.ts install look up a non-existent vX.Y.Z-beta.N release.
-    expect(setVersionAt).toBeGreaterThan(stampGateAt);
-    expect(setVersionAt).toBeLessThan(buildAt);
-
-    expect(findStep(job, (step) => step.name === "Require the beta tag's commit").env).toEqual({
-      BETA_TAG: "${{ needs.pick.outputs.tag }}",
-      BETA_VERSION: "${{ needs.pick.outputs.version }}",
-      BETA_SHA: "${{ needs.pick.outputs.sha }}",
-    });
-    expect(findStep(job, (step) => step.name === "Require the staged beta stamp")["working-directory"]).toBe("${{ steps.desktop.outputs.root }}");
-    expect(findStep(job, (step) => step.name === "Require the staged beta stamp").env).toEqual({
-      VERSION: "${{ needs.pick.outputs.version }}",
-      SHA: "${{ needs.pick.outputs.sha }}",
-    });
-  }
+test("a beta is named after the next patch, or after the release that .github/next-release names while that is not out", async () => {
+  const pick = findStep(loadBeta().jobs["pick"]!, (step) => step.name === "Pick the beta version").run!;
+  const named = (next: string | null, tags: readonly string[]): Promise<string | undefined> => {
+    let name: string | undefined;
+    return withDir(async (dir) => {
+      const origin = join(dir, "origin"), bin = join(dir, "bin"), output = join(dir, "output");
+      for (const folder of [join(origin, ".github"), bin]) mkdirSync(folder, { recursive: true });
+      git(origin, "init", "-q", "-b", "main");
+      git(origin, "commit", "-q", "--allow-empty", "-m", "earlier");
+      for (const tag of tags) git(origin, "tag", tag);
+      writeFileSync(join(origin, "package.json"), `${JSON.stringify({ version: "0.5.19" })}\n`);
+      if (next !== null) writeFileSync(join(origin, ".github", "next-release"), `${next}\n`);
+      git(origin, "add", "-A");
+      git(origin, "commit", "-q", "-m", "main");
+      const sha = git(origin, "rev-parse", "HEAD"), checkout = join(dir, "checkout");
+      git(dir, "clone", "-q", origin, checkout);
+      writeFileSync(join(bin, "gh"), `#!/bin/sh\necho ${sha}\n`, { mode: 0o755 });
+      writeFileSync(output, "");
+      const run = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", pick], { cwd: checkout, env: { ...process.env, PATH: `${bin}:${process.env["PATH"]}`, GITHUB_OUTPUT: output, GH_REPO: "o/r", BY_HAND: "true" } });
+      expect([run.exitCode, run.stderr.toString()]).toEqual([0, ""]);
+      name = /^tag=(.*)$/m.exec(readFileSync(output, "utf8"))?.[1];
+    }).then(() => name);
+  };
+  const out = ["v0.5.19"];
+  expect(await named(null, out)).toBe("beta/v0.5.20-beta.1");
+  expect(await named("0.6.0", out)).toBe("beta/v0.6.0-beta.1");
+  expect(await named("0.6.0", [...out, "beta/v0.6.0-beta.1", "beta/v0.6.0-beta.10"])).toBe("beta/v0.6.0-beta.11");
+  // it is out, older than the last release, or no version
+  expect(await named("0.6.0", [...out, "v0.6.0"])).toBe("beta/v0.5.20-beta.1");
+  expect(await named("0.5.3", out)).toBe("beta/v0.5.20-beta.1");
+  expect(await named("0.6", out)).toBe("beta/v0.5.20-beta.1");
+  expect(await named("0.06.0", out)).toBe("beta/v0.5.20-beta.1");
+  // the updater takes the newest beta: one that went below the last would reach nobody
+  for (const taken of [null, "0.5.30"]) expect(await named(taken, [...out, "beta/v0.6.0-beta.1"])).toBe("beta/v0.6.0-beta.2");
+  expect(await named(null, [...out, "beta/v0.6.0-beta.1", "v0.6.0"])).toBe("beta/v0.5.20-beta.1");
 });
 
-test("the beta tag gate passes a matching beta tag on pick's commit at HEAD and refuses mismatches", async () => {
-  const script = findStep(loadBeta().jobs["desktop"]!, (step) => step.name === "Require the beta tag's commit").run!;
+test("the Nightly carries the shell of 0.5.19, checked as for a release, and is not built without it", async () => {
+  const jobs = loadBeta().jobs, android = jobs["android"]!;
+  const { needs: _needs, if: _if, ...released } = parseWorkflow(join(root, ".github/workflows/release.yml")).jobs["before-shell"]!;
+  const { needs, if: when, ...before } = jobs["before-shell"]!;
+  expect(before).toEqual(released);
+  expect([needs, when]).toEqual(["pick", android.if]);
+  expect(android.needs).toEqual(["pick", "before-shell"] as unknown as string);
+  const at = (name: string): number => android.steps!.findIndex((step) => step.name === name);
+  const fetched = android.steps!.findIndex((step) => step.with?.["name"] === "before-shell"), built = at("Build the pages and the shell the app carries");
+  const required = at("Require the shell of the release for PCs that still run it");
+  expect(fetched).toBeGreaterThan(-1);
+  expect(built).toBeGreaterThan(fetched);
+  expect(required).toBeGreaterThan(built);
+  expect(at("Build the nightly APK")).toBeGreaterThan(required);
+  expect(android.steps![built]!.env).toEqual({ OVIS_BEFORE_SHELL: "${{ runner.temp }}/before-shell/dist-shell.tar.gz" });
   await withDir(async (dir) => {
-    git(dir, "init", "-q");
-    git(dir, "commit", "-q", "--allow-empty", "-m", "first");
-    const first = git(dir, "rev-parse", "HEAD");
-    git(dir, "commit", "-q", "--allow-empty", "-m", "second");
-    const head = git(dir, "rev-parse", "HEAD");
-    git(dir, "tag", "beta/v0.5.16-beta.1", head);
-    git(dir, "tag", "beta/v0.5.16-beta.0", first);
-
-    const ok = await runScript(script, dir, { BETA_TAG: "beta/v0.5.16-beta.1", BETA_VERSION: "0.5.16-beta.1", BETA_SHA: head });
-    expect(ok.code).toBe(0);
-
-    for (const [tag, version, sha, message] of [
-      ["v0.5.16", "0.5.16", head, "is not a beta tag"],
-      ["beta/v0.5.16-beta.1;true", "0.5.16-beta.1;true", head, "is not a beta tag"],
-      ["beta/v0.5.16-beta.1", "0.5.16-beta.2", head, "does not match beta version"],
-      ["beta/v0.5.16-beta.9", "0.5.16-beta.9", head, "is not a tag in this checkout"],
-      ["beta/v0.5.16-beta.0", "0.5.16-beta.0", head, "points at"],
-      ["beta/v0.5.16-beta.1", "0.5.16-beta.1", first, "points at"],
-    ] as const) {
-      const result = await runScript(script, dir, { BETA_TAG: tag, BETA_VERSION: version, BETA_SHA: sha });
-      expect([tag, version, result.code === 0, result.output.includes(message)]).toEqual([tag, version, false, true]);
-    }
-
-    git(dir, "checkout", "-q", first);
-    const elsewhere = await runScript(script, dir, { BETA_TAG: "beta/v0.5.16-beta.1", BETA_VERSION: "0.5.16-beta.1", BETA_SHA: head });
-    expect(elsewhere.code).not.toBe(0);
-    expect(elsewhere.output).toContain("The checkout is not");
+    const shell = join(dir, "bundled-shell/shell"), check = async (): Promise<boolean> => (await runScript(android.steps![required]!.run!, dir, {})).code === 0;
+    mkdirSync(shell, { recursive: true });
+    writeFileSync(join(shell, "index.html"), "<head></head>");
+    expect(await check()).toBe(false);
+    writeFileSync(join(shell, "before.html"), "0.5.19");
+    expect(await check()).toBe(false);
+    writeFileSync(join(shell, "index.html"), BEFORE_MARK);
+    expect(await check()).toBe(true);
   });
 });
 
-test("the staged beta stamp gate accepts only a clean build.json with the beta version and commit SHA", async () => {
-  const script = findStep(loadBeta().jobs["desktop"]!, (step) => step.name === "Require the staged beta stamp").run!;
-  const sha = "a".repeat(40);
-  const otherSha = "b".repeat(40);
-  const version = "0.5.16-beta.1";
-
-  await withDir(async (dir) => {
-    const missing = await runScript(script, dir, { VERSION: version, SHA: sha });
-    expect(missing.code).not.toBe(0);
-    expect(missing.output).toContain("left no");
-
-    const buildPath = join(dir, "stage/server/dist/build.json");
-    mkdirSync(join(dir, "stage/server/dist"), { recursive: true });
-
-    writeFileSync(buildPath, `${JSON.stringify({ revision: sha, dirty: false, version })}\n`);
-    expect((await runScript(script, dir, { VERSION: version, SHA: sha })).code).toBe(0);
-    expect((await runScript(script, dir, { VERSION: "0.5.16", SHA: sha })).code).not.toBe(0);
-    expect((await runScript(script, dir, { VERSION: version, SHA: "not-a-sha" })).code).not.toBe(0);
-
-    for (const [label, body] of [
-      ["prior stable release", JSON.stringify({ revision: sha, dirty: false, version: "0.5.15" })],
-      ["dirty checkout", JSON.stringify({ revision: sha, dirty: true, version })],
-      ["string dirty flag", JSON.stringify({ revision: sha, dirty: "false", version })],
-      ["missing dirty flag", JSON.stringify({ revision: sha, version })],
-      ["wrong revision", JSON.stringify({ revision: otherSha, dirty: false, version })],
-      ["non-object JSON", "[]"],
-      ["invalid JSON", "not json"],
-    ] as const) {
-      writeFileSync(buildPath, `${body}\n`);
-      const result = await runScript(script, dir, { VERSION: version, SHA: sha });
-      expect([label, result.code === 0]).toEqual([label, false]);
-    }
-  });
+test("every script of the workflow is one the rules can read", () => {
+  expect(scriptProblems(loadBeta())).toEqual([]);
 });
 
 test("checking out the beta tag stamps the beta version cleanly for vite and apps/host/app-revision while keeping package.json at the base release", async () => {
@@ -247,14 +188,6 @@ test("checking out the beta tag stamps the beta version cleanly for vite and app
     mkdirSync(join(byTag, "dist"));
     writeFileSync(join(byTag, "dist", "build.json"), `${JSON.stringify({ revision, dirty, version: stamped })}\n`);
     expect(buildVersion(byTag)).toBe("0.5.16-beta.1");
-    expect(buildRevision(byTag, { OVIS_DESKTOP_APP: "1" })).toBe(sha);
-
-    // Editing package.json before staging would mark the tree dirty and drop buildRevision() in the desktop app.
-    writeFileSync(join(byTag, "package.json"), `${JSON.stringify({ version: "0.5.16-beta.1" })}\n`);
-    const dirtyAfterEdit = git(byTag, "status", "--porcelain", "--untracked-files=normal") !== "";
-    expect(dirtyAfterEdit).toBe(true);
-    writeFileSync(join(byTag, "dist", "build.json"), `${JSON.stringify({ revision, dirty: dirtyAfterEdit, version: stamped })}\n`);
-    expect(buildRevision(byTag, { OVIS_DESKTOP_APP: "1" })).toBeUndefined();
   });
 });
 

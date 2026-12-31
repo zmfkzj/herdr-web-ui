@@ -1,221 +1,48 @@
 /** A pane's Codex processes, and the rollouts they hold open or their own app server runs. */
 import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import nodePath, { join } from "node:path";
+import { argvOf, statWords } from "../../platform/linux-process.ts";
 import { processStartIdentity } from "../../platform/process-start.ts";
 import type { AgentInfo } from "../../../../packages/protocol/runtime-api.ts";
 import { agentGet, HerdrError, paneGet, paneProcessInfo, type ProcessInfo } from "../../herdr/client.ts";
 import { kiroCodexProcess, kiroNested, kiroWrapper } from "./kiro-terminal.ts";
 import { servedConversations } from "../../approvals/codex.ts";
 import { launchFolder } from "../../approvals/codex-server-wire.ts";
-import { codexAppServerSocket, type CodexConversationMode, isCodexExecutable, isCodexInterpreter, optionValue } from "./codex-executable.ts";
+import { codexAppServerSocket, type CodexConversationMode, isCodexExecutable, isCodexInterpreter, optionValue } from "../../herdr-core/codex-executable.ts";
+import { linuxShellCodex, localCodexCommand, type LinuxProcReader } from "../../herdr-core/codex-startup.ts";
 import { tmuxCodexProcess, tmuxWrapper } from "./tmux-terminal.ts";
 import { codexUnixPeer } from "./codex-unix-peer.ts";
 import { codexLoopbackPeer, loopbackAddress } from "./codex-loopback-peer.ts";
 import { descriptorTargets, sameDescriptors, socketInodes } from "../../platform/unix-peer.ts";
 import { recentProcessTable } from "../common/agent-processes.ts";
-import { descendantProcesses, type ProcessRow } from "../../platform/windows-processes.ts";
+import { descendantProcesses, windowsProcessStarted, type ProcessRow } from "../../platform/windows-processes.ts";
 import { heldThreadIds, WRITER_LOCK } from "./codex-held-threads.ts";
+import { windowsCodexCommand } from "./codex-resume-argv.ts";
 import { ROLLOUT_NAME, codexRolloutPath } from "./codex-rollout-paths.ts";
 
-export interface LinuxProcReader {
-  readFile(path: string): string;
-  readdir(path: string): string[];
+type CodexProcess = { pid: number; argv?: string[]; argvState?: CodexConversationMode; started?: number };
+
+export function codexProcessKey(list: readonly CodexProcess[]): string {
+  return [...list].sort((a, b) => a.pid - b.pid).map(({ pid, started }) => started === undefined ? pid : `${pid}:${started}`).join(",");
 }
 
-const defaultLinuxProc: LinuxProcReader = {
-  readFile: (path) => readFileSync(path, "utf8"),
-  readdir: (path) => readdirSync(path),
-};
-
-interface LinuxProcessStat {
-  readonly name: string;
-  readonly state: string;
-  readonly parent: number;
-  readonly group: number;
-  readonly session: number;
-  readonly tty: number;
-  readonly front: number;
-  readonly birth: number;
-}
-
-const LINUX_JOB_SCAN_LIMIT = 64;
-
-/** Parse /proc/<pid>/stat safely even when comm contains spaces or parentheses. */
-function readLinuxStat(pid: number, proc: LinuxProcReader): LinuxProcessStat | null {
-  let text: string;
-  try { text = proc.readFile(`/proc/${pid}/stat`); } catch { return null; }
-  const open = text.indexOf("(");
-  const close = text.lastIndexOf(") ");
-  if (open < 0 || close <= open) return null;
-  const fields = text.slice(close + 2).trimEnd().split(" ");
-  if (fields.length <= 19) return null;
-  const state = fields[0] ?? "";
-  const parent = Number(fields[1]);
-  const group = Number(fields[2]);
-  const session = Number(fields[3]);
-  const tty = Number(fields[4]);
-  const front = Number(fields[5]);
-  const birth = Number(fields[19]);
-  if (state.length !== 1 || ![parent, group, session, tty, front, birth].every(Number.isSafeInteger)) return null;
-  return { name: text.slice(open + 1, close), state, parent, group, session, tty, front, birth };
-}
-
-function readLinuxCmdline(pid: number, proc: LinuxProcReader): string[] | null {
-  let raw: string;
-  try { raw = proc.readFile(`/proc/${pid}/cmdline`); } catch { return null; }
-  if (raw === "") return null;
-  const argv = raw.split("\0");
-  if (argv.at(-1) === "") argv.pop();
-  return argv.length > 0 && argv[0] !== "" ? argv : null;
-}
-
-function readLinuxChildren(pid: number, proc: LinuxProcReader): number[] | null {
-  const readOnce = (): number[] => {
-    const tasks = proc.readdir(`/proc/${pid}/task`);
-    const children: number[] = [];
-    for (const task of tasks) {
-      const text = proc.readFile(`/proc/${pid}/task/${task}/children`).trim();
-      if (!text) continue;
-      for (const word of text.split(/\s+/)) {
-        const child = Number(word);
-        if (Number.isSafeInteger(child) && child > 1) children.push(child);
-      }
-    }
-    return children;
-  };
-  try { return readOnce(); }
-  catch {
-    try { return readOnce(); } catch { return null; }
-  }
-}
-
-function sameLinuxProcess(before: LinuxProcessStat, after: LinuxProcessStat | null): boolean {
-  return after !== null
-    && after.state !== "Z"
-    && after.parent === before.parent
-    && after.group === before.group
-    && after.front === before.front
-    && after.session === before.session
-    && after.tty === before.tty
-    && after.birth === before.birth
-    && after.name === before.name;
-}
-
-function sameLinuxShell(owner: LinuxProcessStat, after: LinuxProcessStat | null): boolean {
-  return after !== null
-    && after.state !== "Z"
-    && after.birth === owner.birth
-    && after.front === owner.front
-    && after.tty === owner.tty
-    && after.session === owner.session;
-}
-
-interface LinuxCodexCandidate {
-  readonly pid: number;
-  readonly argv: string[];
-  readonly stat: LinuxProcessStat;
-}
-
-function isCodexForegroundCandidate(argv: readonly string[]): boolean {
-  return isCodexExecutable(argv) && codexAppServerSocket(argv) === null;
-}
-
-/**
- * Accept either a single Codex process in the foreground group, or the recognized npm-launcher +
- * native-child pair (`isCodexInterpreter` parent with its single native Codex child). Any other
- * combination of multiple Codex processes in the same foreground group is ambiguous and rejected.
- */
-function resolveUniqueLinuxCodex(candidates: readonly LinuxCodexCandidate[]): {
-  readonly primary: LinuxCodexCandidate;
-  readonly verify: readonly LinuxCodexCandidate[];
-} | null {
-  if (candidates.length === 1) return { primary: candidates[0]!, verify: candidates };
-  if (candidates.length !== 2) return null;
-  const [first, second] = candidates;
-  const firstIsInterpreter = isCodexInterpreter(first!.argv[0] ?? "");
-  const secondIsInterpreter = isCodexInterpreter(second!.argv[0] ?? "");
-  if (firstIsInterpreter === secondIsInterpreter) return null;
-  const launcher = firstIsInterpreter ? first! : second!;
-  const native = firstIsInterpreter ? second! : first!;
-  return native.stat.parent === launcher.pid ? { primary: launcher, verify: [launcher, native] } : null;
-}
-
-/**
- * On Linux, herdr-core can report `shell_pid` with an empty `foreground_processes` list when
- * Codex disables dumpability (`PR_SET_DUMPABLE=0`). Recover either a directly launched Codex
- * (`shell_pid` leads its own foreground process group) or a unique Codex in the shell's active
- * terminal foreground process group (`tpgid`), verifying session, TTY, process group, parent,
- * start time, foreground uniqueness, and stability across reads. Fail closed on ambiguity or
- * unreadable procfs.
- */
-export function linuxShellCodex(
-  shellPid: number,
-  proc: LinuxProcReader = defaultLinuxProc,
-): { pid: number; argv: string[] }[] {
-  if (!Number.isSafeInteger(shellPid) || shellPid <= 1) return [];
-  const owner = readLinuxStat(shellPid, proc);
-  if (owner === null || owner.state === "Z" || owner.tty === 0 || owner.birth <= 0 || owner.session !== shellPid) return [];
-  const tpgid = owner.front;
-  if (!Number.isSafeInteger(tpgid) || tpgid <= 1) return [];
-
-  const matchesForegroundMember = (stat: LinuxProcessStat | null): stat is LinuxProcessStat =>
-    stat !== null
-    && stat.state !== "Z"
-    && stat.group === tpgid
-    && stat.front === tpgid
-    && stat.session === shellPid
-    && stat.tty === owner.tty
-    && stat.birth >= owner.birth;
-
-  const visited = new Set<number>([shellPid]);
-  const queue: number[] = [shellPid];
-  const candidates: LinuxCodexCandidate[] = [];
-
-  if (tpgid === shellPid) {
-    if (owner.group !== shellPid) return [];
-    const argv = readLinuxCmdline(shellPid, proc);
-    if (argv === null || !isCodexForegroundCandidate(argv)) return [];
-    candidates.push({ pid: shellPid, argv, stat: owner });
-  } else {
-    const leader = readLinuxStat(tpgid, proc);
-    if (leader !== null) {
-      if (!matchesForegroundMember(leader)) return [];
-      const argv = readLinuxCmdline(tpgid, proc);
-      if (argv === null) return [];
-      visited.add(tpgid);
-      queue.push(tpgid);
-      if (isCodexForegroundCandidate(argv)) candidates.push({ pid: tpgid, argv, stat: leader });
+// The table can predate herdr's answer. A recycled parent breaks the connection to the pane even if its old child still runs.
+function currentWindowsProcesses<T extends { pid: number }>(rows: ProcessRow[], list: T[], roots: number[]): (T & { started: number })[] | null {
+  const byPid = new Map(rows.map(row => [row.pid, row]));
+  const starts = new Map<number, number>();
+  for (const entry of list) {
+    const candidate = byPid.get(entry.pid);
+    if (!candidate || windowsCodexCommand(candidate) !== "interactive") return null;
+    let pid = entry.pid;
+    while (!starts.has(pid)) {
+      const row = byPid.get(pid);
+      if (row?.started === undefined || windowsProcessStarted(pid) !== row.started) return null;
+      starts.set(pid, row.started);
+      if (roots.includes(pid)) break;
+      pid = row.parent;
     }
   }
-
-  let scanned = 0;
-
-  while (queue.length > 0) {
-    const parent = queue.shift()!;
-    const children = readLinuxChildren(parent, proc);
-    if (children === null) return [];
-    for (const childPid of children) {
-      if (visited.has(childPid)) continue;
-      visited.add(childPid);
-      if (++scanned > LINUX_JOB_SCAN_LIMIT) return [];
-      const stat = readLinuxStat(childPid, proc);
-      if (stat === null) continue;
-      if (stat.parent !== parent || !matchesForegroundMember(stat)) continue;
-      const argv = readLinuxCmdline(childPid, proc);
-      if (argv === null) return [];
-      if (isCodexForegroundCandidate(argv)) {
-        candidates.push({ pid: childPid, argv, stat });
-        if (candidates.length > 2) return [];
-      }
-      queue.push(childPid);
-    }
-  }
-
-  const resolved = resolveUniqueLinuxCodex(candidates);
-  if (resolved === null) return [];
-  if (!resolved.verify.every((entry) => sameLinuxProcess(entry.stat, readLinuxStat(entry.pid, proc)))
-    || !sameLinuxShell(owner, readLinuxStat(shellPid, proc))) return [];
-  return [{ pid: resolved.primary.pid, argv: resolved.primary.argv }];
+  return list.map(entry => ({ ...entry, started: starts.get(entry.pid)! }));
 }
 
 /**
@@ -225,12 +52,28 @@ export function linuxShellCodex(
 export async function windowsShellCodex(
   shellPid: number,
   table: () => Promise<ProcessRow[]> = recentProcessTable,
-): Promise<{ pid: number; argv: string[] }[] | null> {
+): Promise<{ pid: number; argv: string[]; started: number }[] | null> {
   const rows = await table();
   if (rows.length === 0) return null;
-  return descendantProcesses(rows, shellPid).filter(
-    (entry) => Number.isSafeInteger(entry.pid) && entry.pid > 1 && isCodexExecutable(entry.argv),
+  const candidates = descendantProcesses(rows, shellPid).filter(
+    (entry) => Number.isSafeInteger(entry.pid) && entry.pid > 1 && isCodexExecutable(entry.argv)
+      // the app servers a Codex runs beside its terminal are no Codex of the pane
+      && !(localCodexCommand(entry.argv) === "app-server" && !isCodexInterpreter(entry.argv[0] ?? "")),
   );
+  return currentWindowsProcesses(rows, candidates, [shellPid]);
+}
+
+/**
+ * The native Codex each npm launcher (`node codex.js`) among these runs as its direct child. On Windows herdr can name
+ * the launcher alone, and only the child holds the rollout, its lock and the store.
+ */
+async function windowsNativeCodex(launchers: CodexProcess[], table: () => Promise<ProcessRow[]>): Promise<CodexProcess[]> {
+  const rows = await table();
+  const parents = new Map(rows.map((row) => [row.pid, row.parent]));
+  const natives = launchers.flatMap(({ pid }) => descendantProcesses(rows, pid).filter((entry) => parents.get(entry.pid) === pid
+    && isCodexExecutable(entry.argv) && !isCodexInterpreter(entry.argv[0] ?? "")));
+  if (!natives.length) return launchers;
+  return currentWindowsProcesses(rows, [...launchers, ...natives], launchers.map(({ pid }) => pid)) ?? [];
 }
 
 export async function codexProcessesOf(
@@ -238,8 +81,8 @@ export async function codexProcessesOf(
   known?: ProcessInfo | null,
   platform = process.platform,
   table: () => Promise<ProcessRow[]> = recentProcessTable,
-  linuxProc: LinuxProcReader = defaultLinuxProc,
-): Promise<{ list: { pid: number; argv?: string[]; argvState?: CodexConversationMode }[]; key: string }> {
+  linuxProc?: LinuxProcReader,
+): Promise<{ list: CodexProcess[]; key: string }> {
   const processInfo = known !== undefined ? known ?? undefined : await paneProcessInfo(paneId);
   if (tmuxWrapper(processInfo)) {
     const attached = await tmuxCodexProcess(processInfo);
@@ -253,17 +96,17 @@ export async function codexProcessesOf(
       if (foreground.argv?.length || platform !== "linux" || processInfo?.other_machine) return foreground;
       // herdr can report only pid/name. Read this process, never infer argv from
       // its name; an exited or inaccessible process provides no binding evidence.
-      try {
-        return { ...foreground, argv: readFileSync(`/proc/${foreground.pid}/cmdline`, "utf8").split("\0") };
-      } catch { return foreground; }
+      const argv = argvOf(foreground.pid);
+      return argv === null ? foreground : { ...foreground, argv };
     })
     .filter((foreground) => isCodexExecutable(Array.isArray(foreground.argv) ? foreground.argv : []));
+  if (platform === "win32" && list.some(({ argv }) => localCodexCommand(argv) !== "interactive")) return { list: [], key: "" };
   if (list.length === 0 && platform === "linux" && !processInfo?.other_machine && rawForeground.length === 0) {
     const shell = processInfo?.shell_pid;
     if (typeof shell === "number" && Number.isSafeInteger(shell) && shell > 1) {
       const recovered = linuxShellCodex(shell, linuxProc);
       if (recovered.length > 0) {
-        return { list: recovered, key: recovered.map((process) => process.pid).sort((left, right) => left - right).join(",") };
+        return { list: recovered, key: codexProcessKey(recovered) };
       }
     }
   }
@@ -272,16 +115,20 @@ export async function codexProcessesOf(
     if (typeof shell === "number" && Number.isSafeInteger(shell) && shell > 1) {
       const descendants = await windowsShellCodex(shell, table);
       if (descendants && descendants.length > 0) {
-        return { list: descendants, key: descendants.map((process) => process.pid).sort((left, right) => left - right).join(",") };
+        return { list: descendants, key: codexProcessKey(descendants) };
       }
     }
+  }
+  if (list.length > 0 && platform === "win32" && !processInfo?.other_machine && list.every((process) => isCodexInterpreter(process.argv?.[0] ?? ""))) {
+    const processes = await windowsNativeCodex(list, table);
+    return { list: processes, key: codexProcessKey(processes) };
   }
   if (list.length === 0) {
     const nested = await kiroCodexProcess(processInfo);
     // A PID can be reused between reads: the verified births identify the whole nested chain.
     if (nested !== null) return { list: [nested], key: `kiro:${nested.identity}` };
   }
-  return { list, key: list.map((process) => process.pid).sort((left, right) => left - right).join(",") };
+  return { list, key: codexProcessKey(list) };
 }
 
 export async function codexAgentInfo(paneId: string): Promise<Pick<AgentInfo, "terminal_title" | "terminal_title_stripped" | "cwd" | "foreground_cwd"> & { agent_session?: AgentInfo["agent_session"] | undefined; nestedTerminal?: true; unlabelled?: true; processRead?: { info: ProcessInfo | undefined } }> {
@@ -310,6 +157,25 @@ export async function codexAgentInfo(paneId: string): Promise<Pick<AgentInfo, "t
 export async function openRollouts(paneId: string, home: string, known?: ProcessInfo | null) {
   const { list: codexProcesses, key: processes } = await codexProcessesOf(paneId, known);
   return { codexProcesses, processes, ...await readHeldRollouts(codexProcesses, home) };
+}
+
+/** So many files of a process are looked at, and so often anew where one of them was closed meanwhile. */
+const FILES = 512, LOOKS = 5;
+/**
+ * What each open file of a process is called. A program opens and closes files all the time, and one that is gone before its name
+ * was read says nothing of the others: so all are looked at anew. `complete`: every one was read, in one look.
+ */
+function openFiles(pid: number): { files: { link: string; target: string }[]; complete: boolean } {
+  for (let looks = 1; ; looks++) {
+    let descriptors: string[], complete = true, gone = false;
+    try { descriptors = readdirSync(`/proc/${pid}/fd`); } catch { return { files: [], complete: false }; }
+    if (descriptors.length > FILES) complete = false;
+    const files = descriptors.slice(0, FILES).flatMap((descriptor) => {
+      const link = `/proc/${pid}/fd/${descriptor}`;
+      try { return [{ link, target: readlinkSync(link) }]; } catch (error) { complete = false; gone ||= (error as NodeJS.ErrnoException).code === "ENOENT"; return []; }
+    });
+    if (!gone || looks === LOOKS) return { files, complete };
+  }
 }
 
 export async function readHeldRollouts(codexProcesses: readonly { readonly pid: number }[] | "all-codex", home: string) {
@@ -361,13 +227,10 @@ export async function readHeldRollouts(codexProcesses: readonly { readonly pid: 
   if (codexProcesses === "all-codex") return { open, held, complete };
   for (const process of codexProcesses) {
     if (globalThis.process.platform === "darwin") continue;
-    let descriptors: string[];
-    try { descriptors = readdirSync(`/proc/${process.pid}/fd`); } catch { complete = false; continue; }
-    if (descriptors.length > 512) complete = false;
-    for (const descriptor of descriptors.slice(0, 512)) {
+    const all = openFiles(process.pid);
+    complete &&= all.complete;
+    for (const { link, target } of all.files) {
       try {
-        const link = `/proc/${process.pid}/fd/${descriptor}`;
-        const target = readlinkSync(link);
         if (!target.endsWith(".jsonl")) continue;
         const path = codexRolloutPath(target, home);
         if (!path) continue;
@@ -390,10 +253,8 @@ export async function readHeldRollouts(codexProcesses: readonly { readonly pid: 
 
 type RolloutDescriptorProof = { readonly path: string; readonly identity: string; readonly server?: string };
 
-function linuxParent(pid: number): number {
-  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-  return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-}
+/** Throws when the process cannot be read: a TUI that is gone has no server to look for. */
+const linuxParent = (pid: number): number => Number(statWords(readFileSync(`/proc/${pid}/stat`, "utf8"))?.[1]);
 
 /** Herdr can report both the npm launcher and its native child. Only the child owns the connection. */
 function remoteClient(processes: readonly { pid: number; argv?: string[] }[], endpoint: string): number | null {
@@ -430,9 +291,7 @@ export async function ownServerRollout(codexProcesses: readonly { pid: number; a
         catch { continue; }
         for (const pid of children) {
           if (pid === tui.pid || !Number.isInteger(pid) || pid <= 0) continue;
-          let argv: string[];
-          try { argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-          if (codexAppServerSocket(argv) === remote) servers.set(pid, remote);
+          if (codexAppServerSocket(argvOf(pid) ?? []) === remote) servers.set(pid, remote);
         }
       }
     } catch { return null; }
@@ -444,9 +303,7 @@ export async function ownServerRollout(codexProcesses: readonly { pid: number; a
     if (!endpoint || (!endpoint.startsWith("unix:///") && !loopbackAddress(endpoint))) return null;
     try {
       const pid = (await heldThreadIds(home))?.get(external.thread.toLowerCase())?.pid;
-      if (!pid) return null;
-      const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
-      if (codexAppServerSocket(argv) !== endpoint) return null;
+      if (!pid || codexAppServerSocket(argvOf(pid) ?? []) !== endpoint) return null;
       servers.set(pid, endpoint);
     } catch { return null; }
   }

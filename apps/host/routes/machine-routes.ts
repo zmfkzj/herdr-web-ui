@@ -1,19 +1,18 @@
-import { machineVisibility } from "../services/machines/machine-events.ts";
 import { machineReadError, machineRoster } from "../services/machines/machine-profile.ts";
-import { connectionData } from "../core/index.ts";
-import { bearerMatches, isSecureRequest, unauthorizedJson } from "../services/access/auth.ts";
+import { connectionData, markSdkConnection } from "../core/index.ts";
+import { bearerMatches, deviceAuthorizationValue, isSecureRequest, unauthorizedJson } from "../services/access/auth.ts";
 import { newStreamKey, streamCookie, streamKeys } from "../services/access/devices.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
-import { handleMachineRequest, windowPcOnly } from "./machine-api.ts";
+import { handleMachineRequest } from "./machine-api.ts";
+import { personCaller } from "./browser-routes.ts";
 import type { MachineRelay } from "../services/machines/machine-relay.ts";
 import { badRequest, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { sameOrigin } from "../services/access/machine-security.ts";
-import { FAP_SOCKET_PATH, handleFapSocket } from "./fap-routes.ts";
+import { auditConnection } from "../services/access/audit-log.ts";
+import { fromSdkCaller } from "../../../packages/protocol/delegation.ts";
 import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.ts";
 import { paneContext } from "../agents/common/pane-context.ts";
 import { handleMachineFileRequest } from "../services/files/machine-files.ts";
-import { bridgeIdentity } from "../services/machines/bridge.ts";
-import { discoverHerdrSessions } from "../herdr-host/herdr-discovery.ts";
 import type { MachineRoster } from "../../../packages/protocol/machines.ts";
 import { pcLinks } from "../../../packages/protocol/pc-links.ts";
 import { listedDevices } from "../services/access/listed-devices.ts";
@@ -23,12 +22,14 @@ import { visitSurface } from "../services/telemetry-records.ts";
 import type { TelemetryIngress } from "../../../packages/protocol/telemetry.ts";
 import { desktopBinding } from "../services/pi-visual/guacamole.ts";
 import { RelayedGuiViews } from "../services/pi-visual/grants.ts";
+import { localDesktopEnabled } from "../services/pi-visual/relay.ts";
+import { PI_VISUAL_PROTOCOL, type PiVisualBridge } from "../../../packages/protocol/pi-visual.ts";
 
-const OTHER_MACHINE_FILES = /^\/api\/(?:fs\/|pane\/(?:files|docs|image)$|workspace\/(?:diff\/|git\/|directories$|pr(?:$|\/)))/;
+const OTHER_MACHINE_FILES = /^\/api\/(?:fs\/|pane\/(?:files|docs|image)$|workspace\/(?:diff\/|git-resolve$|clone$|directories$|prs?$|pr\/))/;
 
-/** the peer address of a request that came straight to this server (not through the relay or the bridge channel) */
+/** Only a direct socket can establish a private Tailscale transport, never a relay's peer. */
 export const directPeer = (route: RouteRequest): string | null =>
-  route.relayPeer === undefined && route.ctx.peer.kind !== "channel" ? route.ctx.requestIP(route.request)?.address ?? null : null;
+  route.ctx.peer.kind === "socket" ? route.ctx.requestIP(route.request)?.address ?? null : null;
 
 // the panes' files are on another machine: this disk's would be shown, listed, diffed or written as theirs,
 // so what is read there is read there (herdr-core/machine-files.ts), and the rest is refused
@@ -47,27 +48,22 @@ async function otherMachineFileResponse(
   return jsonResponse({ error: { code: "unsupported", message: "Diffs, git, edits and searches of another machine of herdr-core are not reachable from Ovis yet" } }, 501);
 }
 
-/** Another PC's files, this PC as another server's bridge, its PCs and their links, and the sockets: the terminal's and the agent link's. */
+/** Another PC's files, this PC's PCs and their links, and terminal sockets. */
 export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer> {
-  const { request, url, headers, ctx, target, permissions, access, bridgeAuthorized, ownWindow, windowCredential, profileRoster, engineRefusal, pathname } = route;
-  const { options, token, bootId, devices, preferences, herdrSidebar, browserSnapshot, seen, remoteDesktops, overTailnet } = ctx.services;
-  const { sidecar, clientSnapshot, machines } = ctx.services.core;
+  const { request, url, ctx, target, permissions, access, ownWindow, profileRoster, engineRefusal, pathname } = route;
+  const { options, bootId, devices, preferences, herdrSidebar, browserSnapshot, seen } = ctx.services;
+  const { clientSnapshot, machines } = ctx.services.core;
+  // The paired PC can discover support without a pane, a desktop ticket, or reading a worker's files.
+  // Not a browser preflight: the forward authenticates with the device credential and gets no CORS headers.
+  if (pathname === "/api/pane/pi-visual/desktop" && request.method === "OPTIONS" && options.localFiles !== false &&
+      access.level === "full" && access.via === "device" && access.role === "drive" && deviceAuthorizationValue(request) && sameOrigin(request)) {
+    setRequestRoute(pathname);
+    return jsonResponse({ pi_visual: { protocol: PI_VISUAL_PROTOCOL, desktop: localDesktopEnabled() } satisfies PiVisualBridge }, 200, { "cache-control": "no-store" });
+  }
   if (options.localFiles === false && OTHER_MACHINE_FILES.test(pathname)) {
     return otherMachineFileResponse(request, url, pathname, options);
   }
 
-  if (pathname === "/api/bridge") return (async () => {
-    setRequestRoute(pathname);
-    const discover = url.searchParams.get("discover") === "herdr";
-    // discovery is the owner's (a paired driving device, their Tailscale login, this PC) or the bridge token's, on a
-    // tokenless installation too; the identity alone stays the bridge token's there
-    if (discover && !bridgeAuthorized && !permissions.owner) return jsonResponse({ error: { code: "forbidden", message: "Only the owner can discover this PC's sessions" } }, 403);
-    if (token === "" && !bridgeAuthorized && !discover) return unauthorizedJson();
-    try {
-      const identity = await bridgeIdentity(sidecar);
-      return jsonResponse(discover ? { ...identity, found_herdr_sessions: await discoverHerdrSessions() } : identity);
-    } catch (error) { return errorResponse(error); }
-  })();
   if (profileRoster || pathname === "/api/pc-links") return (async () => {
     setRequestRoute(pathname);
     if (!sameOrigin(request)) return jsonResponse({ error: { code: "invalid_origin", message: "Use PC controls from this app" } }, 403);
@@ -99,13 +95,17 @@ export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer
     return (async () => {
       ctx.timeout(request, target.timeoutSeconds);
       const { issuedKey, pairings } = eventSubscription(route, pathname === "/api/machines/events");
+      const { remoteDesktops, overTailnet, guiViewGrants } = ctx.services;
       const { deviceId } = permissions;
       const response = await handleMachineRequest(request, machines, {
-        target, preferences, herdrSidebar, seen, pairings, relayBudget: ctx.relayBodyBudget,
-        readOnly: permissions.readOnly, owner: permissions.owner, ownWindow: windowCredential,
-        onRevoke: permissions.streamLifetime(devices), accountOpensAll: devices.opensAll(), source: devices, ovisPort: ctx.port,
-        // another PC's Pi desktop: its ticket is this server's own, for this browser (pi-visual/relay.ts)
-        visual: remoteDesktops ? { desktops: remoteDesktops, ...(deviceId ? { deviceId } : {}), encrypted: overTailnet(directPeer(route), request.headers) } : undefined,
+        target, preferences, herdrSidebar, seen, browserPanels: ctx.services.browserPanels ?? undefined, pairings, relayBudget: ctx.relayBodyBudget,
+        readOnly: permissions.readOnly, owner: permissions.owner, ownWindow,
+        onRevoke: permissions.streamLifetime(devices), accountOpensAll: devices.opensAll(),
+        person: personCaller(route, { device: false }),
+        visual: remoteDesktops ? {
+          desktops: remoteDesktops, grants: guiViewGrants, ...(deviceId ? { deviceId } : {}),
+          encrypted: target.path === "pane/pi-visual/desktop" && overTailnet(directPeer(route), request.headers),
+        } : undefined,
       });
       response.headers.set("cache-control", "no-store");
       if (issuedKey !== null && response.ok) response.headers.append("set-cookie", streamCookie(issuedKey, isSecureRequest(request)));
@@ -113,19 +113,6 @@ export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer
     })();
   }
   if (target.kind === "socket") return terminalSocket(route, target.id);
-  if (pathname === FAP_SOCKET_PATH) {
-    setRequestRoute(pathname);
-    return handleFapSocket(
-      request,
-      access,
-      (owner, socketReadOnly = false) =>
-        ctx.upgrade(request, { headers, data: connectionData({ relay: owner, ...permissions.socketGrant(socketReadOnly) }) }),
-      {
-        ...(options.fapDisabled !== undefined ? { fapDisabled: options.fapDisabled } : {}),
-        ...(options.localFiles !== undefined ? { localFiles: options.localFiles } : {}),
-      },
-    );
-  }
   return NO_ROUTE;
 }
 
@@ -137,9 +124,20 @@ function eventSubscription(route: RouteRequest, issue: boolean) {
   return { issuedKey, pairings: machinePairingEvents(route.ctx, route.access, keys, route.joinViewer) };
 }
 
+/** A first visit to a remote terminal may precede the machine-events stream. Give that browser its own
+ * binding; the paired PC's Device authorization is already unique and its forward retains no cookies. */
+function terminalBinding({ request, headers, permissions, ctx }: RouteRequest, issued?: string): string {
+  if (!issued && ctx.peer.kind === "socket" && !permissions.readOnly && !request.headers.has("authorization") &&
+      localDesktopEnabled() && streamKeys(request).length === 0) {
+    issued = streamCookie(newStreamKey(), isSecureRequest(request));
+    headers.append("set-cookie", issued);
+  }
+  return desktopBinding(request, permissions.deviceId, deviceAuthorizationValue(request) ? undefined : issued);
+}
+
 async function terminalSocket(route: RouteRequest, machineId: string | null): Promise<Response | undefined> {
-  const { request, pathname, url, headers, ctx, permissions, access, bridgeAuthorized, windowCredential, loopback, requestIngress } = route;
-  const { options, token, preferences, herdrSidebar, browserSnapshot, seen, guiViewGrants } = ctx.services;
+  const { request, pathname, url, headers, ctx, permissions, access, loopback, requestIngress } = route;
+  const { options, token, preferences, herdrSidebar, browserSnapshot, seen } = ctx.services;
   const { machines } = ctx.services.core;
   const { deviceId, readOnly } = permissions;
   setRequestRoute(pathname);
@@ -148,20 +146,19 @@ async function terminalSocket(route: RouteRequest, machineId: string | null): Pr
   const commandBrowser = browser && RECEIPT_RESUME_ID.test(browser) ? browser : undefined;
   if (machineId !== null) {
     if (access.level === "none") return unauthorizedJson(access.reason);
-    if (!windowCredential && machines?.ownWindowDrives(machineId)) return windowPcOnly();
     let relay: MachineRelay | undefined;
-    const binding = desktopBinding(request, deviceId);
-    // a `/gui view <worker>` on its way to that PC: this browser may open what it named (grants.ts),
-    // bound to the bridge connection the relay opens on: one made after a reconnect is another
+    const binding = terminalBinding(route);
     try {
       relay = await machines?.openTerminal(machineId, {
         signal: request.signal, readOnly, browserSnapshot, receiptIds: ctx.services.relayReceiptIds,
         principal: permissions.receiptPrincipal(), browser: commandBrowser,
-        frames: (connection) => new RelayedGuiViews(guiViewGrants, { binding, ...(deviceId ? { deviceId } : {}), machine: machineId, connection }, readOnly),
+        frames: (connection: object) => new RelayedGuiViews(ctx.services.guiViewGrants, {
+          binding, ...(deviceId ? { deviceId } : {}), machine: machineId, connection,
+        }, readOnly),
       });
       if (!relay) return jsonResponse({ error: { code: "machine_offline", message: "This PC is disconnected" } }, 503);
       request.signal.throwIfAborted();
-      const upgraded = ctx.upgrade(request, { headers, data: connectionData({ relay, ...permissions.terminalGrant(false), binding }) });
+      const upgraded = ctx.upgrade(request, { headers, data: connectionData({ relay, ...permissions.terminalGrant(), binding }) });
       if (upgraded) return undefined;
       relay.close();
     } catch {
@@ -171,29 +168,29 @@ async function terminalSocket(route: RouteRequest, machineId: string | null): Pr
     return new Response("websocket upgrade required", { status: 426 });
   }
   // what the daily active message counts of this visit: the page's kind of screen and the way it came in;
-  // nothing for another server's bridge, or for a surface no page names (visitSurface)
-  const surface = bridgeAuthorized ? false : visitSurface(url.searchParams.get("surface"));
-  const observed = surface === false ? undefined : requestIngress(false);
+  // nothing for a surface no page names (visitSurface)
+  const surface = visitSurface(url.searchParams.get("surface"));
+  const observed = surface === false ? undefined : requestIngress();
   const ingress: TelemetryIngress | undefined = observed === "direct" ? (loopback ? "local" : "lan") : observed;
   // Reuse the terminal socket for the same authorized event document as /api/machines/events.
-  const useMachineEvents = machines && !bridgeAuthorized && process.env["OVIS_MACHINE_EVENTS_WS"] !== "0";
+  const useMachineEvents = machines && process.env["OVIS_MACHINE_EVENTS_WS"] !== "0";
   const events = useMachineEvents ? eventSubscription(route, true) : undefined;
   const issuedCookie = events?.issuedKey ? streamCookie(events.issuedKey, isSecureRequest(request)) : undefined;
   if (issuedCookie !== undefined) headers.append("set-cookie", issuedCookie);
   const machineEvents = machines && events ? {
-    manager: machines, preferences, herdrSidebar, seen, pairings: events.pairings,
-    ...machineVisibility(machines, windowCredential),
+    manager: machines, preferences, herdrSidebar, seen, browserPanels: ctx.services.browserPanels ?? undefined, pairings: events.pairings,
   } : undefined;
   const managedReceipts = options.bridgeOnly === true && ctx.peer.kind !== "relay" && bearerMatches(request, token);
-  const upgraded = ctx.upgrade(request, { headers, data: connectionData({
-    ...permissions.terminalGrant(bridgeAuthorized), bridge: bridgeAuthorized, managedReceipts,
-    // its `/gui view` grants are bound as the browser's later requests are, a stream key issued here included
-    binding: desktopBinding(request, deviceId, issuedCookie),
+  const data = connectionData({
+    ...permissions.terminalGrant(), managedReceipts,
+    binding: terminalBinding(route, issuedCookie),
     ...(machineEvents === undefined ? {} : { machineEvents }),
     ...(commandBrowser === undefined ? {} : { commandBrowser }),
     ...(ctx.peer.kind === "relay" && ctx.peer.device.id === deviceId && ctx.peer.key ? { provedKey: ctx.peer.key } : {}),
     ...(surface ? { surface } : {}), ...(ingress === undefined ? {} : { ingress }),
-  }) });
+  });
+  if (fromSdkCaller(request.headers)) markSdkConnection(data);
+  const upgraded = ctx.upgrade(request, { headers, data: auditConnection(data, ctx.services.auditLog, route.actor) });
   if (upgraded) return undefined;
   return new Response("websocket upgrade required", { status: 426 });
 }

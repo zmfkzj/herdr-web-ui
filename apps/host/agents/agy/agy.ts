@@ -1,4 +1,5 @@
 /** Agy's append-only step ledger, reduced in physical order before shared paging. */
+import { remember, rememberWeighed } from "../../platform/remember.ts";
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { closeSync, fstatSync, openSync, read as readFd, readSync, realpathSync, statSync } from "node:fs";
@@ -9,6 +10,8 @@ import type { ConversationPart, ConversationTurn } from "../../../../packages/pr
 import { readAgyTask, type AgyTaskState } from "./agy-task-ledger.ts";
 import { imageType, MAX_IMAGE_BYTES } from "../common/codex-images.ts";
 import { ConversationReadPending } from "../common/conversation-shared.ts";
+import { HISTORY_IDS_KEPT, LEDGER_BASE, LEDGERS_KEPT } from "../common/history-kept.ts";
+import { AGY_READER, AgyReaderUnavailable, readAgyPages } from "./agy-page-reader.ts";
 import { readSqliteSnapshot, type SnapshotCache } from "../../platform/sqlite-snapshot.ts";
 import type { AgyPendingStep } from "../../dialogs/agy-record.ts";
 import { FileBusyError, fileTask, type FileOperation } from "../../platform/file-pool.ts";
@@ -32,12 +35,54 @@ const record = (value: unknown): Record<string, unknown> => value !== null && ty
 export class AgyUnavailable extends Error { constructor() { super("Agy history is unavailable"); } }
 interface StepModel { model: string; reasoning_effort: string | null; source: "settings" | "planner" }
 interface Step { index: number; start: number; end: number; type: string; status: string; digest: string; activity?: "working" | "idle" | undefined; model?: StepModel | undefined; compact?: true | undefined }
-interface Index { identity: string; size: number; changed: string; scanned: number; prefix: Hash; revision: string; steps: Step[]; visible: Step[]; retired: Set<number> }
+interface Index { modelChecked?: boolean; repeatedPrompt?: boolean; replayRows: Step[] | undefined; ambiguous: boolean; origin: number; base: number; identity: string; size: number; changed: string; scanned: number; prefix: Hash; revision: string; steps: Step[]; visible: Step[]; retired: Set<number>; resume?: LeftIndex | undefined }
 const indexes = new Map<string, Index>();
+/**
+ * What an index let go from memory leaves behind: the state no file holds (the revision, which steps were shown, which
+ * a rewind retired), where its steps start (which of two equal lines a step is depends on that state), and the digest
+ * of the bytes it stands for. The next index of that file takes it up once it has read the same bytes (resumeIndex),
+ * and goes on as if it had never been let go.
+ */
+interface LeftIndex { origin: number; base: number; identity: string; scanned: number; digest: string; steps: Float64Array; visible: Float64Array; retired: number[]; revision: string }
+const leftIndexes = new Map<string, LeftIndex>();
+
+// an index let go before it has read as far as the one it takes over from still stands for that one
+const leaveIndex = (index: Index): LeftIndex => index.resume ?? {
+  origin: index.origin, base: index.base, identity: index.identity, scanned: index.scanned, digest: index.prefix.copy().digest("hex"),
+  steps: Float64Array.from(index.steps, (step) => step.start), visible: Float64Array.from(index.visible, (step) => step.start), retired: [...index.retired], revision: index.revision,
+};
+
+function keepIndex(path: string, index: Index): void {
+  leftIndexes.delete(path);
+  rememberWeighed(indexes, path, index, LEDGERS_KEPT.entries, (kept) => LEDGER_BASE + kept.steps.length + (kept.replayRows?.length ?? 0),
+    (other, gone) => remember(leftIndexes, other, leaveIndex(gone), HISTORY_IDS_KEPT));
+}
+
+/**
+ * Takes up `index.resume` when the scan stands where it ended. The steps read so far were chosen by it, so when the
+ * bytes are not the ones it stands for the index is dropped with it, and the ledger is read again without either.
+ */
+function resumeIndex(path: string, index: Index): void {
+  const left = index.resume;
+  if (left === undefined || index.scanned < left.scanned) return;
+  if (index.scanned !== left.scanned || index.prefix.copy().digest("hex") !== left.digest) dropResumed(path);
+  index.resume = undefined;
+  const shown = new Set(left.visible);
+  index.visible = index.steps.filter((step) => shown.has(step.start));
+  index.retired = new Set(left.retired);
+  // a step shown that a later line replaced before the index was let go: the history is another one, as agyReduce has it
+  if (index.visible.length === shown.size) index.revision = left.revision;
+}
+
+function dropResumed(path: string): never {
+  indexes.delete(path);
+  leftIndexes.delete(path);
+  throw new LedgerMoved();
+}
 const catalogs = new Map<string, { key: string; rows: AgyCatalogRows }>();
 const MAX_CATALOGS = 32;
 export function forgetAgyState(path?: string): void {
-  if (path === undefined) { indexes.clear(); catalogs.clear(); pendings.clear(); } else { indexes.delete(path); catalogs.delete(agyDatabasePath(path)); pendings.delete(agyDatabasePath(path)); }
+  if (path === undefined) { indexes.clear(); leftIndexes.clear(); catalogs.clear(); pendings.clear(); } else { indexes.delete(path); leftIndexes.delete(path); catalogs.delete(agyDatabasePath(path)); pendings.delete(agyDatabasePath(path)); }
 }
 
 export function agyDatabasePath(path: string): string {
@@ -62,7 +107,13 @@ function readAgyDatabase<T>(dbPath: string, read: (db: Database) => T, cache: Sn
   for (let tries = 1; ; tries++) {
     let before: { files: string; content: string };
     try { before = stamp(); } catch { throw new AgyUnavailable(); }
-    try { return readSqliteSnapshot(dbPath, read, cache, CATALOG_BYTES, beforeOpen, copy); }
+    try {
+      if (AGY_READER) {
+        try { return readAgyPages(AGY_READER, dbPath, cache, beforeOpen, copy === "always" ? "pending" : "catalog"); }
+        catch (error) { if (!(error instanceof AgyReaderUnavailable)) throw error; }
+      }
+      return readSqliteSnapshot(dbPath, read, cache, CATALOG_BYTES, beforeOpen, copy);
+    }
     catch {
       let rewritten = false;
       try { const after = stamp(); rewritten = after.files === before.files && after.content !== before.content; } catch {}
@@ -100,9 +151,7 @@ export function agyCatalogRows(path: string, beforeOpen?: () => void): AgyCatalo
   const cache: SnapshotCache<AgyCatalogRows> = {
     get: (key) => { const cached = catalogs.get(dbPath); return cached?.key === key ? cached.rows : undefined; },
     set: (key, rows) => {
-      catalogs.delete(dbPath);
-      catalogs.set(dbPath, { key, rows });
-      if (catalogs.size > MAX_CATALOGS) catalogs.delete(catalogs.keys().next().value!);
+      remember(catalogs, dbPath, { key, rows }, MAX_CATALOGS);
     },
   };
   return readAgyDatabase(dbPath, (db) => {
@@ -125,9 +174,7 @@ export function agyPendingSteps(path: string): AgyPendingStep[] {
   const cache: SnapshotCache<AgyPendingStep[]> = {
     get: (key) => { const cached = pendings.get(dbPath); return cached?.key === key ? cached.steps : undefined; },
     set: (key, steps) => {
-      pendings.delete(dbPath);
-      pendings.set(dbPath, { key, steps });
-      if (pendings.size > MAX_CATALOGS) pendings.delete(pendings.keys().next().value!);
+      remember(pendings, dbPath, { key, steps }, MAX_CATALOGS);
     },
   };
   return readAgyDatabase(dbPath, (db) =>
@@ -163,7 +210,7 @@ export async function agyCatalogOffThread(path: string): Promise<{ indices: Set<
   return { indices: new Set(rows.indices), stopped: rows.stopped };
 }
 
-export interface AgyProjection { segments: { start: number; end: number }[]; promptStarts: number[]; revision: string; indices: number[]; activity: "working" | "idle"; model: string | null; reasoning_effort: string | null }
+export interface AgyProjection { base: number; segments: { start: number; end: number }[]; promptStarts: number[]; revision: string; indices: number[]; activity: "working" | "idle"; model: string | null; reasoning_effort: string | null }
 const SETTINGS_OPEN = "<USER_SETTINGS_CHANGE>";
 const SETTINGS_CLOSE = "</USER_SETTINGS_CHANGE>";
 // display names hold dots (`Gemini 3.8 Flash (High)`): the value ends at the sentence's period
@@ -205,7 +252,27 @@ function stepModel(value: Record<string, unknown>): StepModel | undefined {
 
 const readLedger = promisify(readFd);
 
-/** A ledger that changed while agyScanOnce checked the prefix it had read: the check proves nothing, and is taken again. */
+// AGY pages are indexed from the newest complete lines. Leave a line of overlap at a block
+// boundary, including when one tool result is itself larger than the requested window.
+const INITIAL_BYTES = 512 * 1024;
+function lineBoundary(fd: number, end: number, bytes: number): number {
+  const start = end - bytes;
+  if (start <= 0) return 0;
+  const buf = Buffer.alloc(64 * 1024);
+  for (let at = start; at > 0;) {
+    const n = Math.min(buf.length, at);
+    at -= n;
+    if (readSync(fd, buf, 0, n, at) !== n) throw new ConversationReadPending();
+    const newline = buf.subarray(0, n).lastIndexOf(10);
+    if (newline >= 0) return at + newline + 1;
+    if (start - at > MAX_LINE) throw new AgyUnavailable();
+  }
+  return 0;
+}
+
+export interface AgyPageRequest { prompts: number; before?: string | undefined }
+
+/** A ledger that is not the one agyScanOnce went by (it changed during the prefix's check, or since the index let go before): it is read again. */
 class LedgerMoved extends Error {}
 const AGY_SCAN_TRIES = 4;
 
@@ -224,17 +291,30 @@ async function agyScan(path: string, fd: number): Promise<Index> {
   }
 }
 
+function findStep(steps: readonly Step[], index: number): Step | undefined {
+  let low = 0, high = steps.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const current = steps[mid]!.index;
+    if (current === index) return steps[mid];
+    if (current < index) low = mid + 1;
+    else high = mid - 1;
+  }
+  return undefined;
+}
+
 async function agyScanOnce(path: string, fd: number): Promise<Index> {
   const stat = fstatSync(fd);
   const identity = `${stat.dev}:${stat.ino}`;
   const changed = `${stat.mtimeMs}:${stat.ctimeMs}`;
   let index = indexes.get(path);
+  let rewritten = false;
   if (index?.identity === identity && index.scanned > 0 && stat.size > index.size) {
     // A rewrite can preserve the old tail but move earlier rows. Verify every consumed byte
     // through the held descriptor, in chunks off the server thread's synchronous I/O path.
     const prefix = createHash("sha256");
     const bytes = Buffer.alloc(256 * 1024);
-    for (let at = 0; at < index.scanned;) {
+    for (let at = index.origin; at < index.scanned;) {
       const length = Math.min(bytes.length, index.scanned - at);
       const { bytesRead } = await readLedger(fd, bytes, 0, length, at);
       if (bytesRead === 0) throw new ConversationReadPending();
@@ -244,23 +324,66 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
     const verified = fstatSync(fd);
     // any write during the check (an append, or the prefix rewritten, grown or not) leaves its hash unproven
     if (verified.size !== stat.size || verified.mtimeMs !== stat.mtimeMs || verified.ctimeMs !== stat.ctimeMs) throw new LedgerMoved();
-    if (prefix.digest("hex") !== index.prefix.copy().digest("hex")) index = undefined;
+    if (prefix.digest("hex") !== index.prefix.copy().digest("hex")) rewritten = true;
   }
-  if (!index || index.identity !== identity || stat.size < index.size || (stat.size === index.size && changed !== index.changed)) {
-    index = { identity, size: stat.size, changed, scanned: 0, prefix: createHash("sha256"), revision: randomUUID(), steps: [], visible: [], retired: new Set() };
+  if (!index || rewritten || index.identity !== identity || stat.size < index.size || (stat.size === index.size && changed !== index.changed)) {
+    const left = rewritten ? undefined : index === undefined ? leftIndexes.get(path) : leaveIndex(index);
+    const resume = left?.identity === identity && left.scanned <= stat.size ? left : undefined;
+    const origin = resume?.origin ?? (AGY_READER ? lineBoundary(fd, stat.size, INITIAL_BYTES) : 0);
+    index = { replayRows: origin > 0 ? [] : undefined, ambiguous: false, origin, base: resume?.base ?? origin, identity, size: stat.size, changed, scanned: origin, prefix: createHash("sha256"), revision: randomUUID(), steps: [], visible: [], retired: new Set() };
+    index.resume = resume;
+    resumeIndex(path, index);
   }
   index.size = stat.size; index.changed = changed;
-  indexes.delete(path); indexes.set(path, index);
-  if (indexes.size > 16) indexes.delete(indexes.keys().next().value!);
+  keepIndex(path, index);
+  await scanLines(path, fd, index, stat.size);
+  return index;
+}
+
+// Retain compact rows in file order, not their contents. An old timer can repeat a step
+// before the current window. Never mistake that for a rewind and discard the intervening turns.
+function foldStep(index: Index, step: Step): void {
+  // A full scan has nothing to extend backward. If a partial scan fills its replay
+  // cache, keep the logical steps and re-read the suffix only if it is needed later.
+  if (index.replayRows) {
+    if (index.replayRows.length === MAX_ENTRIES) index.replayRows = undefined;
+    else index.replayRows.push(step);
+  }
+  if (step.index <= (index.steps.at(-1)?.index ?? -1)) {
+    const held = findStep(index.steps, step.index);
+    if (held && held.digest === step.digest && !index.retired.has(held.start)
+      && index.resume?.steps.includes(step.start) !== true) {
+      if (index.origin > 0 && step.type === "USER_INPUT") index.repeatedPrompt = true;
+      return;
+    }
+    if (index.origin > 0 && step.index < index.steps[0]!.index) {
+      index.ambiguous = true;
+      return;
+    }
+    while (index.steps.length && index.steps.at(-1)!.index >= step.index) index.steps.pop();
+  }
+  if (index.steps.length >= MAX_ENTRIES) throw new AgyUnavailable();
+  // A bare /compact ends at its checkpoint. Re-evaluate the preceding prompt when
+  // the same checkpoint is folded again after an earlier window is loaded.
+  if (step.type === "CHECKPOINT" && step.status === "DONE" && index.steps.at(-1)?.compact) {
+    step = { ...step, activity: "idle" };
+  }
+  index.steps.push(step);
+}
+
+async function scanLines(path: string, fd: number, index: Index, size: number, replayHash?: Hash): Promise<void> {
   let position = index.scanned;
   let carry: Buffer[] = [];
   let carried = 0;
-  const end = Math.min(stat.size, position + SCAN_BYTES);
+  const end = replayHash ? size : Math.min(size, position + SCAN_BYTES);
   while (position < end) {
     const chunk = Buffer.alloc(Math.min(64 * 1024, end - position));
-    const read = readSync(fd, chunk, 0, chunk.length, position);
+    const read = replayHash
+      ? (await readLedger(fd, chunk, 0, chunk.length, position)).bytesRead
+      : readSync(fd, chunk, 0, chunk.length, position);
     if (!read) throw new AgyUnavailable();
     const bytes = chunk.subarray(0, read);
+    replayHash?.update(bytes);
     let start = 0;
     for (let newline = bytes.indexOf(10); newline !== -1; newline = bytes.indexOf(10, start)) {
       if (carried + newline - start > MAX_LINE) throw new AgyUnavailable();
@@ -272,38 +395,35 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
       carry = []; carried = 0;
       const value = entry(line);
       const number = value.step_index as number;
-      if (index.steps.length && number <= index.steps.at(-1)!.index) {
-        while (index.steps.length && index.steps.at(-1)!.index >= number) index.steps.pop();
-      }
-      // DONE completes one exported step, not the turn. In the native 1.3.3 trace,
+      const digest = hash(line);
+      // DONE completes an exported step, not the turn. In the native 1.3.3 trace,
       // a planner response with tools continues work; its tool-free answer ends it.
       // Reasoning is exported after the planner finishes, so it cannot prove Thinking.
       // A tool the person denied fails its step with Agy's own words, and Agy 1.5.19 ends the turn there.
-      // A bare `/compact` is answered by its checkpoint alone; with a message, Agy carries on after it.
       const compact = value.type === "USER_INPUT" && typeof value.content === "string" && agyEnvelope(value.content)?.request.trim() === "/compact" ? true : undefined;
       const activity = value.status === "ERROR" ? (typeof value.error === "string" && value.error.includes(": user denied permission ") ? "idle" : undefined)
         : value.status !== "DONE" ? undefined
-        : value.type === "CHECKPOINT" ? (index.steps.at(-1)?.compact ? "idle" : undefined)
         : value.type === "USER_INPUT" ? "working"
         : value.type === "PLANNER_RESPONSE"
           ? (Array.isArray(value.tool_calls) && value.tool_calls.length > 0) || typeof value.content !== "string" || !value.content.trim() ? "working" : "idle"
           : undefined;
-      index.steps.push({ index: number, start: lineStart, end: lineEnd, type: value.type as string, status: String(value.status ?? ""), digest: hash(line), activity, model: stepModel(value), compact });
-      if (index.steps.length > MAX_ENTRIES) throw new AgyUnavailable();
+      foldStep(index, { index: number, start: lineStart, end: lineEnd, type: value.type as string, status: String(value.status ?? ""), digest, activity, model: stepModel(value), compact });
       index.prefix.update(rawLine);
       index.scanned = lineEnd;
+      resumeIndex(path, index);
       start = newline + 1;
     }
     if (start < bytes.length) { carry.push(bytes.subarray(start)); carried += bytes.length - start; }
     if (carried > MAX_LINE) throw new AgyUnavailable();
     position += read;
   }
-  if (position < stat.size) throw new AgyUnavailable();
-  return index;
+  if (position < size) throw new AgyUnavailable();
+  // read to its end without coming to where the index let go had ended: not that ledger any more
+  if (index.resume !== undefined) dropResumed(path);
 }
 
 /** The scanned steps the catalog keeps, read after the scan as Agy writes the ledger first. */
-function agyReduce(index: Index, { indices: catalog, stopped }: { indices: Set<number>; stopped: number | null }): AgyProjection {
+function agyReduce(index: Index, { indices: catalog, stopped }: { indices: Set<number>; stopped: number | null }, olderThan?: number): AgyProjection {
   // Native idle rewind updates the DB before any replacement ledger lines arrive.
   // DB-only steps are normal; equality or a strict prefix would reject healthy logs.
   const physicalStarts = new Set(index.steps.map((step) => step.start));
@@ -311,7 +431,21 @@ function agyReduce(index: Index, { indices: catalog, stopped }: { indices: Set<n
   for (const step of index.visible) if (!catalog.has(step.index) && physicalStarts.has(step.start)) index.retired.add(step.start);
   const retained = index.steps.filter((step) => catalog.has(step.index) && !index.retired.has(step.start));
   const visible = retained.at(-1)?.status !== "DONE" ? retained.slice(0, -1) : retained;
-  if (index.visible.some((step, at) => visible[at]?.start !== step.start || visible[at]?.end !== step.end)) index.revision = randomUUID();
+  // Leave every published cursor at the same logical offset when inserting an older block.
+  let added = 0;
+  if (olderThan !== undefined) {
+    for (const step of visible) {
+      if (step.start >= olderThan) break;
+      index.base -= step.end - step.start;
+      added++;
+    }
+  }
+  if (index.base < 0 || index.visible.some((step, at) => visible[at + added]?.start !== step.start
+    || visible[at + added]?.end !== step.end || visible[at + added]?.digest !== step.digest)) {
+    index.revision = randomUUID();
+    index.modelChecked = false;
+    index.base = index.origin;
+  }
   index.visible = visible;
   const segments: AgyProjection["segments"] = [];
   const promptStarts: number[] = [], indices: number[] = [];
@@ -348,7 +482,72 @@ function agyReduce(index: Index, { indices: catalog, stopped }: { indices: Set<n
   // the database's last step is a stopped reply, never exported: its turn is over. A cancelled background command has
   // the same status but a ledger line (`RUNNING`), and Agy carries on past it. A line a rewind dropped is no such line.
   if (stopped !== null && !retained.some((step) => step.index === stopped)) activity = "idle";
-  return { segments, promptStarts, revision: index.revision, indices, activity, model, reasoning_effort };
+  return { base: index.base, segments, promptStarts, revision: index.revision, indices, activity, model, reasoning_effort };
+}
+
+// A cursor is local to a revision. Do not allow an invalid request to force an unbounded scan.
+function needsOlder(projection: AgyProjection, request: AgyPageRequest): boolean {
+  let end = Infinity;
+  if (request.before !== undefined) {
+    const split = request.before.lastIndexOf(":");
+    if (split <= 0 || !request.before.slice(0, split).includes("-agy-" + projection.revision)) return false;
+    end = Number(request.before.slice(split + 1)) - projection.base;
+    if (!Number.isSafeInteger(end) || end < 0) return false;
+  }
+  return projection.promptStarts.filter(start => start < end).length <= request.prompts;
+}
+
+// A suffix of repeated prompts can look like a whole page, even when later turns
+// precede that suffix. A catalog can also have DB-only steps, so expand only on
+// evidence of repeats, within the same paging budget.
+function mayHideTurns(index: Index, catalog: Set<number>): boolean {
+  if (!index.repeatedPrompt) return false;
+  const last = index.steps.at(-1)?.index ?? -1;
+  for (const n of catalog) if (n > last) return true;
+  return false;
+}
+
+// Settings can be much older than the page, and planners need not name a model.
+// Look for a marker in at most 8 MiB before the window. Only a normal replay,
+// including catalog filtering, rewinds and envelope parsing, can supply a model.
+async function modelBoundary(fd: number, index: Index, projection: AgyProjection): Promise<number | undefined> {
+  const bytes = Buffer.alloc(Math.min(index.origin, 8 * 1024 * 1024));
+  const start = index.origin - bytes.length;
+  if ((await readLedger(fd, bytes, 0, bytes.length, start)).bytesRead !== bytes.length) throw new ConversationReadPending();
+  let marker = bytes.indexOf("USER_SETTINGS_CHANGE");
+  if (marker < 0 && projection.model === null) marker = bytes.lastIndexOf('"model"');
+  if (marker >= 0) return lineBoundary(fd, start + marker, 0);
+}
+
+async function extendHistory(path: string, fd: number, index: Index, budget: number, catalog: Awaited<ReturnType<typeof agyCatalogOffThread>>, from?: number) {
+  const origin = from ?? lineBoundary(fd, index.origin, Math.min(8 * 1024 * 1024, Math.max(INITIAL_BYTES, index.size - index.origin)));
+  if (index.origin - origin > budget) throw new AgyUnavailable();
+  const expanded: Index = { ...index, origin, repeatedPrompt: false, modelChecked: false, replayRows: origin > 0 ? [] : undefined, ambiguous: false, steps: [], retired: new Set(index.retired),
+    scanned: origin, prefix: createHash("sha256") };
+  // Read the earlier lines, then fold the existing suffix in physical order. This is important
+  // for timer repeats and rewinds whose original step is in the block we just uncovered.
+  await scanLines(path, fd, expanded, index.origin);
+  const check = createHash("sha256");
+  if (index.replayRows === undefined) {
+    await scanLines(path, fd, expanded, index.scanned, check);
+  } else {
+    const buf = Buffer.alloc(256 * 1024);
+    for (let at = index.origin; at < index.scanned;) {
+      const n = Math.min(buf.length, index.scanned - at);
+      const got = await readLedger(fd, buf, 0, n, at);
+      if (got.bytesRead !== n) throw new ConversationReadPending();
+      check.update(buf.subarray(0, n));
+      expanded.prefix.update(buf.subarray(0, n));
+      at += n;
+    }
+  }
+  const pinned = fstatSync(fd);
+  if (pinned.size !== index.size || pinned.mtimeMs + ":" + pinned.ctimeMs !== index.changed
+    || check.digest("hex") !== index.prefix.copy().digest("hex")) throw new ConversationReadPending();
+  if (index.replayRows) for (const step of index.replayRows) foldStep(expanded, step);
+  expanded.scanned = index.scanned;
+  const projection = agyReduce(expanded, catalog, index.origin);
+  return { index: expanded, projection };
 }
 
 const historyReads = new Map<string, Promise<unknown>>();
@@ -357,27 +556,52 @@ const historyReads = new Map<string, Promise<unknown>>();
  * With `authorized`, only that file at its originally canonical path is read. A replacement
  * file or a link is pending, for the next read to authorize afresh.
  */
-export function withAgyHistory<T>(path: string, read: (projection: AgyProjection, fd: number) => T, authorized?: { dev: number; ino: number }): Promise<T> {
-  const run = (historyReads.get(path) ?? Promise.resolve()).then(() => agyHistoryRead(path, read, authorized), () => agyHistoryRead(path, read, authorized));
+export function withAgyHistory<T>(path: string, read: (projection: AgyProjection, fd: number) => T, authorized?: { dev: number; ino: number }, request?: AgyPageRequest): Promise<T> {
+  const run = (historyReads.get(path) ?? Promise.resolve()).then(() => agyHistoryRead(path, read, authorized, request), () => agyHistoryRead(path, read, authorized, request));
   const settled = run.then(() => {}, () => {});
   historyReads.set(path, settled);
   void settled.then(() => { if (historyReads.get(path) === settled) historyReads.delete(path); });
   return run;
 }
 
-async function agyHistoryRead<T>(path: string, read: (projection: AgyProjection, fd: number) => T, authorized?: { dev: number; ino: number }): Promise<T> {
+async function agyHistoryRead<T>(path: string, read: (projection: AgyProjection, fd: number) => T, authorized?: { dev: number; ino: number }, request?: AgyPageRequest): Promise<T> {
   const fd = openSync(path, "r");
   try {
     const before = fstatSync(fd);
     if (authorized !== undefined && (before.dev !== authorized.dev || before.ino !== authorized.ino)) throw new ConversationReadPending();
     if (realpathSync(path) !== path) throw authorized !== undefined ? new ConversationReadPending() : new AgyUnavailable();
-    const index = await agyScan(path, fd);
+    let index = await agyScan(path, fd);
     const catalog = await agyCatalogOffThread(path);
-    if (indexes.get(path) !== index) {
-      indexes.delete(path); indexes.set(path, index);
-      if (indexes.size > 16) indexes.delete(indexes.keys().next().value!);
+    // written again: the scan made it heavier, and another conversation's read may have let it go meanwhile
+    keepIndex(path, index);
+    let projection = agyReduce(index, catalog);
+    // Never expand a tool read or an image lookup just because it has no page size.
+    // Keep widening work per request bounded even for a session with no prompts.
+    let budget = SCAN_BYTES;
+    while (index.origin > 0 && (index.ambiguous || (request && (mayHideTurns(index, catalog.indices) || needsOlder(projection, request))))) {
+      if (budget <= 0) throw new AgyUnavailable();
+      const previous = index.origin;
+      ({ index, projection } = await extendHistory(path, fd, index, budget, catalog));
+      budget -= previous - index.origin;
+      keepIndex(path, index);
     }
-    const projection = agyReduce(index, catalog);
+    if (request && index.origin > 0 && !index.modelChecked && !index.visible.some(step => step.model?.source === "settings")) {
+      try {
+        const from = await modelBoundary(fd, index, projection);
+        if (from !== undefined && index.origin - from <= budget) {
+          const older = await extendHistory(path, fd, index, budget, catalog, from);
+          // Optional metadata must not change a known page into an ambiguous one.
+          if (older.projection.model !== null && !older.index.ambiguous && !mayHideTurns(older.index, catalog.indices)) {
+            ({ index, projection } = older);
+            keepIndex(path, index);
+          }
+        }
+        index.modelChecked = true;
+      } catch (error) {
+        // Unreadable old lines must not prevent opening an otherwise complete page.
+        if (!(error instanceof AgyUnavailable)) throw error;
+      }
+    }
     const result = read(projection, fd);
     const current = await agyCatalogOffThread(path);
     if (realpathSync(path) !== path) throw authorized !== undefined ? new ConversationReadPending() : new AgyUnavailable();

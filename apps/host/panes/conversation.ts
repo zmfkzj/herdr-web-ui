@@ -15,8 +15,6 @@
  *   under <its agent dir>/sessions/<cwd-slug>/ (~/.omo/agent unless the process
  *   moved it with OMO_CODING_AGENT_DIR). It writes omp's session shape, so
  *   parseOmpTranscript (transcript-records.ts) reads it.
- * - gjc: its native extension reports the active session for its live process
- *   (gjc-native.ts, gjc-runtime.ts). It writes omp's session shape too.
  * - pi: herdr's agent.get names the session jsonl outright under
  *   ~/.pi/agent/sessions/<cwd-slug>/ (pi.ts). Its records are the session shape
  *   parseOmpTranscript reads, but its file is an entry tree, not a log: /tree
@@ -27,61 +25,56 @@
  *   byte offset: its cursors name rows, and it pages and caches on its own.
  */
 
-import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
+import { isAgentBusy } from "../../../packages/protocol/agent-status.ts";
+import { closeSync, fstatSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { stat as statAsync } from "node:fs/promises";
 import { readStatuslineContext } from "../agents/claude/statusline.ts";
 import nodePath from "node:path";
 import { agentDriver } from "../agents/agent-driver.ts";
 import { dshToolOutput } from "../agents/dsh/dsh.ts";
-import { kiroToolOutput } from "../agents/kiro/kiro.ts";
-import { isPiToolCallId, parsePiFileRef, PI_SESSION_ID } from "../../../packages/protocol/terminal-images.ts";
 
 import type { ConversationMetadata } from "../../../packages/protocol/protocol.ts";
 import { OPENCODE_LAST_SEEN_SOURCE } from "../../../packages/protocol/opencode-session.ts";
-import { herdrSocketPath, paneProcessInfo, paneRead, paneScrollInfo, sessionSnapshot, snapshotProcessInfo } from "../herdr/client.ts";
+import { isPiToolCallId } from "../../../packages/protocol/terminal-images.ts";
+import { herdrSocketPath, paneRead, paneScrollInfo, sessionSnapshot, snapshotProcessInfo } from "../herdr/client.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import type { PaneScrollInfo } from "../../../packages/protocol/runtime-api.ts";
 import { servedConnection, servedStatus } from "../approvals/codex.ts";
 import type { ServedThreadSettings } from "../approvals/codex-status.ts";
 import { codexFreshSession, codexHistorySegments, defaultCodexHome, readRange, rolloutThread } from "../agents/codex/codex.ts";
 import { codexDisplayPage } from "./codex-history-view.ts";
-import { finish, imageType } from "../agents/common/codex-images.ts";
+import { noteCodexChat } from "./codex-chat-shown.ts";
+import { finish } from "../agents/common/codex-images.ts";
 import { opencodeDatabasePath, opencodeFreshSession, opencodeReadKey, opencodeToolOutput } from "../agents/opencode/opencode.ts";
-import { DevinHistoryUnavailable } from "../agents/devin/devin.ts";
 import { grokUnifiedPage } from "../agents/grok/grok-unified.ts";
 import { grokProjection, grokToolOutput } from "../agents/grok/grok.ts";
+import { AGY_READER } from "../agents/agy/agy-page-reader.ts";
 import { AGY_CATALOG_BYTES, agyDatabasePath, agyToolOutput } from "../agents/agy/agy.ts";
-import { agyFreshSession, resolveAgyStore, sameAgyStore } from "../agents/agy/agy-store.ts";
-import { museToolOutput } from "../agents/muse/muse.ts";
-import { lettaToolOutputOffThread } from "../agents/letta/letta.ts";
-import { geminiToolOutput } from "../agents/gemini/index.ts";
-import { lettaLocalSettings } from "../agents/letta/letta-store.ts";
-import { kimiToolOutput } from "../agents/kimi/kimi.ts";
-import { windowsTableWatermark } from "../platform/windows-processes.ts";
-import { piBranchRecords } from "../agents/pi/pi-tree.ts";
-import { copilotOffsetOutput, copilotOutput } from "../agents/copilot/copilot.ts";
-import { openCopilotFile } from "../agents/copilot/copilot-store.ts";
+import { agyFreshSession, sameAgyStore } from "../agents/agy/agy-store.ts";
+import { agyShownStore } from "../agents/agy/agy-windows-reading.ts";
+import { piAssetRecords } from "../agents/pi/pi-tree.ts";
 import type { ToldMode } from "../approvals/hub.ts";
-import { answerVersion, bindFile, ConversationNotStarted, ConversationReadPending, ConversationUnavailable, copilotRecoverable, openBound, type ConversationPage, HistoryChanged, type RecognizedConversation, type StreamSource } from "../agents/common/conversation-shared.ts";
+import { answerVersion, bindFile, ConversationNotStarted, ConversationReadPending, ConversationUnavailable, openBound, type ConversationPage, HistoryChanged, type RecognizedConversation, type StreamSource } from "../agents/common/conversation-shared.ts";
 import { hermesToolOutput } from "../agents/hermes/hermes.ts";
 
-import { isContextClear, PI_IMAGE_REF, piMessage, piResults, withHcNotes } from "../agents/common/transcript-records.ts";
+import { isContextClear, piMessage, piResults, withHcNotes } from "../agents/common/transcript-records.ts";
 import { claudeResultText, entryHostToolResults, isHostHandoff, type TranscriptEntry } from "../agents/claude/claude-transcript.ts";
 import { POLL_TOOL, REPL_TOOL, replDeliveries, replDispatched, replOutput, virtualCallOutput } from "../agents/claude/claude-code-mode.ts";
 import { launchedAgents } from "./launched-agents.ts";
-import { agyInterruptedAtRest, readsStartScreen, startScreenMetadata } from "../agents/common/start-screen.ts";
+import { agyInterruptedAtRest, readsStartScreen, startScreenMetadata, withoutAgyStatusLine } from "../agents/common/start-screen.ts";
 import { isCustomAgyStatusRow } from "../dialogs/agy.ts";
+import { claudeUsageKey } from "../agents/claude/claude-usage-key.ts";
 import { userHome } from "../../../packages/protocol/user-home.ts";
 import { codexOutputText } from "../agents/codex/codex-transcript-parser.ts";
-import { writtenSessions, copilotBindings, remember, PANE_READS_MAX, rememberPaneRead, rememberPaneSession, rememberPaneDevin, noteBinding, rebound, forgets, forgottenSince } from "./transcript-state.ts";
+import { writtenSessions, rememberPaneRead, rememberPaneSession, rememberClaudePreviewTarget, rememberCodexPreviewTarget, noteBinding, rebound, forgets, forgottenSince } from "./transcript-state.ts";
 import { withKnownClaudePane } from "../agents/claude/transcript-claude.ts";
-import { copilotHistoryIdentity, RevisionUnchecked, authorizedFile, pageFile, readSettled, transcriptStream, readStream, windowStart, readAuthorized } from "./transcript-stream.ts";
-import { copilotTranscriptPath, type ResolvedTranscript, type NativeTranscript, resolveTranscript, paneTranscript } from "./transcript-paths.ts";
-import { IMAGE_SEARCH_WINDOW, linesWithSteps, NOT_A_RECORD, piTranscriptImage, UNREAD, recordShapeSteps, scanStringSteps } from "./transcript-images.ts";
+import { FileBusyError } from "../platform/file-pool.ts";
+import { RevisionUnchecked, pageFile, readSettled, transcriptStream, readStream, windowStart, readAuthorized } from "./transcript-stream.ts";
+import { type NativeTranscript, resolveTranscript, paneTranscript } from "./transcript-paths.ts";
+import { IMAGE_SEARCH_WINDOW, linesWithSteps, NOT_A_RECORD, UNREAD, recordShapeSteps, scanStringSteps } from "./transcript-images.ts";
 import { transcriptPage, agyTranscriptPage } from "./transcript-pages.ts";
 
 export { isOmoProcess } from "../agents/omo/omo.ts";
-export { devinSessionForPane, isDevinProcess } from "../agents/devin/devin-session.ts";
 export { createClaudeTranscriptParser, parseClaudeTranscript, unwrapPastes } from "../agents/claude/claude-transcript.ts";
 export { TRANSCRIPT_WINDOW_BYTES, ConversationReadPending, ConversationUnavailable, ConversationNotStarted, HistoryChanged, answerVersion, type RecognizedConversation, type ConversationPage } from "../agents/common/conversation-shared.ts";
 
@@ -89,6 +82,11 @@ export { TRANSCRIPT_WINDOW_BYTES, ConversationReadPending, ConversationUnavailab
 let toldMode: (paneId: string) => ToldMode | null = () => null;
 export function readToldModes(read: ((paneId: string) => ToldMode | null) | null): void {
   toldMode = read ?? (() => null);
+}
+
+function withClaudeAccount(answer: RecognizedConversation, configDir: string | undefined): RecognizedConversation {
+  const key = configDir === undefined ? null : claudeUsageKey(configDir);
+  return key === null ? answer : { ...answer, usage_key: key };
 }
 
 /**
@@ -118,55 +116,27 @@ function withServedCodex(answer: RecognizedConversation, settings: ServedThreadS
   return { ...answer, metadata: current, version: answerVersion(answer.version, JSON.stringify([model, reasoning_effort, permission_mode])) };
 }
 
-const PROCESS_VERSION = randomUUID();
-
-function copilotPrefix(paneId: string, identity: string, path: string): string {
-  const previous = copilotBindings.get(paneId);
-  if (previous?.identity === identity) return previous.prefix;
-  const prefix = `cp${createHash("sha256").update(`${PROCESS_VERSION}\0${paneId}\0${identity}\0${randomUUID()}`).digest("hex").slice(0, 16)}.`;
-  remember(copilotBindings, paneId, { identity, prefix, session: nodePath.basename(nodePath.dirname(path)) }, PANE_READS_MAX);
-  return prefix;
-}
-
-function copilotPage(page: ConversationPage, prefix: string): ConversationPage {
-  const unbind = (cursor?: string): string | undefined => {
-    if (cursor === undefined) return undefined;
-    if (!cursor.startsWith(prefix)) throw new HistoryChanged();
-    return cursor.slice(prefix.length);
-  };
-  return { before: unbind(page.before), since: unbind(page.since), from: unbind(page.from), prompts: page.prompts };
-}
-
-function bindCopilotAnswer(answer: RecognizedConversation, prefix: string): RecognizedConversation {
-  return {
-    ...answer,
-    history_id: `${prefix}${answer.history_id}`,
-    cursor: answer.cursor === null ? null : `${prefix}${answer.cursor}`,
-    version: answerVersion(prefix, answer.version),
-    turns: answer.turns.map((turn) => ({
-      ...turn,
-      parts: turn.parts.map((part) => part.kind === "tool" && part.output_ref
-        ? { ...part, output_ref: `${prefix}${part.output_ref}` } : part),
-    })),
-  };
-}
-
 const AGY_WRITE_RACE_MS = 5000;
 
 /**
  * What an Agy ledger and its conversation database (with its write-ahead log) hold, by file, size and times, or null
  * when one cannot be looked at: two that differ tell that Agy wrote between the looks.
  */
-function agyWriteStamp(path: string): string | null {
-  const catalog = agyDatabasePath(path);
-  const stamps: string[] = [];
-  for (const file of [path, catalog, `${catalog}-wal`]) {
-    try {
-      const stat = statSync(file, { throwIfNoEntry: false });
-      stamps.push(stat === undefined ? "" : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`);
-    } catch { return null; }
+async function statOptional(path: string): Promise<Stats | undefined> {
+  try {
+    return await statAsync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
-  return stamps.join("\0");
+}
+
+async function agyWriteStamp(path: string): Promise<string | null> {
+  const catalog = agyDatabasePath(path);
+  try {
+    const stats = await Promise.all([path, catalog, `${catalog}-wal`].map((file) => statOptional(file)));
+    return stats.map((info) => (info === undefined ? "" : `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`)).join("\0");
+  } catch { return null; }
 }
 
 /**
@@ -218,12 +188,13 @@ export async function paneConversation(...args: Parameters<typeof readPaneConver
   const conversation = await readPaneConversation(...args).catch((error: unknown) => {
     // Restart once from a fresh snapshot. A second switch stays pending, never returning the old page.
     if (error instanceof PiBranchMoved) return readPaneConversation(...args);
+    if (error instanceof ConversationUnavailable) noteCodexChat(args[0], "", null);
     throw error;
   });
   return { ...conversation, turns: withHcNotes(conversation.turns) };
 }
 
-async function readPaneConversation(paneId: string, codexHome?: string, page: ConversationPage = {}, devinDbPath?: string, opencodeDb?: string, hermesHome?: string, grokHome?: string, museData?: string): Promise<RecognizedConversation> {
+async function readPaneConversation(paneId: string, codexHome?: string, page: ConversationPage = {}, opencodeDb?: string, hermesHome?: string, grokHome?: string, signal?: AbortSignal): Promise<RecognizedConversation> {
   const socket = herdrSocketPath();
   const snapshot = await sessionSnapshot();
   let resolved: NativeTranscript;
@@ -259,14 +230,16 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
     // /clear reports working for a moment (#2550)
     const status = snapshot.panes.find((pane) => pane.pane_id === paneId)?.agent_status;
     if ((status === "working" && error.source !== "claude-transcript" && error.source !== "agy-transcript") || status === "blocked") throw error;
-    return notBegun(error.source, `unwritten:${error.sessionId}`);
+    const answer = await notBegun(error.source, `unwritten:${error.sessionId}`);
+    // a Claude that has written nothing yet still runs as the account of its config dir
+    return withClaudeAccount(answer, error.source === "claude-transcript" ? error.configDir : undefined);
   };
 
   const pane = snapshot.panes.find((candidate) => candidate.pane_id === paneId);
   const known = pane ? snapshotProcessInfo(pane) : undefined;
   try {
     resolved = await withKnownClaudePane(pane, () =>
-      paneTranscript(paneId, codexHome, snapshot, devinDbPath, opencodeDb, hermesHome, grokHome, museData, known, page.history_id),
+      paneTranscript(paneId, codexHome, snapshot, opencodeDb, hermesHome, grokHome, known, page.history_id),
     );
     launchedAgents.forget(paneId);
   } catch (error) {
@@ -276,7 +249,7 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
     if (pane.agent === "codex" && error.message === "no_session_path") {
       const empty = servedConnection(paneId)?.unwrittenSelection();
       if (empty && pane.agent_session?.selection === empty.selection && pane.agent_session.value === empty.threadId
-        && pane.agent_status !== "working" && pane.agent_status !== "blocked") {
+        && !isAgentBusy(pane.agent_status)) {
         if (page.before !== undefined || page.since !== undefined || page.from !== undefined) throw new HistoryChanged();
         return notBegun("codex-transcript", `unwritten:codex:${empty.threadId}`, { model: null, reasoning_effort: null });
       }
@@ -286,34 +259,25 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
       });
       if (display) { launchedAgents.forget(paneId); return display; }
     }
-    if (pane.agent === "copilot") {
-      const shown = copilotBindings.get(paneId);
-      const reported = pane.agent_session?.value;
-      const moved = copilotRecoverable(error.diagnostic) && page.history_id !== undefined
-        && (shown === undefined || !page.history_id.startsWith(shown.prefix) || (reported != null && reported !== shown.session));
-      const waits = page.history_id !== undefined && copilotRecoverable(error.diagnostic) && !moved;
-      if ((page.before !== undefined || page.since !== undefined || page.from !== undefined) && !waits) throw new HistoryChanged();
-      throw moved ? new ConversationUnavailable(error.message, error.screen, "copilot_report_mismatch", error.hint) : error;
-    }
     const launch = launchedAgents.notBegun(paneId, pane.agent_status);
     if (launch === null) {
       if (pane.agent === "codex" && page.before === undefined && page.since === undefined && page.from === undefined) {
         const text = await bottomViewport(paneId);
         const screen = startScreenMetadata("codex-transcript", text);
-        if (error.message === "no_session_path" && screen.model !== null && pane.agent_status !== "working" && pane.agent_status !== "blocked") {
+        if (error.message === "no_session_path" && screen.model !== null && !isAgentBusy(pane.agent_status)) {
           const fresh = await codexFreshSession(paneId, [pane.cwd ?? "", pane.foreground_cwd ?? ""], codexHome, text);
           if (fresh !== null) return await notBegun("codex-transcript", fresh, screen);
         }
         if (screen.model !== null) throw new ConversationUnavailable(error.message, screen);
       }
-      if (pane.agent === "agy" && error.message === "no_session_path" && page.before === undefined && page.since === undefined && page.from === undefined && pane.agent_status !== "working" && pane.agent_status !== "blocked") {
+      if (pane.agent === "agy" && error.message === "no_session_path" && page.before === undefined && page.since === undefined && page.from === undefined && !isAgentBusy(pane.agent_status)) {
         // the model comes from the frame proven to be the unused start screen, not a later read
         const text = await agyStartScreen(paneId);
         const fresh = await agyFreshSession(pane, text);
-        if (fresh !== null) return await notBegun("agy-transcript", fresh, startScreenMetadata("agy-transcript", text));
+        if (fresh !== null) return await notBegun("agy-transcript", fresh, startScreenMetadata("agy-transcript", withoutAgyStatusLine(text, isCustomAgyStatusRow)));
       }
       // an OpenCode at its home screen, which herdr reports no session for until the first prompt (#3600)
-      if (pane.agent === "opencode" && (pane.agent_session == null || pane.agent_session.source === OPENCODE_LAST_SEEN_SOURCE) && error.message === "no_session_id" && page.before === undefined && page.since === undefined && page.from === undefined && pane.agent_status !== "working" && pane.agent_status !== "blocked") {
+      if (pane.agent === "opencode" && (pane.agent_session == null || pane.agent_session.source === OPENCODE_LAST_SEEN_SOURCE) && error.message === "no_session_id" && page.before === undefined && page.since === undefined && page.from === undefined && !isAgentBusy(pane.agent_status)) {
         const fresh = await opencodeFreshSession(pane, await bottomViewport(paneId), opencodeDb ?? opencodeDatabasePath());
         if (fresh !== null) return await notBegun("opencode-transcript", fresh, { model: null, reasoning_effort: null }, true);
       }
@@ -326,30 +290,12 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
     rememberPaneRead(paneId, resolved.path);
     return await agentDriver("dsh-tui").page(resolved, page);
   }
-  if (resolved.source === "kiro-transcript") {
-    rememberPaneRead(paneId, resolved.path);
-    return await agentDriver("kiro").page(resolved, page);
-  }
   if (resolved.source === "grok-transcript" && resolved.grokDatabase) {
     const answer = await grokUnifiedPage(resolved.path, page);
-    const fresh = await paneTranscript(paneId, codexHome, undefined, devinDbPath, opencodeDb, hermesHome, grokHome, museData);
+    const fresh = await paneTranscript(paneId, codexHome, undefined, opencodeDb, hermesHome, grokHome);
     if (herdrSocketPath() !== socket || rebound(paneId, resolved) || fresh.source !== resolved.source ||
       fresh.path !== resolved.path || fresh.grokDatabase !== resolved.grokDatabase) throw new ConversationUnavailable("no_session_id");
     return answer;
-  }
-  if (resolved.source === "devin-transcript") {
-    try {
-      if (herdrSocketPath() !== socket) throw new ConversationUnavailable("no_session_id");
-      const answer = agentDriver("devin").page(resolved, page);
-      const fresh = await paneTranscript(paneId, codexHome, undefined, devinDbPath, opencodeDb, hermesHome, grokHome, museData);
-      if (fresh.source !== "devin-transcript" || fresh.session !== resolved.session || fresh.path !== resolved.path
-        || fresh.cwd !== resolved.cwd || fresh.binding !== resolved.binding) throw new ConversationUnavailable("no_session_id");
-      rememberPaneDevin(paneId, resolved.session, resolved.cwd, resolved.path);
-      return answer;
-    } catch (error) {
-      if (error instanceof DevinHistoryUnavailable) throw new ConversationUnavailable("transcript_missing");
-      throw error;
-    }
   }
   if (resolved.source === "opencode-transcript") {
     rememberPaneRead(paneId, opencodeReadKey(resolved.path, resolved.session));
@@ -370,26 +316,24 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
   const transcript = resolved;
   const forgetsBefore = forgets;
   const live = (): boolean => herdrSocketPath() === socket && !forgottenSince(paneId, forgetsBefore);
-  let history = null as string | null;
-  let prefix = null as string | null;
+  // before the read: one given up part way keeps what it read of the file until the pane is forgotten
+  rememberPaneRead(paneId, transcript.path);
   // the Agy ledger readSettled authorized (its page handle's file): every read of it below reads only that file
   let ledger = undefined as { dev: number; ino: number } | undefined;
   let answer: RecognizedConversation;
   // what Agy had written before its page is read: a stop its screen shows later is told only if it has written nothing since
-  const agyWritten = transcript.source === "agy-transcript" ? agyWriteStamp(transcript.path) : null;
+  const agyWritten = transcript.source === "agy-transcript" ? await agyWriteStamp(transcript.path) : null;
   try {
-    const settled = await readSettled({ path: transcript.path, checkWindow: transcript.source === "muse-transcript", live, noLinks: transcript.source === "agy-transcript" }, () => {
-      rememberPaneRead(paneId, transcript.path);
+    const settled = await readSettled({ path: transcript.path, live, noLinks: transcript.source === "agy-transcript", source: transcript.source, signal }, () => {
       if (transcript.source === "agy-transcript") {
         const opened = fstatSync(pageFile!.fd);
         ledger = { dev: opened.dev, ino: opened.ino };
         return null;
       }
-      history = transcript.source === "copilot-transcript" ? copilotHistoryIdentity(transcript.path) : null;
-      prefix = history !== null && transcript.source === "copilot-transcript" ? copilotPrefix(paneId, `${transcript.binding}\0${history}`, transcript.path) : null;
-      return transcriptPage(transcript.source, transcript.path, prefix === null ? page : copilotPage(page, prefix), transcript.codexHome ?? codexHome, transcript.piAgentDir, transcript.piSelection);
+      return transcriptPage(transcript.source, transcript.path, page, transcript.codexHome ?? codexHome, transcript.piAgentDir, transcript.piSelection);
     });
-    if (settled === null) throw new ConversationUnavailable("no_session_id");
+    // a page that is gone is told nothing
+    if (settled === null) throw signal?.aborted && live() ? new FileBusyError("the page that asked is gone") : new ConversationUnavailable("no_session_id");
     const readAgy = () => agyTranscriptPage(resolved.path, page, resolved.codexHome ?? codexHome, ledger);
     answer = settled.value ?? await readAgy().catch((error) => {
       if (error instanceof ConversationUnavailable && error.message === "transcript_missing" && live()) return readAgy();
@@ -405,22 +349,22 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
       let writing = false;
       for (const file of [catalog, `${catalog}-wal`]) {
         try {
-          const stat = statSync(file, { throwIfNoEntry: false });
+          const stat = await statOptional(file);
           if (stat === undefined) continue;
           bytes += stat.size;
           const age = Date.now() - stat.mtimeMs;
           writing ||= age >= 0 && age < AGY_WRITE_RACE_MS;
         } catch {}
       }
-      if (!writing || bytes > AGY_CATALOG_BYTES) throw error;
+      if (!writing || (!AGY_READER && bytes > AGY_CATALOG_BYTES)) throw error;
       const fresh = await sessionSnapshot().catch(() => null);
       const pane = fresh?.panes.find((candidate) => candidate.pane_id === paneId);
       if (!live() || pane === undefined) throw new ConversationUnavailable("no_session_id");
-      if (!sameAgyStore(resolved.agy!, await resolveAgyStore(pane))) {
+      if (!sameAgyStore(resolved.agy!, await agyShownStore(pane))) {
         throw paged ? new HistoryChanged() : new ConversationUnavailable("no_session_path");
       }
       let stat: Stats | undefined;
-      try { stat = statSync(resolved.path, { throwIfNoEntry: false }); } catch {}
+      try { stat = await statOptional(resolved.path); } catch {}
       if (!stat?.isFile()) throw paged ? new HistoryChanged() : error;
       const agyPrefix = `${stat.dev.toString(36)}-${stat.ino.toString(36)}-agy-`;
       if ([page.before, page.since, page.from].some((cursor) => cursor !== undefined && !cursor.startsWith(agyPrefix))) {
@@ -433,75 +377,39 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
       }
       throw new ConversationReadPending();
     }
-    if (resolved.source !== "copilot-transcript" || !refused) throw error;
-    // refused before its read (readSettled: the path names another file than the one authorized, as
-    // after a replacement by rename): the history is the one the path names now, as a read beginning
-    // now would bind it, and a cursor from another one has changed history
-    if (prefix === null) {
-      try { history = copilotHistoryIdentity(resolved.path); } catch { throw error; }
-      prefix = copilotPrefix(paneId, `${resolved.binding}\0${history}`, resolved.path);
-      copilotPage(page, prefix);
-    }
-    // Unpaged refreshes otherwise carry no proof of which history is on screen: older
-    // clients without it keep their fail-closed fallback, with no recheck to wait on.
-    if (page.history_id === undefined && !paged) throw error;
-    try {
-      const fresh = await sessionSnapshot();
-      const pane = fresh.panes.find((candidate) => candidate.pane_id === paneId);
-      if (pane === undefined) throw new ConversationUnavailable("no_session_id");
-      // Peer checks await herdr, and either side can switch meanwhile: once every
-      // process is known, read this pane's binding and the peers' claims again with no
-      // herdr call between those reads and the comparison.
-      const peerInfo = new Map<string, Awaited<ReturnType<typeof paneProcessInfo>> | null>();
-      await copilotTranscriptPath(pane, fresh.panes, undefined, peerInfo);
-      const current = await copilotTranscriptPath(pane, fresh.panes, undefined, peerInfo);
-      if (current.path !== resolved.path || current.binding !== resolved.binding || copilotHistoryIdentity(resolved.path) !== history) {
-        throw new ConversationUnavailable("no_session_path");
-      }
-    } catch (cause) {
-      if (cause instanceof ConversationUnavailable && paged) throw new HistoryChanged();
-      throw cause;
-    }
-    if (page.history_id !== undefined && !page.history_id.startsWith(prefix)) throw new HistoryChanged();
-    throw new ConversationReadPending();
+    throw error;
   }
   // settling awaited after the transcript was resolved: a pane bound to another one since (a new session,
   // another agent) has not this answer. A pane seen bound elsewhere meanwhile is refused at once; any
   // other is resolved again (one more resolution per read), since nothing in Ovis may have looked at it,
   // and that resolution's own failure or not-begun session is the answer.
-  if (transcript.source !== "copilot-transcript") {
-    if (!live() || rebound(paneId, transcript)) throw new ConversationUnavailable("no_session_id");
-    let fresh: NativeTranscript;
-    const kimiFreshAfter = transcript.source === "kimi-transcript" ? windowsTableWatermark() : undefined;
-    try {
-      const freshSnapshot = await sessionSnapshot();
-      const freshPane = freshSnapshot.panes.find((candidate) => candidate.pane_id === paneId);
-      const freshKnown = freshPane ? snapshotProcessInfo(freshPane) : undefined;
-      fresh = await withKnownClaudePane(freshPane, () =>
-        paneTranscript(paneId, codexHome, freshSnapshot, devinDbPath, opencodeDb, hermesHome, grokHome, museData, freshKnown, undefined, true, kimiFreshAfter),
-      );
-    } catch (error) {
-      if (error instanceof ConversationNotStarted) return await onNotStarted(error);
-      throw error;
-    }
-    if (fresh.source !== transcript.source || fresh.path !== transcript.path || !live()) throw new ConversationUnavailable("no_session_id");
-    if (transcript.source === "pi-transcript" && fresh.source === "pi-transcript") {
-      if (fresh.piFile !== transcript.piFile || !!fresh.piSelection !== !!transcript.piSelection) throw new ConversationReadPending();
-      if (fresh.piSelection?.generation !== transcript.piSelection?.generation
-        || fresh.piSelection?.leaf !== transcript.piSelection?.leaf) throw new PiBranchMoved();
-    }
-    if (transcript.source === "kimi-transcript" && fresh.source === "kimi-transcript" && transcript.kimiOwner !== fresh.kimiOwner) {
-      throw new ConversationUnavailable("no_session_id");
-    }
+  if (!live() || rebound(paneId, transcript)) throw new ConversationUnavailable("no_session_id");
+  let fresh: NativeTranscript;
+  try {
+    const freshSnapshot = await sessionSnapshot();
+    const freshPane = freshSnapshot.panes.find((candidate) => candidate.pane_id === paneId);
+    const freshKnown = freshPane ? snapshotProcessInfo(freshPane) : undefined;
+    fresh = await withKnownClaudePane(freshPane, () =>
+      paneTranscript(paneId, codexHome, freshSnapshot, opencodeDb, hermesHome, grokHome, freshKnown),
+    );
+  } catch (error) {
+    if (error instanceof ConversationNotStarted) return await onNotStarted(error);
+    throw error;
   }
-  const identity = resolved.source === "agy-transcript" || resolved.source === "copilot-transcript" || resolved.source === "letta-transcript" || resolved.source === "kimi-transcript" ? resolved.path
+  if (fresh.source !== transcript.source || fresh.path !== transcript.path || !live()) throw new ConversationUnavailable("no_session_id");
+  if (transcript.source === "pi-transcript" && fresh.source === "pi-transcript") {
+    if (fresh.piFile !== transcript.piFile || !!fresh.piSelection !== !!transcript.piSelection) throw new ConversationReadPending();
+    if (fresh.piSelection?.generation !== transcript.piSelection?.generation
+      || fresh.piSelection?.leaf !== transcript.piSelection?.leaf) throw new PiBranchMoved();
+  }
+  const identity = resolved.source === "agy-transcript" ? resolved.path
     : resolved.source === "claude-transcript" ? nodePath.basename(resolved.path, ".jsonl")
-    : resolved.source === "pi-transcript" || resolved.source === "cmd-transcript" || resolved.source === "omp-transcript" ? realpathSync(resolved.path) : null;
+    : resolved.source === "pi-transcript" || resolved.source === "omp-transcript" ? realpathSync(resolved.path) : null;
   const status = snapshot.panes.find((pane) => pane.pane_id === paneId)?.agent_status;
   if (resolved.source === "grok-transcript" && answer.turns.length === 0 && page.before === undefined
-    && (status === "working" || status === "blocked")) {
+    && isAgentBusy(status)) {
     let revision: string | null = null;
-    try { revision = grokProjection(resolved.path, statSync(resolved.path)).revision; } catch {}
+    try { revision = grokProjection(resolved.path, await statAsync(resolved.path)).revision; } catch {}
     if (revision === null || revision === "0") throw new ConversationUnavailable("transcript_missing");
   }
   // The ledger records the model only with the next message. The live status row names it at once,
@@ -519,7 +427,7 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
     const onCore = capabilities().attach === "hc";
     agyStopFrom = agyStopScreen(agyViewport!, onCore, agyViewport === "" && onCore ? await paneScrollInfo(paneId).catch(() => undefined) : undefined);
   }
-  if (resolved.agy && !sameAgyStore(resolved.agy, await resolveAgyStore(snapshot.panes.find((pane) => pane.pane_id === paneId)!))) throw new ConversationUnavailable("no_session_path");
+  if (resolved.agy && !sameAgyStore(resolved.agy, await agyShownStore(snapshot.panes.find((pane) => pane.pane_id === paneId)!))) throw new ConversationUnavailable("no_session_path");
   // The screen read waits on herdr. A pane closed or bound to another session meanwhile has not
   // this conversation, nor the model its screen shows now, and nothing is recorded for it.
   if (agyScreen !== null && (!live() || rebound(paneId, transcript))) throw new ConversationUnavailable("no_session_id");
@@ -532,17 +440,21 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
     // That read waits on the core too: the pane is checked again as after the status row's read, whatever the screen
     // shows, the store first, so a pane closed or bound elsewhere during its lookup is refused as well. A conversation
     // with no store known is told no stop: the screen alone cannot say whose it is.
-    if (resolved.agy && !sameAgyStore(resolved.agy, await resolveAgyStore(snapshot.panes.find((pane) => pane.pane_id === paneId)!))) throw new ConversationUnavailable("no_session_path");
+    if (resolved.agy && !sameAgyStore(resolved.agy, await agyShownStore(snapshot.panes.find((pane) => pane.pane_id === paneId)!))) throw new ConversationUnavailable("no_session_path");
     if (!live() || rebound(paneId, transcript)) throw new ConversationUnavailable("no_session_id");
     agyStopped = Boolean(resolved.agy) && agyInterruptedAtRest(screen, isCustomAgyStatusRow);
   }
   // A prompt or a rewind Agy wrote since its page was read is not on that page, and a screen read before Agy drew it
   // still shows the stop: the page then keeps its own activity, and a turn still working is read again.
-  if (agyStopped && (agyWritten === null || agyWriteStamp(resolved.path) !== agyWritten)) agyStopped = false;
+  if (agyStopped && (agyWritten === null || (await agyWriteStamp(resolved.path)) !== agyWritten)) agyStopped = false;
   if (identity !== null) { writtenSessions.add(`${resolved.source}\0${identity}`); rememberPaneSession(paneId, `${resolved.source}\0${identity}`); }
   // a Claude Ovis started tells its permission mode with each hook, also between the prompts its transcript records it
   // with: only for the session this transcript is (another one, resumed or cleared to, has its own)
-  if (resolved.source === "claude-transcript" && identity !== null) answer = withToldMode(answer, toldMode(paneId), identity);
+  if (resolved.source === "claude-transcript" && identity !== null) {
+    rememberClaudePreviewTarget(paneId, identity, resolved.path, answer);
+    answer = withToldMode(answer, toldMode(paneId), identity);
+    answer = withClaudeAccount(answer, resolved.claudeStore);
+  }
   if (resolved.source === "claude-transcript" && identity !== null && answer.metadata.context) {
     const window = readStatuslineContext(userHome(), identity, answer.metadata.model, resolved.path);
     if (window !== null) return {
@@ -553,40 +465,15 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
   }
   if (resolved.source === "codex-transcript") {
     const served = servedStatus(paneId);
+    if (pane) noteCodexChat(paneId, pane.terminal_id, "main");
+    if (pane && !served && resolved.codexHome) rememberCodexPreviewTarget(paneId, pane.terminal_id, socket, resolved.codexHome, resolved.path, answer);
     if (served !== null && rolloutThread(resolved.path) === served.threadId.toLowerCase()) {
       answer = withServedCodex(answer, served.settings, served.model);
     }
   }
-  if (resolved.source === "cmd-transcript") {
-    const herdrAgent = snapshot.agents.find((agent) => agent.pane_id === paneId);
-    const model = typeof herdrAgent?.tokens?.model === "string" ? herdrAgent.tokens.model : null;
-    if (model) return {
-      ...answer,
-      metadata: { ...answer.metadata, model },
-      version: answerVersion(answer.version, model),
-    };
-  }
-  if (resolved.source === "letta-transcript" && resolved.letta) {
-    // Letta's transcript names no model, and /model writes no turn: its local store holds the
-    // setting (lettaLocalSettings).
-    const { store, agent, conversation } = resolved.letta;
-    const settings = lettaLocalSettings(store, agent, conversation);
-    if (settings !== null && (settings.model !== null || settings.reasoning_effort !== null)) return {
-      ...answer,
-      metadata: { ...answer.metadata, ...settings },
-      version: answerVersion(answer.version, `${settings.model}\0${settings.reasoning_effort}`),
-    };
-  }
   if (resolved.source === "grok-transcript") {
-    try { return { ...answer, activity: grokProjection(resolved.path, statSync(resolved.path)).activity }; }
+    try { return { ...answer, activity: grokProjection(resolved.path, await statAsync(resolved.path)).activity }; }
     catch { throw new ConversationUnavailable("transcript_missing"); }
-  }
-  if (prefix !== null && resolved.source === "copilot-transcript") {
-    const pane = snapshot.panes.find((candidate) => candidate.pane_id === paneId)!;
-    const current = await copilotTranscriptPath(pane, snapshot.panes, resolved.peerClaims);
-    if (current.path !== resolved.path || current.binding !== resolved.binding
-      || copilotHistoryIdentity(resolved.path) !== history) throw new HistoryChanged();
-    return bindCopilotAnswer(answer, prefix);
   }
   if (agyScreen !== null) {
     // Enrich the response, never the shared page.
@@ -607,93 +494,17 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
   return answer;
 }
 
-/**
- * A terminal image marker's picture (docs/terminal-images.md): the marker names the pi session that
- * drew it and the digest of what it drew, and the read is bound to both. The pane must be running pi
- * now, on the transcript whose header has that id, and the ref's bytes (a `pi:` tool result's picture,
- * or the `file:` pi drew it from) must have that digest, or there is no image. A pane reused by
- * another session or agent, or a ref reused for other bytes, answers null. A `file:` ref is served
- * only here, never by ref alone (conversationImage).
- */
-export async function piBoundImage(paneId: string, ref: string, binding: { session: string; digest: string }, codexHome?: string, opencodeDb?: string, grokHome?: string): Promise<{ mediaType: string; bytes: Uint8Array<ArrayBuffer> } | null> {
-  const fileRef = parsePiFileRef(ref);
-  if ((!PI_IMAGE_REF.test(ref) && fileRef === null) || !PI_SESSION_ID.test(binding.session) || !IMAGE_DIGEST.test(binding.digest)) return null;
-  const snapshot = await sessionSnapshot();
-  const pane = snapshot.panes.find((candidate) => candidate.pane_id === paneId);
-  if (pane === undefined || typeof pane.cwd !== "string" || pane.cwd.length === 0) return null;
-  let resolved: ResolvedTranscript;
-  try { resolved = await resolveTranscript(pane, pane.cwd, codexHome, snapshot.panes, opencodeDb, undefined, grokHome); }
-  catch (error) { if (error instanceof ConversationUnavailable) return null; throw error; }
-  if (resolved.source !== "pi-transcript") return null;
-  rememberPaneRead(paneId, resolved.path);
-  const transcript = resolved;
-  // the transcript is held to the identity it was authorized with while its header and picture are read
-  return readAuthorized(transcript.path, () => {
-    if (piTranscriptSessionId(transcript.path) !== binding.session) return null;
-    const image = fileRef !== null ? piFileImage(fileRef.path) : piTranscriptImage(transcript.path, ref, transcript.piSelection?.leaf);
-    return image !== null && imageDigest(image.bytes) === binding.digest ? image : null;
-  });
-}
-
-const IMAGE_DIGEST = /^[0-9a-f]{32}$/;
-/** A terminal image marker's digest: the first 32 hex digits of the bytes' SHA-256. */
-export function imageDigest(bytes: Uint8Array): string {
-  return createHash("sha256").update(bytes).digest("hex").slice(0, 32);
-}
-
-/** The bytes a terminal image marker's `file:` ref names may run to (the browser's own bound). */
-export const PI_FILE_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
-
-/**
- * An image file pi drew from a path (a pasted picture): a regular file of at most 8 MiB whose bytes
- * are a PNG, JPEG, GIF or WebP, typed by those bytes, not the name. The caller checks the digest.
- */
-export function piFileImage(path: string): { mediaType: string; bytes: Uint8Array<ArrayBuffer> } | null {
-  let fd: number;
-  try { fd = openSync(path, "r"); } catch { return null; }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size === 0 || stat.size > PI_FILE_IMAGE_MAX_BYTES) return null;
-    const bytes = Buffer.alloc(stat.size);
-    if (readSync(fd, bytes, 0, bytes.length, 0) !== stat.size) return null;
-    const mediaType = imageType(bytes);
-    return mediaType === null ? null : { mediaType, bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length) as Uint8Array<ArrayBuffer> };
-  } catch {
-    return null;
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/** The id in a pi transcript's header record, read bounded; null when the file has none. */
-export function piTranscriptSessionId(path: string): string | null {
-  let fd: number;
-  try { fd = openSync(path, "r"); } catch { return null; }
-  try {
-    const buffer = Buffer.alloc(4096);
-    const size = readSync(fd, buffer, 0, buffer.length, 0);
-    const header = JSON.parse(buffer.subarray(0, size).toString("utf8").split("\n")[0] ?? "") as { type?: unknown; id?: unknown };
-    return header.type === "session" && typeof header.id === "string" ? header.id : null;
-  } catch {
-    return null; // no header, or a header longer than the read
-  } finally {
-    closeSync(fd);
-  }
-}
-
 const TOOL_REF = /^[A-Za-z0-9_:.-]{1,128}$/;
-/**
- * The transcripts whose tool results are pi records (piMessage), named by the provider's own tool
- * call id: an opaque pi id (`call_…|fc_…` and the like), where other agents keep TOOL_REF. Agents
- * with refs of their own (OpenCode, Hermes, Grok, Antigravity, Copilot) check them where they read them.
- */
-const PI_RECORD_SOURCES = new Set<string>(["pi-transcript", "cmd-transcript", "omp-transcript", "omo-transcript", "gjc-transcript"]);
-const toolRefFits = (source: string, ref: string) => PI_RECORD_SOURCES.has(source) ? isPiToolCallId(ref) : TOOL_REF.test(ref);
 const TOOL_OUTPUT_MAX = 2_000_000;
 
-export async function toolOutput(paneId: string, ref: string, codexHome?: string, opencodeDb?: string, hermesHome?: string, grokHome?: string, museData?: string): Promise<string | null> {
-  // TOOL_REF is narrower than a pi id: the source the pane resolves to decides which one it takes
-  if (!isPiToolCallId(ref) && !/^cp[0-9a-f]{16}\.[A-Za-z0-9_:.-]{1,128}(?:@[0-9a-z]+@[0-9a-z]+@[0-9a-f]{32})?$/.test(ref)) return null;
+/** Only Pi-family records use opaque provider ids (including Responses' `call_id|item_id`). */
+function toolRefFits(source: RecognizedConversation["source"], ref: string): boolean {
+  return source === "pi-transcript" || source === "omp-transcript" || source === "omo-transcript" ? isPiToolCallId(ref) : TOOL_REF.test(ref);
+}
+
+export async function toolOutput(paneId: string, ref: string, codexHome?: string, opencodeDb?: string, hermesHome?: string, grokHome?: string): Promise<string | null> {
+  // Before resolution we only know the outer bound. Enforce the agent's own grammar below.
+  if (!isPiToolCallId(ref)) return null;
   const socket = herdrSocketPath();
   const forgetsBefore = forgets;
   const live = (): boolean => herdrSocketPath() === socket && !forgottenSince(paneId, forgetsBefore);
@@ -701,87 +512,45 @@ export async function toolOutput(paneId: string, ref: string, codexHome?: string
   const pane = snapshot.panes.find((candidate) => candidate.pane_id === paneId);
   if (pane === undefined || typeof pane.cwd !== "string" || pane.cwd.length === 0) return null;
   const cwd = pane.cwd;
-  let resolved: ResolvedTranscript;
+  let resolved: NativeTranscript;
   const known = snapshotProcessInfo(pane);
-  try { resolved = noteBinding(paneId, await withKnownClaudePane(pane, () => resolveTranscript(pane, cwd, codexHome, snapshot.panes, opencodeDb, hermesHome, grokHome, museData, known, undefined, true, windowsTableWatermark()))); }
+  try { resolved = noteBinding(paneId, await withKnownClaudePane(pane, () => resolveTranscript(pane, cwd, codexHome, snapshot.panes, opencodeDb, hermesHome, grokHome, known))); }
   catch (error) { if (error instanceof ConversationUnavailable) return null; throw error; }
-  // a Copilot ref carries this server's prefix, checked below; its native id is checked where it is read
-  if (resolved.source !== "copilot-transcript" && !toolRefFits(resolved.source, ref)) return null;
+  if (!toolRefFits(resolved.source, ref)) return null;
   if (resolved.source === "opencode-transcript") {
     const output = opencodeToolOutput(resolved.path, resolved.session, ref);
     return output !== null && output.length > TOOL_OUTPUT_MAX ? `${output.slice(0, TOOL_OUTPUT_MAX)}\n… trimmed` : output;
   }
   if (!live()) return null;
   rememberPaneRead(paneId, resolved.path);
-  if (resolved.source === "gemini-transcript") return geminiToolOutput(resolved.path, ref, TOOL_OUTPUT_MAX);
   if (resolved.source === "dsh-transcript") return await dshToolOutput(resolved, ref);
-  if (resolved.source === "kiro-transcript") return await kiroToolOutput(resolved, ref);
   if (resolved.source === "grok-transcript" && resolved.grokDatabase) return null;
   if (resolved.source === "hermes-transcript") return hermesToolOutput(resolved.sessionId, resolved.path, ref, TOOL_OUTPUT_MAX);
   const transcript = resolved;
-  const lookup = (): string | null => {
-    let nativeRef = ref;
-    if (transcript.source === "copilot-transcript") {
-      let history: string;
-      try { history = copilotHistoryIdentity(transcript.path); } catch { return null; }
-      const prefix = copilotPrefix(paneId, `${transcript.binding}\0${history}`, transcript.path);
-      if (!ref.startsWith(prefix)) return null;
-      nativeRef = ref.slice(prefix.length);
-      if (!nativeRef.includes("@")) return null;
-    }
-    return transcript.source === "agy-transcript" || transcript.source === "letta-transcript" ? null
-      : transcriptToolOutput(transcript.source, transcript.path, nativeRef, transcript.codexHome ?? codexHome, transcript.piSelection?.leaf);
-  };
+  const lookup = (): string | null => transcript.source === "agy-transcript" ? null
+    : transcriptToolOutput(transcript.source, transcript.path, ref, transcript.codexHome ?? codexHome, transcript.piSelection?.leaf);
   let output: string | null;
-  if (resolved.source === "copilot-transcript" || resolved.source === "omo-transcript") {
+  if (resolved.source === "omo-transcript") {
     let settled: { value: string | null } | null;
-    try { settled = await readSettled({ path: resolved.path, checkWindow: false, live }, lookup); }
+    try { settled = await readSettled({ path: resolved.path, live }, lookup); }
     catch (error) { if (error instanceof ConversationUnavailable || error instanceof ConversationReadPending) return null; throw error; }
     // a pane bound to another transcript while this settled (another OmO session) has not this output:
     // one seen bound elsewhere is refused at once, any other resolved again.
     if (settled === null || rebound(paneId, transcript)) return null;
-    if (transcript.source === "omo-transcript") {
-      let fresh: NativeTranscript;
-      try { fresh = await paneTranscript(paneId, codexHome, undefined, undefined, opencodeDb, hermesHome, grokHome, museData); }
-      catch (error) { if (error instanceof ConversationUnavailable) return null; throw error; }
-      if (fresh.source !== transcript.source || fresh.path !== transcript.path || rebound(paneId, transcript)) return null;
-    }
-    output = settled.value;
-  } else if (resolved.source === "pi-transcript" || resolved.source === "cmd-transcript" || resolved.source === "codex-transcript") {
-    output = readAuthorized(resolved.path, lookup);
-  } else if (resolved.source === "letta-transcript") {
-    // scanned on a file thread, which reads only the file the path names as the lookup begins: one long line
-    // took this thread, which answers every other request and terminal, for seconds (#3326).
-    const authorized = TOOL_REF.test(ref) ? authorizedFile(resolved.path) : null;
-    output = authorized === null ? null : await lettaToolOutputOffThread(resolved.path, ref, authorized, TOOL_OUTPUT_MAX);
-    if (output !== null) {
-      if (rebound(paneId, transcript)) return null;
-      let fresh: NativeTranscript;
-      try { fresh = await paneTranscript(paneId, codexHome, undefined, undefined, opencodeDb, hermesHome, grokHome, museData); }
-      catch (error) { if (error instanceof ConversationUnavailable) return null; throw error; }
-      if (fresh.source !== transcript.source || fresh.path !== transcript.path || rebound(paneId, transcript)) return null;
-    }
-  } else output = resolved.source === "agy-transcript" ? await agyToolOutput(resolved.path, ref) : lookup();
-  if (resolved.source === "kimi-transcript" && output !== null) {
-    if (rebound(paneId, transcript)) return null;
     let fresh: NativeTranscript;
-    try { fresh = await paneTranscript(paneId, codexHome, undefined, undefined, opencodeDb, hermesHome, grokHome, museData, undefined, undefined, true, windowsTableWatermark()); }
+    try { fresh = await paneTranscript(paneId, codexHome, undefined, opencodeDb, hermesHome, grokHome); }
     catch (error) { if (error instanceof ConversationUnavailable) return null; throw error; }
-    if (fresh.source !== transcript.source || fresh.path !== transcript.path || fresh.kimiOwner !== transcript.kimiOwner || rebound(paneId, transcript)) return null;
-  }
-  if (resolved.agy && !sameAgyStore(resolved.agy, await resolveAgyStore(pane))) return null;
-  if (resolved.source === "copilot-transcript") {
-    const current = await copilotTranscriptPath(pane, snapshot.panes, resolved.peerClaims).catch(() => null);
-    if (current?.path !== resolved.path || current.binding !== resolved.binding) return null;
-    try {
-      if (!ref.startsWith(copilotPrefix(paneId, `${resolved.binding}\0${copilotHistoryIdentity(resolved.path)}`, resolved.path))) return null;
-    } catch { return null; }
-  }
+    if (fresh.source !== transcript.source || fresh.path !== transcript.path || rebound(paneId, transcript)) return null;
+    output = settled.value;
+  } else if (resolved.source === "pi-transcript" || resolved.source === "codex-transcript") {
+    output = readAuthorized(resolved.path, lookup);
+  } else output = resolved.source === "agy-transcript" ? await agyToolOutput(resolved.path, ref) : lookup();
+  if (resolved.agy && !sameAgyStore(resolved.agy, await agyShownStore(pane))) return null;
   return live() ? output : null;
 }
 
-export function transcriptToolOutput(source: Exclude<StreamSource, "agy-transcript" | "letta-transcript">, path: string, ref: string, codexHome?: string, piLeaf?: string): string | null {
-  if (!toolRefFits(source, ref) && !(source === "copilot-transcript" && /^[A-Za-z0-9_:.-]{1,128}@[0-9a-z]+@[0-9a-z]+@[0-9a-f]{32}$/.test(ref))) return null;
+export function transcriptToolOutput(source: Exclude<StreamSource, "agy-transcript">, path: string, ref: string, codexHome?: string, piLeaf?: string): string | null {
+  if (!toolRefFits(source, ref)) return null;
   if (source === "codex-transcript") {
     let segments: ReturnType<typeof codexHistorySegments>;
     try { segments = codexHistorySegments(path, codexHome); } catch { return null; }
@@ -803,12 +572,7 @@ export function transcriptToolOutput(source: Exclude<StreamSource, "agy-transcri
   }
   // each open of the log is held to the file the path names as the lookup begins (readAuthorized)
   if (source === "grok-transcript") return readAuthorized(path, () => grokToolOutput(path, ref));
-  if (source === "muse-transcript") {
-    const output = readAuthorized(path, () => museToolOutput(path, ref));
-    return output !== null && output.length > TOOL_OUTPUT_MAX ? `${output.slice(0, TOOL_OUTPUT_MAX)}\n… trimmed` : output;
-  }
-  if (source === "pi-transcript" || source === "cmd-transcript") return piToolOutput(path, ref, piLeaf);
-  if (source === "kimi-transcript") return readAuthorized(path, () => kimiToolOutput(path, ref, TOOL_OUTPUT_MAX));
+  if (source === "pi-transcript") return piToolOutput(path, ref, piLeaf);
   if (source === "omo-transcript") {
     try {
       const stream = transcriptStream(source, path, statSync(path), codexHome ?? defaultCodexHome());
@@ -851,13 +615,6 @@ export function transcriptToolOutput(source: Exclude<StreamSource, "agy-transcri
       return output;
     } catch { return null; }
   }
-  if (source === "copilot-transcript") {
-    let fd: number;
-    try { fd = openCopilotFile(path); } catch { return null; }
-    try {
-      return ref.includes("@") ? copilotOffsetOutput(fd, ref, TOOL_OUTPUT_MAX) : copilotOutput(fd, ref, TOOL_OUTPUT_MAX);
-    } finally { closeSync(fd); }
-  }
   return readAuthorized(path, () => {
     let fd: number;
     try { fd = openBound(path); } catch { return null; }
@@ -873,19 +630,14 @@ export function transcriptToolOutput(source: Exclude<StreamSource, "agy-transcri
  * never showed, so the branch is read the way the conversation is.
  */
 function piToolOutput(path: string, ref: string, leaf?: string): string | null {
-  let size: number;
-  try { size = statSync(path).size; } catch { return null; }
-  const needle = JSON.stringify(ref);
   let output: string | null = null;
-  for (const line of piBranchRecords(path, size, leaf)) {
-    if (line.includes("context_clear")) {
-      let entry: unknown;
-      try { entry = JSON.parse(line); } catch { continue; }
-      if (isContextClear(entry, "pi-transcript")) { output = null; continue; }
-    }
-    if (output === null && line.includes(needle)) output = outputInText("pi-transcript", line, ref);
+  for (const entry of piAssetRecords(path, ref, leaf)) {
+    if (isContextClear(entry, "pi-transcript")) { output = null; continue; }
+    if (output !== null) continue;
+    const message = piMessage(entry);
+    if (message) output = piResults(message).find((result) => result.id === ref)?.text ?? null;
   }
-  return output;
+  return output !== null && output.length > TOOL_OUTPUT_MAX ? `${output.slice(0, TOOL_OUTPUT_MAX)}\n… trimmed` : output;
 }
 
 function outputInText(source: RecognizedConversation["source"], text: string, ref: string): string | null {

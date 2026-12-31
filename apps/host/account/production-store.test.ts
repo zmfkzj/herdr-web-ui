@@ -4,28 +4,23 @@
  * sign-in, a write's notice, a response or an older app's answer fails here.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { key, type Key } from "../services/access/device-store.fixture.ts";
+import { ACCOUNT } from "./account-devices.test-helpers.ts";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { accountDeviceId, exportAccountKey, newRecordId, signSafetyRecord } from "../../../packages/crypto/account-records.ts";
+import { accountDeviceId, newRecordId, signSafetyRecord } from "../../../packages/crypto/account-records.ts";
 import type { DeviceStore } from "../services/access/devices.ts";
 import { rotateRelayIdentity } from "../relay/identity.ts";
 import { relayConnection, relayFixture } from "../relay/test-helpers.ts";
 
-const ACCOUNT = "acct_1";
 const fixtures: ReturnType<typeof relayFixture>[] = [];
 const dirs: string[] = [];
 afterEach(async () => {
   for (const fixture of fixtures.splice(0)) await fixture.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-
-interface Key { keys: CryptoKeyPair; spki: string }
-async function key(): Promise<Key> {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  return { keys, spki: await exportAccountKey(keys.publicKey) };
-}
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
@@ -265,10 +260,20 @@ describe("the JSON older and current apps read", () => {
     });
   });
 
+  test("a device in both files is one member", async () => {
+    const both = await key(), other = await key();
+    const { devices } = pcWith((dir) => {
+      const serverId = rotateRelayIdentity(dir).server_id;
+      file(dir, "devices.json", { gate_closed_at: ago(30), devices: [row("a000000000000003", { relay_public_key: both.spki, account: ACCOUNT, added_by: "a000000000000002" })] });
+      file(dir, "account-devices.json", { v: 1, account: ACCOUNT, server_id: serverId, snapshot: "1".padStart(32, "0"), version: 1, devices: [listedRow(serverId, both, 1, "live"), listedRow(serverId, other, 2, "live")] });
+    });
+    expect(devices.accountRows().members).toBe(2);
+  });
+
   test("GET /api/account/status on this PC", async () => {
     const { fixture, names } = await accountPc();
     expect(steady(await (await fetch(`http://127.0.0.1:${fixture.app.port}/api/account/status`)).json(), names)).toEqual({
-      account: ACCOUNT, pc_add_from_account: true, members: 1, unlinked: ["a000000000000001"], own_word: [],
+      account: ACCOUNT, pc_add_from_account: true, members: 2, unlinked: ["a000000000000001"], own_word: [],
       removals: [], adds: [], blocked: ["<revoked>"], enrolling: false, blocked_all: false,
       mailbox: { last_pull_at: null, error: null }, waiting_for_add: false,
     });
@@ -281,7 +286,7 @@ describe("what an older app still sends is answered as today", () => {
       signed_at: new Date().toISOString(), nonce: newRecordId() }, k.member.keys.privateKey);
   }
 
-  test("a notice acknowledgement and a Not me on the events socket: no answer to the first, record_invalid to the second, and the socket stays open", async () => {
+  test("retired notice frames on the events socket are ignored and the socket stays open", async () => {
     const { fixture, devices, k } = await accountPc();
     const block = await notMe(k);
     const socket = new WebSocket(`ws://127.0.0.1:${fixture.app.port}/ws`, { headers: { cookie: "ovis_device=c000000000000001" } } as unknown as string[]);
@@ -305,8 +310,7 @@ describe("what an older app still sends is answered as today", () => {
         };
       });
       expect({ replies, open: socket.readyState === WebSocket.OPEN, target: devices.has("a000000000000001") }).toEqual({
-        replies: [{ type: "notice-answer-result", id: "n1", receipts: [{ id: block.id, outcome: "refused", reason: "record_invalid" }] }],
-        open: true, target: true,
+        replies: [], open: true, target: true,
       });
     } finally { socket.close(); }
   });
@@ -320,7 +324,7 @@ describe("what an older app still sends is answered as today", () => {
     void request.stream.sendBody(new Response(JSON.stringify({ records: [block] })).body!).catch(() => {});
     const response = await request.response;
     expect({ status: response.status, body: await response.json(), target: devices.has("a000000000000001") }).toEqual({
-      status: 200, body: { results: [], receipts: [{ id: block.id, outcome: "refused", reason: "record_invalid" }] }, target: true,
+      status: 200, body: { results: [{ id: block.id, outcome: "refused", code: "record_invalid" }] }, target: true,
     });
   });
 });

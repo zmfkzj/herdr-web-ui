@@ -1,5 +1,4 @@
 ### Fixed
-- `bun run build:remote` works again without `HERDR_BUNDLE_PTY_SIDECAR`: a Linux or macOS bundle
-  takes the Rust PTY host the release built from the checkout's crate sources, checked against the
-  release's SHA-256 manifest, and builds it from those sources when no release has it and the PC
-  can run it. A named host is still taken as it is.
+- `bun run build:remote` builds the native Rust PTY host locally from the locked crate sources
+  without downloading a release. For another platform, name a local build with
+  `HERDR_BUNDLE_PTY_SIDECAR`. The bundle builder checks the target architecture.

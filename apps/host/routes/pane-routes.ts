@@ -1,19 +1,19 @@
 /** The dispatcher in index.ts runs the access gate first. */
 import type { AgentController, AgentStores, PaneInput } from "../core/index.ts";
 import type { AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource, ServerMessage } from "../../../packages/protocol/protocol.ts";
+import { PI_IMAGE_DIGEST, PI_SESSION_HEADER, PI_SESSION_ID } from "../../../packages/protocol/terminal-images.ts";
+import type { ServerOptions } from "./server-options.ts";
 import { paneDocuments, paneFiles } from "../services/files/files.ts";
-import { FILE_POLICY } from "../services/files/file-view.ts";
+import { FILE_POLICY, serverFileScope } from "../services/files/file-view.ts";
 import { badRequest, conflictResponse, isCount, isJsonObject, jsonResponse, readJsonObject, requestIdContext, setRequestRoute } from "../platform/http.ts";
 import { errorResponse, layoutResponse, requestFault, wordedHeaders } from "../herdr/worded-errors.ts";
-import { ConversationReadPending, ConversationUnavailable, HistoryChanged, piBoundImage, toolOutput, type ConversationPage } from "../panes/conversation.ts";
+import { ConversationReadPending, ConversationUnavailable, HistoryChanged, toolOutput, type ConversationPage } from "../panes/conversation.ts";
 import { conversationImage } from "../panes/transcript-images.ts";
-import { PI_SESSION_HEADER, PI_SESSION_ID } from "../../../packages/protocol/terminal-images.ts";
-import { copilotRecoverable, unavailableReason } from "../agents/common/conversation-shared.ts";
+import { piBoundImage } from "../services/terminal-images.ts";
+import { unavailableReason } from "../agents/common/conversation-shared.ts";
 import { MAX_SEARCH_QUERY, searchPattern, type ConversationSearchResponse } from "../../../packages/protocol/conversation-search.ts";
-import { PANE_SUMMARY_DEADLINE_MS, PANE_SUMMARY_KEEP_MS, PANE_SUMMARY_MAX_IDS, PANE_SUMMARY_PANE_MS, summaryOf, type PaneSummaries, type PaneSummary } from "../../../packages/protocol/pane-summary.ts";
 import { searchConversationPages } from "../panes/conversation-search.ts";
 import { OPENCODE_TOOL_REF } from "../agents/opencode/opencode.ts";
-import { DevinHistoryChanged } from "../agents/devin/devin.ts";
 import { HerdrError, integrationList, layoutSetSplitRatio, paneClear, paneFind, paneFocus, paneGet, paneMoveBeside, paneRead, paneRename, paneResize, paneScroll, paneScrollInfo, paneSelectionRead, paneSplit, paneSwap, paneSwapWith, paneZoom } from "../herdr/client.ts";
 import { paneContext } from "../agents/common/pane-context.ts";
 import { capabilities } from "../runtime/capabilities.ts";
@@ -26,52 +26,8 @@ import type { ApprovalHub } from "../approvals/hub.ts";
 
 const conversationDiagnostics = new ConversationDiagnostics();
 
-const PANE_SUMMARY_CONCURRENCY = 6;
-const PANE_SUMMARY_CACHE_MAX = 128;
-
-interface SummaryReadEntry {
-  read: Promise<PaneSummary | null | undefined>;
-  startedAt: number;
-  waiting: number;
-  leftBehind: boolean;
-}
-interface SummaryStore {
-  readonly reads: Map<string, SummaryReadEntry>;
-  readonly cache: Map<string, { value: PaneSummary | null; settledAt: number }>;
-}
-const summaryStores = new WeakMap<AgentController, SummaryStore>();
-
-function summaryStoreFor(agents: AgentController): SummaryStore {
-  let store = summaryStores.get(agents);
-  if (!store) {
-    store = { reads: new Map(), cache: new Map() };
-    summaryStores.set(agents, store);
-  }
-  return store;
-}
-
-export function clearPaneSummaryCacheForTests(agents: AgentController): void {
-  const store = summaryStores.get(agents);
-  store?.reads.clear();
-  store?.cache.clear();
-}
-
-function invalidatePaneSummary(agents: AgentController, paneId: string): void {
-  summaryStores.get(agents)?.cache.delete(paneId);
-}
-
-function cachePaneSummary(store: SummaryStore, paneId: string, value: PaneSummary | null, settledAt: number): void {
-  store.cache.delete(paneId);
-  store.cache.set(paneId, { value, settledAt });
-  while (store.cache.size > PANE_SUMMARY_CACHE_MAX) {
-    const oldest = store.cache.keys().next().value;
-    if (oldest === undefined) break;
-    store.cache.delete(oldest);
-  }
-}
-
 const INTEGRATION_BOUND = new Set(["opencode", "grok"]);
-const READ_AGENTS = new Set(["claude", "codex", "pi", "omp", "omo", "gjc", "dsh", "dsh-tui", "kiro", "copilot", "grok", "agy", "gemini", "muse", "letta", "kimi", "kimi-code", "devin", "opencode", "hermes", "cmd", "prime-agent"]);
+const READ_AGENTS = new Set(["claude", "codex", "pi", "omp", "omo", "dsh", "dsh-tui", "grok", "agy", "opencode", "hermes"]);
 const LOOK_MS = 2000;
 const INTEGRATION_LIST_TTL_MS = 30_000;
 let integrations: { at: number; list: Promise<Awaited<ReturnType<typeof integrationList>>> } | null = null;
@@ -81,7 +37,6 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   try {
     const pane = await paneGet(paneId, undefined, LOOK_MS);
     const agent = typeof pane.agent === "string" ? pane.agent : null;
-    if (agent === "copilot") return undefined;
     if (reason === "unreadable") return reason;
     if (reason === "no_reader") return agent === null || READ_AGENTS.has(agent) ? undefined : reason;
     if (agent === null || !INTEGRATION_BOUND.has(agent) || pane.agent_session) return reason;
@@ -95,7 +50,9 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = AgentStores & PaneInput & { approvals?: Pick<ApprovalHub, "contextOf">; broadcastAll?: (message: ServerMessage) => void };
+export type PaneStores = AgentStores & PaneInput & Pick<ServerOptions, "stateDir" | "siblingStateDir" | "localFiles"> & {
+  approvals?: Pick<ApprovalHub, "contextOf">; tellsAccount?: (usageKey: string) => boolean; broadcastAll?: (message: ServerMessage) => void;
+};
 
 /** the sides herdr's pane.swap and pane.resize take, and a move's side of its target; anything else is refused before the RPC, which would answer invalid_request */
 const isPaneDirection = (value: unknown): value is PaneDirection => value === "left" || value === "right" || value === "up" || value === "down";
@@ -304,9 +261,9 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     const historyId = url.searchParams.get("history_id") ?? undefined;
     try {
       const read = (page: ConversationPage) => agents.conversation(paneId, page);
-      return jsonResponse(await searchConversationPages(read, pattern, { before, historyId }), 200, { "cache-control": "no-store" });
+      return jsonResponse(await searchConversationPages(read, pattern, { before, historyId, signal: request.signal }), 200, { "cache-control": "no-store" });
     } catch (error) {
-      if (error instanceof HistoryChanged || error instanceof DevinHistoryChanged) return jsonResponse({ error: { code: "history_changed", message: error.message } }, 409);
+      if (error instanceof HistoryChanged) return jsonResponse({ error: { code: "history_changed", message: error.message } }, 409);
       if (error instanceof ConversationReadPending) return jsonResponse({ error: { code: "conversation_read_pending", message: error.message } }, 503, { "cache-control": "no-store" });
       if (error instanceof ConversationUnavailable) return jsonResponse({ matches: [], cursor: null } satisfies ConversationSearchResponse, 200, { "cache-control": "no-store" });
       return errorResponse(error);
@@ -319,7 +276,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     const ref = url.searchParams.get("ref");
     if (!paneId || !ref) return badRequest("missing_parameter", "pane_id and ref query parameters are required");
     try {
-      const output = await toolOutput(paneId, ref, options.codexHome, options.opencodeDb, options.hermesHome, options.grokHome, options.museData);
+      const output = await toolOutput(paneId, ref, options.codexHome, options.opencodeDb, options.hermesHome, options.grokHome);
       if (output === null) return jsonResponse({ error: { code: "output_not_found", message: "no such tool call in this pane's conversation" } }, 404);
       // a tool call's id names its output for good; OpenCode's ref names a place in a row it rewrites in place
       const cacheControl = (OPENCODE_TOOL_REF.test(ref) || /^grok:/.test(ref)) ? "private, no-store" : "private, max-age=86400, immutable";
@@ -334,108 +291,29 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     const paneId = url.searchParams.get("pane_id");
     const ref = url.searchParams.get("ref");
     if (!paneId || !ref) return badRequest("missing_parameter", "pane_id and ref query parameters are required");
-    // a terminal image marker names the pi session that drew it and the digest of the picture
-    // (docs/terminal-images.md); both or neither
-    const session = url.searchParams.get("session") ?? undefined;
-    const digest = url.searchParams.get("digest") ?? undefined;
-    if ((session === undefined) !== (digest === undefined)) return badRequest("missing_parameter", "session and digest go together");
-    if (session !== undefined && !PI_SESSION_ID.test(session)) return badRequest("invalid_session", "session must be a pi session id");
-    if (digest !== undefined && !/^[0-9a-f]{32}$/.test(digest)) return badRequest("invalid_digest", "digest must be 32 lowercase hex digits");
+    // A marker names both the session that drew it and the digest of what it drew. Never fall
+    // back to an ordinary Chat read on a partial, malformed or stale binding.
+    const session = url.searchParams.get("session");
+    const digest = url.searchParams.get("digest");
+    if ((session === null) !== (digest === null)) return badRequest("missing_parameter", "session and digest go together");
+    if (session !== null && !PI_SESSION_ID.test(session)) return badRequest("invalid_session", "session must be a pi session id");
+    if (digest !== null && !PI_IMAGE_DIGEST.test(digest)) return badRequest("invalid_digest", "digest must be 32 lowercase hex digits");
     try {
-      const image = session !== undefined && digest !== undefined
-        ? await piBoundImage(paneId, ref, { session, digest }, options.codexHome, options.opencodeDb, options.grokHome)
+      const image = session !== null && digest !== null
+        ? await piBoundImage(paneId, ref, { session, digest }, options.localFiles === false ? null : serverFileScope(options))
         : await conversationImage(paneId, ref, options.codexHome, options.opencodeDb, options.grokHome);
       if (image === null) return jsonResponse({ error: { code: "image_not_found", message: "no such image in this pane's conversation" } }, 404);
-      // Claude and pi embed immutable bytes, omp, Grok and Copilot name a picture by its digest, and Agy by its step's
+      // Claude and pi embed immutable bytes, omp and Grok name a picture by its digest, and Agy by its step's
       // line digest (`agy-media:`, a file Agy writes once into the session's media/); Codex files and
       // OpenCode tool-image ordinals can change, and a Codex tool's picture (`codex-tool:`) loads with its row.
-      // A session-bound read is an answer about the pane's current session, which can change.
-      const cacheControl = session !== undefined || ref.startsWith("codex-") || ref.startsWith("opencode:") ? "private, no-store" : "private, max-age=86400, immutable";
-      const headers: Record<string, string> = { "content-type": image.mediaType, "cache-control": cacheControl, "x-content-type-options": "nosniff", "content-security-policy": FILE_POLICY };
-      if (session !== undefined) headers[PI_SESSION_HEADER] = session;
+      // A bound read attests the current session, which can change even under the same URL.
+      const cacheControl = session !== null || ref.startsWith("codex-") || ref.startsWith("opencode:") ? "private, no-store" : "private, max-age=86400, immutable";
+      const headers = new Headers({ "content-type": image.mediaType, "cache-control": cacheControl, "x-content-type-options": "nosniff", "content-security-policy": FILE_POLICY });
+      if (session !== null) headers.set(PI_SESSION_HEADER, session);
       return new Response(image.bytes, { headers });
     } catch (error) {
       return errorResponse(error);
     }
-  }
-
-  if (pathname === "/api/pane/summary") {
-    setRequestRoute(pathname);
-    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
-    const paneIds = [...new Set(url.searchParams.getAll("pane_id").filter((id) => id.trim() !== ""))];
-    if (paneIds.length === 0) return badRequest("missing_pane_id", "pane_id query parameter is required");
-    if (paneIds.length > PANE_SUMMARY_MAX_IDS) return badRequest("too_many_panes", `at most ${PANE_SUMMARY_MAX_IDS} pane_id values`);
-    // no prototype: a pane id such as `__proto__` is a key like any other
-    const summaries: PaneSummaries["summaries"] = Object.create(null);
-    const deadline = Date.now() + PANE_SUMMARY_DEADLINE_MS;
-    let leave = (): void => {};
-    const gone = new Promise<"gone">((resolve) => { leave = () => resolve("gone"); });
-    if (request.signal.aborted) leave(); else request.signal.addEventListener("abort", leave, { once: true });
-    const store = summaryStoreFor(agents);
-    const nowStart = Date.now();
-    for (const [paneId, entry] of store.cache) if (nowStart - entry.settledAt >= PANE_SUMMARY_KEEP_MS) store.cache.delete(paneId);
-    const results = new Array<PaneSummary | null | undefined>(paneIds.length);
-    let nextIndex = 0;
-    try {
-      const worker = async (): Promise<void> => {
-        for (;;) {
-          if (request.signal.aborted) return;
-          const index = nextIndex;
-          if (index >= paneIds.length) return;
-          const now = Date.now();
-          const left = deadline - now;
-          if (left <= 0) return;
-          nextIndex = index + 1;
-          const paneId = paneIds[index]!;
-          const cached = store.cache.get(paneId);
-          if (cached !== undefined) {
-            if (now - cached.settledAt < PANE_SUMMARY_KEEP_MS) {
-              store.cache.delete(paneId);
-              store.cache.set(paneId, cached);
-              results[index] = cached.value;
-              continue;
-            }
-            store.cache.delete(paneId);
-          }
-          const running = store.reads.get(paneId);
-          let entry: SummaryReadEntry;
-          if (running !== undefined && now - running.startedAt < PANE_SUMMARY_DEADLINE_MS) entry = running;
-          else {
-            const started: SummaryReadEntry = {
-              read: agents.conversation(paneId, { prompts: 1 })
-                .then((conversation) => summaryOf(conversation.turns))
-                .catch((error: unknown) => error instanceof ConversationUnavailable ? null : undefined)
-                .then((value) => {
-                  if (store.reads.get(paneId) === started) {
-                    if (value !== undefined) cachePaneSummary(store, paneId, value, Date.now());
-                    store.reads.delete(paneId);
-                  }
-                  return value;
-                }),
-              startedAt: now, waiting: 0, leftBehind: false,
-            };
-            store.reads.set(paneId, started);
-            entry = started;
-          }
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const late = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), Math.min(PANE_SUMMARY_PANE_MS, left)); });
-          entry.waiting++;
-          const summary = await Promise.race([entry.read, late, gone]);
-          entry.waiting--;
-          clearTimeout(timer);
-          if (summary === "late" || summary === "gone") entry.leftBehind = true;
-          if (summary === "gone") return;
-          if (summary === "late" || summary === undefined) continue;
-          results[index] = summary;
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(PANE_SUMMARY_CONCURRENCY, paneIds.length) }, () => worker()));
-    } finally {
-      request.signal.removeEventListener("abort", leave);
-    }
-    for (let i = 0; i < paneIds.length; i++) if (results[i] !== undefined) summaries[paneIds[i]!] = results[i]!;
-    const skipped = nextIndex < paneIds.length ? paneIds.slice(nextIndex) : undefined;
-    return jsonResponse({ server_time: new Date().toISOString(), summaries, skipped } satisfies PaneSummaries, 200, { "cache-control": "no-store" });
   }
 
   if (pathname === "/api/pane/conversation") {
@@ -450,7 +328,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
       prompts: pagePromptsOf(url.searchParams.get("prompts")),
     };
     try {
-      const { version, ...conversation } = await agents.conversation(paneId, page);
+      const { version, usage_key: account, ...conversation } = await agents.conversation(paneId, page, request.signal);
       conversationDiagnostics.recovered(paneId, requestIdContext.getStore()?.id);
       // The live extension knows the current window and fill, which the session file does not record together.
       // Only read omp's status bar if its extension has never reported. An unknown sample leaves the file as-is.
@@ -464,25 +342,25 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
         context = reported === undefined ? screen : reported;
       }
       context ??= null;
-      const answer = context === null ? conversation
-        : { ...conversation, metadata: { ...(conversation.metadata ?? { model: null, reasoning_effort: null }), context } };
+      const usage_key = account !== undefined && options.tellsAccount?.(account) === true ? account : undefined;
+      const answer = context === null && usage_key === undefined ? conversation
+        : { ...conversation, metadata: { ...(conversation.metadata ?? { model: null, reasoning_effort: null }), ...(context === null ? {} : { context }), ...(usage_key === undefined ? {} : { usage_key }) } };
       // no-store keeps the browser's own cache out of it, so the chat sees the 304.
-      const etag = `W/"${version}${context === null ? "" : `-ctx${context.used}:${context.window}`}"`;
+      const etag = `W/"${version}${context === null ? "" : `-ctx${context.used}:${context.window}`}${usage_key === undefined ? "" : `-${usage_key}`}"`;
       const serverTime = new Date().toISOString();
       const headers = { etag, "cache-control": "no-store", "x-server-time": serverTime };
       if (request.headers.get("if-none-match")?.replace(/^W\//, "") === etag.slice(2)) return new Response(null, { status: 304, headers });
       return jsonResponse({ ...answer, server_time: serverTime }, 200, headers);
     } catch (error) {
-      if (error instanceof HistoryChanged || error instanceof DevinHistoryChanged) return jsonResponse({ error: { code: "history_changed", message: error.message } }, 409);
+      if (error instanceof HistoryChanged) return jsonResponse({ error: { code: "history_changed", message: error.message } }, 409);
       if (error instanceof ConversationReadPending) {
         conversationDiagnostics.unavailable(paneId, error, requestIdContext.getStore()?.id);
         return jsonResponse({ error: { code: "conversation_read_pending", message: error.message } }, 503, { "cache-control": "no-store" });
       }
       if (error instanceof ConversationUnavailable) {
         conversationDiagnostics.unavailable(paneId, error, requestIdContext.getStore()?.id);
-        const recovery = page.history_id !== undefined && copilotRecoverable(error.diagnostic) ? { recovery: "waiting" } : {};
         const unavailable = await paneReason(paneId, unavailableReason(error));
-        return jsonResponse({ source: "scrollback", turns: [], ...recovery, ...(error.hint ? { hint: error.hint } : {}), ...(unavailable ? { unavailable } : {}), ...(error.screen ? { metadata: error.screen, screen: true } : {}) });
+        return jsonResponse({ source: "scrollback", turns: [], ...(unavailable ? { unavailable } : {}), ...(error.screen ? { metadata: error.screen, screen: true } : {}) });
       }
       return errorResponse(error);
     }
@@ -506,7 +384,6 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
         if (keys.length === 1 && keys[0] === "ctrl+c") await agents.interrupt(paneId, options);
         else await agents.send(paneId, { keys }, options);
       }
-      invalidatePaneSummary(agents, paneId);
       return jsonResponse({ ok: true });
     } catch (error) {
       return errorResponse(error);
@@ -521,7 +398,6 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     if (typeof payload.pane_id !== "string" || !payload.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required");
     try {
       await agents.sessions.close({ paneId: payload.pane_id });
-      invalidatePaneSummary(agents, payload.pane_id);
       options.broadcastAll?.({ type: "session-changed" });
       return jsonResponse({ ok: true });
     } catch (error) {

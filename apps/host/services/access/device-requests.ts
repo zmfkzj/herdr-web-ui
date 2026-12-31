@@ -25,8 +25,11 @@ const CHECK_MS = 3_000;
  * needs the app's own mutation guard (same origin + X-Herdr-Machine), like the other mutations.
  * `onRevoked` is told the id of every device a request revoked, once the registry says so: the
  * cleanup that follows (push subscriptions, page media) works from those ids, never from the path.
+ * `loginStands`: whether the node a Tailscale login came from is still let in now, not only when the request was admitted.
  */
-export async function handleDeviceRequest(request: Request, pathname: string, store: DeviceStore, access: Access, relayKey: string | null, onRevoked?: (ids: string[]) => void, lanHttps = false, connections?: DeviceConnections, ownWindow = false): Promise<Response> {
+export async function handleDeviceRequest(request: Request, pathname: string, store: DeviceStore, access: Access, relayKey: string | null, onRevoked?: (ids: string[]) => void, lanHttps = false, connections?: DeviceConnections, ownWindow = false, loginStands: () => boolean = () => false): Promise<Response> {
+  // its list gone, this PC starts a new one when a person pairs a device at the PC itself, and for nobody else
+  if (pathname === "/api/devices/pair/start" && request.method === "POST" && ownWindow && sameOrigin(request) && request.headers.get("x-herdr-machine") === "1") store.startOver();
   if (store.error !== null) return jsonResponse({ error: { code: "device_store_unavailable", message: access.level === "full" ? store.error : "Device pairing is unavailable; ask the owner to check Settings → Devices on the host." } }, 503);
   const json = async (): Promise<Record<string, unknown> | Response> => {
     try {
@@ -40,7 +43,11 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
     if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
     const body = await json();
     if (body instanceof Response) return body;
-    if (typeof body["code"] !== "string") return badRequest("missing_code", "code is required");
+    // no code: the owner's own Tailscale login stands for it, for another PC's Ovis that asks for its token
+    // (address-pc.ts). A page of another site can send neither the header nor this origin
+    const byLogin = body["code"] === undefined && access.level === "full" && access.via === "tailscale" && access.role === "drive"
+      && acceptsJson(request) && sameOrigin(request) && request.headers.get("x-herdr-machine") === "1";
+    if (typeof body["code"] !== "string" && !byLogin) return badRequest("missing_code", "code is required");
     // the LAN HTTPS listener counts its wrong codes like the relay does, apart from it
     if (lanHttps) {
       try { store.assertRelayPairing("lan"); } catch (error) {
@@ -57,8 +64,12 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
       : uaKind === "computer" && ua !== null && /Macintosh/.test(ua) && /\biPad\b/.test(label)
         ? "phone"
         : uaKind ?? inferDeviceKind(label);
-    const paired = store.pair(body["code"], label, "drive", Date.now(), streamKeys(request), lanHttps, kind);
+    // a node blocked while the body was on its way gets no row: one newer than the block would lift it (tailnetNodeGate)
+    if (byLogin && !loginStands()) return badRequest("missing_code", "code is required");
+    const paired = byLogin ? store.pairByLogin(label, Date.now(), streamKeys(request), kind)
+      : store.pair(String(body["code"]), label, "drive", Date.now(), streamKeys(request), lanHttps, kind);
     if (paired === null) {
+      if (byLogin) return badRequest("missing_code", "code is required");
       if (lanHttps) store.noteRelayFailure("lan");
       return jsonResponse({ error: { code: "invalid_code", message: "the code is wrong, spent or expired; start a new pairing on the PC" } }, 401);
     }
@@ -81,7 +92,7 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     const drive = access.level === "full" && access.role === "drive";
     // how the other devices are connected, and pinging them all, is for a caller that may manage them:
-    // not a watching device, nor a Portal visitor, who see the list as before
+    // not a watching device, which sees the list as before
     if (managesDevices(access) && connections && new URL(request.url).searchParams.get("check") === "1") await connections.check(CHECK_MS);
     // Callers without PC-level Revoke authority get their verdict for each row (T19, T20).
     const callerId = access.level === "full" ? access.device?.id ?? null : null;
@@ -150,7 +161,7 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
     // and the revoke are one step here, so no link comes between them. Membership is what the row says: a first
     // member linked itself and named its account, which nothing here proves (docs/account.md, rule 4)
     const unless = request.headers.get("x-ovis-unless-account");
-    if (restrictedRevoke && store.has(id)) {
+    if (restrictedRevoke && (store.has(id) || store.removalUnsaved(id))) {
       const verdict = store.remoteRevoke(access.device?.id ?? null, id);
       if (verdict === "older") return jsonResponse({ error: { code: "older_device", message: "removing an older device is done from that PC or from an older device" } }, 403);
       if (verdict === "unorderable") return jsonResponse({ error: { code: "local_required", message: "Remove this device at that PC" } }, 403);

@@ -8,16 +8,13 @@ const repo = resolve(import.meta.dir, "..");
 
 const isFile = (path: string): boolean => { try { return statSync(path).isFile(); } catch { return false; } };
 
-/**
- * A client a server can serve, as a build always leaves it: a shell that loads an entry bundle, every bundle it names,
- * and the service worker and manifest the app registers and links.
- */
+/** A client a server can serve, as a build always leaves it: its page with every bundle that names, and the worker and the manifest the app registers and links. */
 export function completeClient(dist: string): boolean {
-  let shell: string;
-  try { shell = readFileSync(join(dist, "index.html"), "utf8"); } catch { return false; }
-  const named = [...shell.matchAll(/(?:src|href)="\.?\/(assets\/[^"?#]+)/g)].map((match) => match[1]!);
-  return /<script\b[^>]*\btype="module"[^>]*\bsrc="\.?\/assets\//.test(shell)
-    && [...named, "sw.js", "manifest.webmanifest"].every((file) => isFile(join(dist, file)));
+  let page: string;
+  try { page = readFileSync(join(dist, "index.html"), "utf8"); } catch { return false; }
+  const named = [...page.matchAll(/(?:src|href)="\/(next\/assets\/[^"?#]+)/g)].map((match) => match[1]!);
+  return /<script\b[^>]*\btype="module"[^>]*\bsrc="\/next\/assets\//.test(page)
+    && [...named, "next/index.html", "sw.js", "manifest.webmanifest"].every((file) => isFile(join(dist, file)));
 }
 
 async function tee(stream: ReadableStream<Uint8Array>, to: NodeJS.WriteStream): Promise<string> {
@@ -97,7 +94,7 @@ async function buildForRun(what: string, root: string, env: Record<string, strin
     // lock another run's build in this checkout holds (https://vite.dev/guide/cli#process-locks)
     const vite = [join(root, "node_modules", "vite", "bin", "vite.js"), join(root, "node_modules", ".bin", "vite")].find(isFile);
     if (vite === undefined) throw new Error(`${what}: no Vite installed in ${root}: run bun install`);
-    const child = Bun.spawn([process.execPath, vite, "build", "apps/web", "--outDir", dist, "--emptyOutDir", "--bypass-lock"], { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, vite, "build", "apps/web/client", "--config", "apps/web/bridge/vite.config.ts", "--outDir", join(dist, "next"), "--emptyOutDir", "--bypass-lock"], { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     builds.add(child);
     void child.exited.then(() => builds.delete(child));
     const [out, err, code] = await Promise.all([tee(child.stdout, process.stdout), tee(child.stderr, process.stderr), child.exited]);
@@ -123,7 +120,7 @@ export interface EnsureClientOptions {
  * The web client this run's servers serve, ready before the script starts a test session, a server or a browser, after
  * refusing on a PC marked no-heavy-here. A client named to the run is served as it is when it is complete, and refused,
  * never written, when it is not: OVIS_TEST_CLIENT_DIR, the dist/ a run built for its browser scripts (check.ts, `bun run
- * test:ui`, ci-browser-parallel.ts for its workers), read by this alone, then OVIS_ASSETS, where the server is told its
+ * test:ui`), read by this alone, then OVIS_ASSETS, where the server is told its
  * install is. Otherwise no dist/ is taken on trust, whatever it holds: the client is built once per process into a
  * folder of the run's, removed when the process ends, and the checkout's dist/ is never written. Throws the build's own
  * output when it fails.

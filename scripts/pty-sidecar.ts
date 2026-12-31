@@ -120,13 +120,12 @@ export function architectures(path: string): string[] {
 export const expectedArchitectures = (targets: string[]): string[] =>
   targets.map((target) => `${target.includes("-apple-") ? "macho" : target.includes("-windows-") ? "pe" : "elf"}-${target.split("-")[0]}`).sort();
 
-/** `parts`: the binaries to build for the asset, each that ships for it (all of them unless named: a remote bundle's PTY host alone) */
-export function build(asset: string, out: string, parts: readonly Part[] = PARTS): void {
+function build(asset: string, out: string): void {
   const targets = ASSETS[asset];
   if (!targets) throw new Error(`Unknown asset ${asset}; one of ${Object.keys(ASSETS).join(", ")}`);
   mkdirSync(out, { recursive: true });
   for (const target of targets) command(["rustup", "target", "add", target]);
-  for (const part of parts) if (part.assets.includes(asset)) buildPart(part, { asset, targets, out });
+  for (const part of PARTS) if (part.assets.includes(asset)) buildPart(part, { asset, targets, out });
 }
 
 function buildPart(part: Part, { asset, targets, out }: { asset: string; targets: string[]; out: string }): void {
@@ -236,7 +235,7 @@ export async function stagePtyRelease(tree: string, launcher: string): Promise<I
  * When it fails, a host already in place stays only when it is the one verified
  * for these very sources; any other is removed, so the server never runs a host it would not install.
  */
-export async function install(options: { releases?: string; target?: string; platform?: string; part?: Part; stageOnly?: boolean } = {}): Promise<InstallResult> {
+export async function install(options: { releases?: string; target?: string; platform?: string; part?: Part } = {}): Promise<InstallResult> {
   const part = options.part ?? PTY_HOST;
   const target = options.target ?? installedTarget(part);
   let sources: ReturnType<typeof crateTree> = { error: "the crate sources could not be read" };
@@ -353,55 +352,6 @@ async function attempt(crate: string, target: string, options: ReleaseOptions, s
     rmSync(temporary, { force: true });
   }
   return { ok: true, message: `installed the ${part.label} of ${name} (sha256 ${digest}) at ${target}` };
-}
-
-/** a binary a remote bundle carries: the record and SHA-256 that vouch for it when a release's manifest did (server-artifact.ts) */
-export interface Carried { binary: string; record?: string; sha256?: string }
-
-/**
- * The PTY host a remote bundle for `platform` carries when HERDR_BUNDLE_PTY_SIDECAR names none
- * (scripts/build-remote-bundle.ts), kept in `dir` under the name `build` gives it (ovis-pty-sidecar-<asset>). First the
- * binary the release (or the crate trees' prerelease) built from this checkout's crate sources, checked against its
- * manifest's SHA-256 as `install` checks it; one for another platform is never run here (`stageOnly`): the bundle's
- * builder checks its architecture and the destination runs it before activation. When no such host is published and the
- * asset runs on this PC, it is built from these sources (`build`: rustup and cargo).
- */
-export async function bundleParts(platform: string, dir: string, options: { releases?: string; build?: (asset: string, out: string) => void; host?: string; log?: (line: string) => void } = {}): Promise<{ ptySidecar: Carried }> {
-  const asset = PLATFORM_ASSET[platform];
-  if (!asset || !PTY_HOST.assets.includes(asset)) throw new Error(`no ${PTY_HOST.label} for ${platform}`);
-  const log = options.log ?? console.log;
-  const host = options.host ?? `${process.platform}-${process.arch}`;
-  const target = join(dir, assetFile(PTY_HOST, asset));
-  const fetched = await install({ part: PTY_HOST, platform, stageOnly: platform !== host, target, ...(options.releases ? { releases: options.releases } : {}) });
-  log(`${platform}: ${fetched.message}`);
-  if (fetched.ok) {
-    const record = recordOf(target);
-    return { ptySidecar: { binary: target, record, sha256: (JSON.parse(readFileSync(record, "utf8")) as Installed).sha256 } };
-  }
-  const advice = `set HERDR_BUNDLE_PTY_SIDECAR to a ${PTY_HOST.label} built for ${asset} (bun scripts/pty-sidecar.ts build ${asset} <dir> on a PC it runs on, or ovis-pty-sidecar-${asset} from a release built from these crate sources)`;
-  // `build` runs what it built: only a PC the asset runs on builds it
-  if (PLATFORM_ASSET[host] !== asset) throw new Error(`${platform}: no ${PTY_HOST.label} for the bundle (${fetched.message}), and this PC cannot build one for ${asset}: ${advice}`);
-  log(`${platform}: building the ${PTY_HOST.label} from this checkout (crates/pty-sidecar into ${dir})`);
-  try {
-    (options.build ?? ((each, out) => build(each, out, [PTY_HOST])))(asset, dir);
-  } catch (error) {
-    throw new Error(`${platform}: no ${PTY_HOST.label} for the bundle (${fetched.message}), and building one failed (${message(error)}): ${advice}`);
-  }
-  return { ptySidecar: { binary: target } };
-}
-
-/**
- * What a remote bundle for `platform` carries beside its server (scripts/build-remote-bundle.ts): nothing on Windows (the
- * server mirrors panes there); the PTY host `named` (HERDR_BUNDLE_PTY_SIDECAR) as it is; otherwise `bundleParts`' into
- * `dir`. Either way it must hold code for the platform's CPU.
- */
-export async function bundleBinaries(platform: string, named: string | undefined, dir: string, options: Parameters<typeof bundleParts>[2] = {}): Promise<{ ptySidecar: Carried } | undefined> {
-  if (platform.startsWith("win32-")) return undefined;
-  const carried = named ? { ptySidecar: { binary: named } } : await bundleParts(platform, dir, options);
-  const want = `${platform.startsWith("darwin-") ? "macho" : "elf"}-${platform.endsWith("arm64") ? "aarch64" : "x86_64"}`;
-  const binary = carried.ptySidecar.binary;
-  if (!architectures(binary).includes(want)) throw new Error(`${binary} has no ${want} code: ${architectures(binary).join(", ")}`);
-  return carried;
 }
 
 if (import.meta.main) {

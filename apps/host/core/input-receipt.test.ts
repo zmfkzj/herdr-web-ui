@@ -18,6 +18,7 @@ afterEach(() => mock.restore());
  */
 const heldKeysAttach = (cursorModeCurrent = true, typed: string[] = []): CoreAttachSession => Object.create(CoreAttachSession.prototype, {
   encodeKeys: { value: () => null },
+  confirmInput: { value: async () => true },
   cursorModeCurrent: { value: cursorModeCurrent },
   typeLiterally: { value: (bytes: string) => { typed.push(`pty ${bytes}`); return true; } },
 }) as CoreAttachSession;
@@ -28,7 +29,7 @@ function connection(told: Told[]): Client {
   return { data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN, send: (raw: string) => { told.push(JSON.parse(raw)); return 1; }, getBufferedAmount: () => 0, close: () => {} } as unknown as Client;
 }
 
-function lane(ready = true, pty: unknown = "pty", typed: string[] = [], mirror = false, attachSupported = false) {
+function lane(ready = true, pty: unknown = "pty", typed: string[] = [], mirror = false, attachSupported = false, gui?: Parameters<typeof createInputLane>[0]["gui"]) {
   const told: Told[] = [];
   const phone = connection(told);
   const other = connection([]);
@@ -49,12 +50,28 @@ function lane(ready = true, pty: unknown = "pty", typed: string[] = [], mirror =
   const refusal = { code: null as string | null };
   const { inputFrames, typedInto, personTyped, serialize } = createInputLane({
     TYPED_SETTLE_MS, KEY_SETTLE_MS, clients, sight: () => sighting, poke: () => {},
+    ...gui && { gui },
     terminalAttach: async () => attachSupported, terminalAttachKnown: () => mirror ? null : true, captureLifetime: () => () => true, mayType: () => true,
     authorizeSocket: () => { if (refusal.code !== null) throw new client.HerdrError(refusal.code, "this connection can only watch"); },
   });
   const results = () => told.filter((frame) => frame.type === "input-result");
-  return { typed, told, results, clients, phone, other, inputFrames, typedInto, personTyped, serialize, keyStarted, answer, refusal };
+  return { typed, told, results, clients, phone, other, inputFrames, typedInto, personTyped, serialize, keyStarted, answer, refusal, facts };
 }
+
+it("observes a desktop command on a core attach only after the input was confirmed for that connection", async () => {
+  for (const received of [false, true]) {
+    const confirmation = Promise.withResolvers<boolean>(), seen: string[] = [];
+    const pty = Object.create(heldKeysAttach(), { confirmInput: { value: () => confirmation.promise } });
+    const live = lane(true, pty, [], false, false, { typed: (_client, pane, text) => { seen.push(`${pane}:${text}`); } });
+    live.phone.data.binding = "browser";
+    live.inputFrames.input(live.phone, { type: "input", pane_id: "w:p1", text: "/gui view W1\r", id: 1 });
+    expect(seen).toEqual([]);
+    confirmation.resolve(received);
+    await confirmation.promise;
+    expect(seen).toEqual(received ? ["w:p1:/gui view W1\r"] : []);
+    expect(live.results()).toMatchObject([{ id: 1, ok: received }]);
+  }
+});
 
 it("tells the person to reopen a mirrored pane whose herdr now attaches directly, and types nothing", async () => {
   const live = lane(true, "mirror", [], true, true);
@@ -216,6 +233,47 @@ it("answers keys with an id once herdr took them, and keys joined to a waiting b
   await Promise.all([first, second, joined]);
   expect(typed).toEqual(["keys left", "text echo hi", "keys up,down"]);
   expect(results()).toEqual([5, 6, 7, 8].map((id) => ({ type: "input-result", id, pane_id: "w:p1", ok: true })));
+});
+
+it("answers an empty list of keys at once, and leaves nothing of it in the waiting batch, in herdr or in the count of typing", async () => {
+  const { typed, results, phone, inputFrames, typedInto, keyStarted, answer } = lane();
+  const empty = (id?: number) => inputFrames.keys(phone, { type: "keys", pane_id: "w:p1", keys: [], ...(id === undefined ? {} : { id }) });
+  void empty(1);
+  void empty();
+  expect([results(), typed, typedInto("w:p1")]).toEqual([[{ type: "input-result", id: 1, pane_id: "w:p1", ok: true }], [], 0]);
+
+  const first = inputFrames.keys(phone, { type: "keys", pane_id: "w:p1", keys: ["left"], id: 2 });
+  await keyStarted;
+  const waiting = inputFrames.keys(phone, { type: "keys", pane_id: "w:p1", keys: ["right"], id: 3 });
+  const empties = Array.from({ length: 1_000 }, (_, index) => 4 + index);
+  for (const id of empties) void empty(id);
+  // herdr still holds the first key, and the batch behind it has not gone
+  expect(results().map(({ id, ok }) => [id, ok])).toEqual([1, ...empties].map((id) => [id, true]));
+  answer();
+  await Promise.all([first, waiting]);
+  expect(typed).toEqual(["keys left", "keys right"]);
+  expect(results().slice(1 + empties.length)).toMatchObject([{ id: 2, ok: true }, { id: 3, ok: true }]);
+});
+
+it.each([
+  ["the connection only watches", "read_only", ({ phone }) => { Object.assign(phone, { data: connectionData({ deviceId: undefined, readOnly: true }) }); }],
+  ["the attach is not ready", "input_not_ready", ({ facts }) => { facts.ready = false; }],
+  ["the attach is still being looked up", "input_not_ready", ({ facts }) => { facts.origin = false; }],
+  ["the connection has no part in the attach", "input_failed", ({ facts }) => { facts.member = false; }],
+  ["another bridge holds the terminal", "attach_held", ({ facts }) => { facts.currentHeld = true; }],
+  ["the device was revoked", "device_revoked", ({ refusal }) => { refusal.code = "device_revoked"; }],
+  ["the PC takes paired devices only now", "pairing_required", ({ refusal }) => { refusal.code = "pairing_required"; }],
+] satisfies [string, string, (live: ReturnType<typeof lane>) => void][])("refuses an empty list of keys as one with a key when %s", async (_when, code, change) => {
+  const refused = async (keys: string[]) => {
+    const live = lane();
+    change(live);
+    const thrown = await live.inputFrames.keys(live.phone, { type: "keys", pane_id: "w:p1", keys, id: 1 }).then(() => null, (error: unknown) => error);
+    expect(live.typed).toEqual([]);
+    return { told: live.told, thrown };
+  };
+  const empty = await refused([]);
+  expect(empty).toEqual(await refused(["left"]));
+  expect(empty.told.filter((frame) => frame.type === "input-result")).toEqual([{ type: "input-result", id: 1, pane_id: "w:p1", ok: false, code }]);
 });
 
 it("answers keys with an id that are refused with the refusal's code, keys herdr cancelled as failed, and keys without an id not at all", async () => {

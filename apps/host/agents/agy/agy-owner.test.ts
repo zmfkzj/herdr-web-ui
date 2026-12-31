@@ -9,8 +9,8 @@ import { paneConversation } from "../../panes/conversation.ts";
 import { forgetTranscriptState } from "../../panes/transcript-state.ts";
 import { holdForLife } from "../../platform/owner-guard.ts";
 import * as presence from "./agy-presence.ts";
-import { agyOwnsPane, agyStoreFromLocks, agyVisit, resolveAgyStore } from "./agy-store.ts";
-import { agySelection } from "../../panes/agy-selection.ts";
+import { agyOwnsPane, agyShown, agyStoreFromLocks, agyVisit, resolveAgyStore } from "./agy-store.ts";
+import { agyBinding, agyFirstTask, agyLedger, agySameConversation, agySelection } from "../../panes/agy-selection.ts";
 
 const pane = {
   pane_id: "left", terminal_id: "left", tab_id: "tab", workspace_id: "ws",
@@ -145,9 +145,95 @@ it.skipIf(process.platform === "win32")("pins the empty catalog before agy's fir
       const db = new Database(database);
       try { db.exec("INSERT INTO steps VALUES (0, 3)"); } finally { db.close(); }
       expect(await agySelection("left")).toBeNull();
-      writeFileSync(path, "{}\n");
-      expect(await agySelection("left")).not.toBe(next);
+      writeFileSync(path, JSON.stringify({ type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", status: "DONE", content: "review" }) + "\n");
+      const empty = agyBinding(pane, next, "runtime")!;
+      expect(agyLedger("left", empty)).toBe(path);
+      const written = await agySelection("left");
+      expect(written).not.toBe(next);
+      const now = agyBinding(pane, written, "runtime")!;
+      expect(agyLedger("left", now)).toBe(path);
+      expect(await agyFirstTask(pane, "runtime", now)).toBe("review");
+      expect(await agyFirstTask(pane, "runtime", empty)).toBeNull();
     } finally { release(); front.mockRestore(); }
+  }));
+
+it.skipIf(process.platform === "win32")("names no conversation for an unused Agy, then the ledger it made, the same in each visit, and its first request", () =>
+  withTempDir("agy-empty-task-", async dir => {
+    const { lock, path } = conversation(dir, 1);
+    const here = { ...pane, pane_id: "empty-worker" };
+    const front = spyOn(herdr, "paneProcessInfo").mockResolvedValue({
+      pane_id: here.pane_id, foreground_processes: [{ pid: process.pid, name: "agy", argv: ["agy"] }],
+    });
+    const screen = spyOn(herdr, "paneRead").mockResolvedValue({ text: [
+      "       ▄▀▀▄         Antigravity CLI 1.4.4",
+      " ────────────────────────────────────────", " >", " ────────────────────────────────────────",
+      " ? for shortcuts   Gemini 3.8 Flash · high",
+    ].join("\n") } as never);
+    let release: (() => void) | undefined;
+    try {
+      const empty = agyBinding(here, await agySelection(here.pane_id), "r1");
+      expect(empty).toContain("unwritten:agy:");
+      release = holdForLife(lock, "exclusive");
+      writeFileSync(path, ["review", "unrelated"].map((content, step_index) =>
+        JSON.stringify({ type: "USER_INPUT", step_index, source: "USER_EXPLICIT", status: "DONE", content }) + "\n").join(""));
+      const written = agyBinding(here, await agySelection(here.pane_id), "r1")!;
+      expect(await agyFirstTask(here, "r1", written)).toBe("review");
+      expect(await agyFirstTask(here, "r2", written)).toBeNull();
+      expect([agyLedger(here.pane_id, empty!), agyLedger(here.pane_id, written)]).toEqual([null, path]);
+      release();
+      release = undefined;
+      await resolveAgyStore(here);
+      release = holdForLife(lock, "exclusive");
+      const next = agyBinding(here, await agySelection(here.pane_id), "r1")!;
+      expect(next).not.toBe(written);
+      expect([agyLedger(here.pane_id, written), agyLedger(here.pane_id, next)]).toEqual([null, path]);
+    } finally { release?.(); screen.mockRestore(); front.mockRestore(); }
+  }));
+
+it.skipIf(process.platform === "win32")("knows an unused Agy's own conversation by its empty catalog and first turn, and no other", () =>
+  withTempDir("agy-same-", async dir => {
+    const own = conversation(dir, 1), other = conversation(dir, 2);
+    mkdirSync(join(dir, "conversations"));
+    const catalog = (session: string) => {
+      const db = new Database(join(dir, "conversations", `${session}.db`));
+      try { db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER)"); } finally { db.close(); }
+    };
+    const turn = (path: string) => { writeFileSync(path, JSON.stringify({ type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", status: "DONE", content: "hello" }) + "\n"); };
+    const front = spyOn(herdr, "paneProcessInfo").mockImplementation(async id => ({
+      pane_id: id, foreground_processes: [{ pid: process.pid, name: "agy", argv: ["agy"] }],
+    }));
+    const screen = spyOn(herdr, "paneRead").mockResolvedValue({ text: [
+      "       ▄▀▀▄         Antigravity CLI 1.4.4",
+      " ────────────────────────────────────────", " >", " ────────────────────────────────────────",
+      " ? for shortcuts   Gemini 3.8 Flash · high",
+    ].join("\n") } as never);
+    let release: (() => void) | undefined;
+    const show = (lock: string) => { release?.(); release = holdForLife(lock, "exclusive"); };
+    const at = (id: string) => ({ ...pane, pane_id: id });
+    const bound = async (id: string) => agyBinding(at(id), await agySelection(id), "r1")!;
+    try {
+      const unused = await bound("new"), resumed = await bound("resumed");
+      expect([unused, resumed]).toEqual([expect.stringContaining("unwritten:agy:"), expect.stringContaining("unwritten:agy:")]);
+      catalog(own.session);
+      show(own.lock);
+      const empty = await bound("new");
+      expect(empty).not.toBe(unused);
+      expect(await agySameConversation(at("new"), "r1", unused, empty)).toBe(true);
+      expect(await agySameConversation(at("new"), "r2", unused, empty)).toBe(false);
+      expect(await agySameConversation(at("new"), "r1", resumed, empty)).toBe(false);
+      turn(own.path);
+      const written = await bound("new");
+      expect(written).not.toBe(empty);
+      expect(await agySameConversation(at("new"), "r1", empty, written)).toBe(true);
+      // an unused Agy that shows a conversation with turns can have resumed any
+      expect(await agySameConversation(at("resumed"), "r1", resumed, await bound("resumed"))).toBe(false);
+      catalog(other.session);
+      show(other.lock);
+      const next = await bound("new");
+      expect(await agySameConversation(at("new"), "r1", written, next)).toBe(false);
+      expect(await agySameConversation(at("new"), "r1", empty, next)).toBe(false);
+      expect(await agySameConversation(at("new"), "r1", unused, next)).toBe(false);
+    } finally { release?.(); screen.mockRestore(); front.mockRestore(); }
   }));
 
 for (const scenario of ["left behind", "open only", "shared", "two locks", "redirected transcript"] as const) {
@@ -179,3 +265,29 @@ for (const scenario of ["left behind", "open only", "shared", "two locks", "redi
     }
   }));
 }
+
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("names the conversation of the one lock the Agy in front holds, none where it holds none, and nothing where that cannot be told", () =>
+  withTempDir("agy-shown-", async (dir) => {
+    const first = conversation(dir, 1), second = conversation(dir, 2);
+    let owners = [{ pid: process.pid, name: "agy", argv: ["agy"] }];
+    const front = spyOn(herdr, "paneProcessInfo").mockImplementation(async () => ({ pane_id: pane.pane_id, foreground_processes: owners }));
+    const started = presence.processIdentity(process.pid)!.started;
+    const held: (() => void)[] = [];
+    try {
+      expect(await agyShown(pane)).toEqual({ pid: process.pid, started, session: null });
+      held.push(holdForLife(first.lock, "exclusive"));
+      expect(await agyShown(pane)).toEqual({ pid: process.pid, started, session: first.session });
+      // a second lock, a second Agy in front, no Agy in front, another agent: none of them names one conversation
+      held.push(holdForLife(second.lock, "exclusive"));
+      expect(await agyShown(pane)).toBeUndefined();
+      held.pop()!();
+      owners = [...owners, { pid: process.ppid, name: "agy", argv: ["agy"] }];
+      expect(await agyShown(pane)).toBeUndefined();
+      owners = [];
+      expect(await agyShown(pane)).toBeUndefined();
+      expect(await agyShown({ ...pane, agent: "claude" })).toBeUndefined();
+    } finally {
+      front.mockRestore();
+      for (const release of held) release();
+    }
+  }));

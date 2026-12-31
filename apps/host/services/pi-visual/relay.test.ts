@@ -217,6 +217,19 @@ describe("private desktops of other PCs", () => {
     await until(() => desktops.openCount() === 0, "nothing left open");
   });
 
+  it("does not spend a ticket on another browser or let a ticket outlive the PC's opt-in", async () => {
+    ran("pc-b");
+    const { ticket } = await (await post("pc-b", AUTO)).json() as { ticket: string };
+    const binding = desktopBinding(new Request("http://x", { headers: { cookie: COOKIE } }));
+    expect(() => desktops.take(ticket, "another browser")).toThrow("expired");
+    const taken = desktops.take(ticket, binding)!;
+    desktopOn.set("pc-b", false);
+    try {
+      await expect(desktops.open(taken)).rejects.toThrow("off");
+      expect(desktops.openCount()).toBe(0);
+    } finally { desktopOn.delete("pc-b"); }
+  });
+
   it("decides HTTPS and its own switch on the browser's request, before the PC is asked", async () => {
     const insecure = await handleMachineRequest(new Request("http://pc.example.net/api/machines/pc-b/pane/pi-visual/desktop?pane_id=p1", { method: "POST", headers: { "x-herdr-machine": "1", "content-type": "application/json", cookie: COOKIE, origin: "http://pc.example.net" }, body: JSON.stringify(AUTO) }), manager as unknown as MachineManager, { visual: { desktops } });
     expect(insecure.status).toBe(403);

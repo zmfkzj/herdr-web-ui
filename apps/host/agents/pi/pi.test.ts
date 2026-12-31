@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it, mock, spyOn } from "bun:test";
+import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, appendFileSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,14 +8,14 @@ import { pathToFileURL } from "node:url";
 
 import {
   defaultPiSessionDir, fetchPiBridge, ownSocket, piExtensionCommands, piForegroundBridge, piPaneAgentDirs, piTranscriptInStore, piTranscriptPath,
-  piUnwrittenHeaderId, unwrittenSession, windowsPanePiProcesses,
+  piUnwrittenHeaderId, processArgv, unwrittenSession, windowsPanePiProcesses,
 } from "./pi.ts";
 import { piAskActivity } from "./pi-ask-bridge.ts";
 import { resolvePiRuns } from "./pi-subagents.ts";
 import * as herdr from "../../herdr/client.ts";
 import { lockWindowsOwnerOnlyAcl } from "../../platform/windows-private-acl.ts";
 import type { ProcessRow } from "../../platform/windows-processes.ts";
-import { piAgentDir } from "./pi-models.ts";
+import { piAgentDir, piContextWindow } from "./pi-models.ts";
 import { piTranscriptImage } from "../../panes/transcript-images.ts";
 import { transcriptPage } from "../../panes/transcript-pages.ts";
 import { transcriptToolOutput } from "../../panes/conversation.ts";
@@ -196,6 +197,17 @@ describe("pi transcripts render as chat", () => {
     expect(second.metadata.context).toEqual({ used: 50_000, window: 200_000 });
     expect(second.version).not.toBe(first.version);
     expect(transcriptPage("pi-transcript", path, {}, undefined, dirs[0]).metadata.context).toEqual({ used: 50_000, window: 100_000 });
+  });
+
+  it("parses models.json with block comments, line comments, BOM, and trailing commas", () => {
+    const dir = join(root, "agent-jsonc");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "models.json"), `\uFEFF/* custom pi catalog */\n{\n  // provider entry\n  "providers": {\n    "lwsa": { /* inline */ "models": [{ "id": "qwen-jsonc", "contextWindow": 131072, },], },\n  },\n}\n`);
+    expect(piContextWindow("qwen-jsonc", "lwsa", dir)).toBe(131072);
+    const bad = join(root, "agent-jsonc-bad");
+    mkdirSync(bad, { recursive: true });
+    writeFileSync(join(bad, "models.json"), "{ invalid");
+    expect(piContextWindow("qwen-jsonc", "lwsa", bad)).toBeNull();
   });
 
   it("shows a failed request instead of a prompt with no answer", () => {
@@ -386,6 +398,54 @@ describe("a pi tool result's images reach the chat", () => {
     expect(piTranscriptImage(pathOrphan, "pi:c2:0")).toBeNull();
   });
 
+  // Pi assigns short entry ids even when a provider gives a tool a very long opaque id.
+  const composite = (name: string, id: string) => session(name, [asked, callingRead(id), {
+    ...withImage(id, [{ type: "text", text: "x".repeat(5000) }, { type: "image", mimeType: "image/jpeg", data: "/9j/4AAQSkZJRg==" }]), id: "r1",
+  }]);
+
+  it("uses the exact provider call id for a tool's pictures and whole output, including escaped and long Responses ids", () => {
+    const calls = ["call_E2E|fc_0123abcd", "toolu_01E2EsyntheticAbCdEf|fc_0123abcd", "call:9|fc_1:2", `call_q"uote\\back|fc_%7C&?#`,
+      `call_b64|fc_${"AbC+/dEf=".repeat(50)}==`, `call_${"a".repeat(1019)}`];
+    for (const [index, id] of calls.entries()) {
+      const path = composite(`composite-${index}`, id);
+      const tool = transcriptPage("pi-transcript", path).turns[1]!.parts[0]!;
+      if (tool.kind !== "tool") throw new Error("Expected the read tool");
+      expect(tool.images).toEqual([{ media_type: "image/png", ref: `pi:${id}:0` }, { media_type: "image/jpeg", ref: `pi:${id}:1` }]);
+      expect(tool.output_ref).toBe(id);
+      expect(Buffer.from(piTranscriptImage(path, tool.images![0]!.ref)!.bytes)).toEqual(PNG);
+      expect(piTranscriptImage(path, tool.images![1]!.ref)?.mediaType).toBe("image/jpeg");
+      expect(piTranscriptImage(path, `pi:${id}:2`)).toBeNull();
+      expect(transcriptToolOutput("pi-transcript", path, tool.output_ref!)).toBe(`read 1 image${"x".repeat(5000)}`);
+    }
+  });
+
+  it("compares decoded ids whole, never a substring, an encoded spelling or a match across a clear", () => {
+    const id = "call_E2E|fc_0123abcd";
+    const path = composite("composite-exact", id);
+    writeFileSync(path, readFileSync(path, "utf8").replaceAll("|", "\\u007c"));
+    expect(piTranscriptImage(path, `pi:${id}:0`)?.mediaType).toBe("image/png");
+    expect(transcriptToolOutput("pi-transcript", path, id)).toContain("x".repeat(5000));
+    for (const near of ["call_E2E", "fc_0123abcd", "call_E2E|fc_0123abc", "call_E2E|fc_0123abcde", "call_E2E%7Cfc_0123abcd", "call_E2E\\u007cfc_0123abcd"]) {
+      expect(piTranscriptImage(path, `pi:${near}:0`)).toBeNull();
+      expect(transcriptToolOutput("pi-transcript", path, near)).toBeNull();
+    }
+    appendFileSync(path, '{"type":"custom","customType":"context\\u005fclear","id":"x1","parentId":"r1"}\n');
+    expect(piTranscriptImage(path, `pi:${id}:0`)).toBeNull();
+    expect(transcriptToolOutput("pi-transcript", path, id)).toBeNull();
+    expect(piTranscriptImage(path, `pi:${id}:0`, "r1")?.mediaType).toBe("image/png");
+    expect(transcriptToolOutput("pi-transcript", path, id, undefined, "r1")).toContain("x".repeat(5000));
+  });
+
+  it("refuses malformed provider ids even when present verbatim in Pi's transcript", () => {
+    const invalid = ["call\n|fc_1", "call|fc_1\n", "call\r", "call |fc_1", "call\u0000", "call\u007f", "call_\u00c9", "call_\u2028", `call_${"a".repeat(1020)}`];
+    for (const [index, id] of invalid.entries()) {
+      const path = composite(`composite-invalid-${index}`, id);
+      expect(imageOf(transcriptPage("pi-transcript", path).turns[1]!.parts[0]!)).toBeUndefined();
+      expect(piTranscriptImage(path, `pi:${id}:0`)).toBeNull();
+      expect(transcriptToolOutput("pi-transcript", path, id)).toBeNull();
+    }
+  });
+
   it("puts a tool's picture from before a clear out of reach, as the page does", () => {
     const path = session("image-cleared", [asked, callingRead("c1"), withImage("c1"),
       { type: "custom", customType: "context_clear", id: "x1", parentId: "r-c1", timestamp: "2026-09-30T00:00:05.000Z" }]);
@@ -453,59 +513,6 @@ describe("the pictures sent to pi reach the chat", () => {
     const escaped = respell(session("prompt-picture-escaped-id", [prompt("u1", null, [picture(PNG)]), answer("a1", "u1", "a pixel")]), '"id":"u1"', '"id":"\\u00751"');
     expect(parts(escaped)).toEqual([["image/png pi-prompt:u1:0"], ["a pixel"]]);
     expect(Buffer.from(piTranscriptImage(escaped, "pi-prompt:u1:0")!.bytes).equals(PNG)).toBe(true);
-  });
-
-  // synthetic ids in the shapes pi stores: OpenAI Responses `${call_id}|${item id}` (pi-ai's
-  // openai-responses-shared, whose item ids can run to hundreds of characters with `+/=`), an
-  // Anthropic-style call id behind the same pipe, punctuation, and characters JSON escapes
-  const COMPOSITE = [
-    "call_E2E|fc_0123abcd",
-    "toolu_01E2EsyntheticAbCdEf|fc_0123abcd",
-    "call_test|fc_(x)*!'",
-    `call_b64|fc_${"AbC+/dEf=".repeat(50)}==`,
-    "call:with:9|fc_1:2",
-    `call_q"uote\\back|fc_%7C&?#`,
-  ];
-  // pi names its entries with short hex ids of its own, whatever the provider's call id is
-  const resultOf = (id: string, extra: unknown[] = []) => ({ ...withImage(id, extra), id: "r1" });
-
-  it("addresses and serves the images and whole output of provider-composite tool call ids", () => {
-    for (const id of COMPOSITE) {
-      const long = `${"x".repeat(5000)} ${id}`;
-      const path = session(`composite-${COMPOSITE.indexOf(id)}`, [asked, callingRead(id), resultOf(id, [
-        { type: "text", text: long },
-        { type: "image", mimeType: "image/jpeg", data: "/9j/4AAQSkZJRg==" },
-      ])]);
-      const tool = transcriptPage("pi-transcript", path).turns[1]!.parts[0]! as Extract<ConversationTurn["parts"][number], { kind: "tool" }>;
-      // the page's refs are what the chat fetches, exactly
-      expect(tool.images).toEqual([{ media_type: "image/png", ref: `pi:${id}:0` }, { media_type: "image/jpeg", ref: `pi:${id}:1` }]);
-      expect(tool.output_ref).toBe(id);
-      expect(Buffer.from(piTranscriptImage(path, tool.images![0]!.ref)!.bytes).equals(PNG)).toBe(true);
-      expect(piTranscriptImage(path, tool.images![1]!.ref)?.mediaType).toBe("image/jpeg");
-      expect(piTranscriptImage(path, `pi:${id}:2`)).toBeNull();
-      expect(transcriptToolOutput("pi-transcript", path, tool.output_ref!)).toBe(`read 1 image${long}`);
-    }
-  });
-
-  it("matches a composite id exactly: no prefix, part, neighbour or forged spelling of it", () => {
-    const id = "call_E2E|fc_0123abcd";
-    const path = session("composite-exact", [asked, callingRead(id), resultOf(id)]);
-    for (const near of ["call_E2E", "fc_0123abcd", "call_E2E|fc_0123abc", "call_E2E|fc_0123abcde", "call_E2E%7Cfc_0123abcd", "call_E2E\\u007cfc_0123abcd"]) {
-      expect(piTranscriptImage(path, `pi:${near}:0`)).toBeNull();
-      expect(transcriptToolOutput("pi-transcript", path, near)).toBeNull();
-    }
-    // a ref outside the grammar never reaches the file: control characters, space, non-ASCII, oversized
-    const refused = ["call_E2E\n|fc_1", "call_E2E|fc_1\n", "call_E2E\r", "call_E2E |fc_1", "call_E2E\u0000", "call_E2E\u007f", "call_\u00c9", "call_\u2028", `call_${"a".repeat(1020)}`];
-    for (const [index, bad] of refused.entries()) {
-      const forged = session(`composite-forged-${index}`, [asked, callingRead(bad), resultOf(bad)]);
-      expect(piTranscriptImage(forged, `pi:${bad}:0`)).toBeNull();
-      expect(transcriptToolOutput("pi-transcript", forged, bad)).toBeNull();
-    }
-    // the longest id taken is 1024 characters (packages/protocol/terminal-images.ts)
-    const longest = `call_${"a".repeat(1019)}`;
-    const kept = session("composite-longest", [asked, callingRead(longest), resultOf(longest, [{ type: "text", text: "y".repeat(5000) }])]);
-    expect(Buffer.from(piTranscriptImage(kept, `pi:${longest}:0`)!.bytes).equals(PNG)).toBe(true);
-    expect(transcriptToolOutput("pi-transcript", kept, longest)).toContain("y".repeat(5000));
   });
 });
 
@@ -617,6 +624,18 @@ it.skipIf(process.platform !== "linux")("recovers Pi argv and process HOME from 
     child.kill();
     await child.exited;
   }
+});
+
+it.skipIf(process.platform !== "linux")("leaves empty arguments out of a live Pi's command line, and knows none of a process that is gone", async () => {
+  const child = Bun.spawn(["/bin/sh", "-c", "echo; read -r _", "", "--model", "", "x", ""], { argv0: "pi", stdin: "pipe", stdout: "pipe" });
+  try {
+    await child.stdout.getReader().read();
+    expect(processArgv(child.pid)).toEqual(["pi", "-c", "echo; read -r _", "--model", "x"]);
+  } finally {
+    await child.stdin.end();
+    await child.exited;
+  }
+  expect(processArgv(child.pid)).toBeNull();
 });
 
 it("keeps a custom Pi profile scoped to its current process and canonical store", async () => {
@@ -914,6 +933,35 @@ it("reads the session the pane's pi names through the web UI's extension when he
   }
 });
 
+it("tells a write check the pane's one pi has no pi extension only when nothing is where its socket would be (#6965)", async () => {
+  const profile = mkdtempSync(join(tmpdir(), "pin-"));
+  const sockets = join(profile, "herdr-web-ui-ask");
+  const agent = { agent: "pi", agent_status: "idle" } as never;
+  const pi = { pid: 860, argv: ["/usr/bin/pi"] };
+  const look = async (change: { processes?: { pid: number; argv: string[] }[]; agentDir?: string } = {}) => {
+    let none = false;
+    const found = await piTranscriptPath("pane", undefined, { agent, processes: change.processes ?? [pi], processesAfter: async () => [pi],
+      environOf: () => [`PI_CODING_AGENT_DIR=${change.agentDir ?? profile}`], home: root, confirmExtensionSession: true, requireBranch: true,
+      onNoExtension: () => { none = true; } });
+    return { found, none };
+  };
+  try {
+    expect(await look()).toEqual({ found: null, none: true });
+    // not the pane's one pi; and an agent directory so deep the extension opens no unix socket there
+    expect(await look({ processes: [pi, { pid: 861, argv: ["/usr/bin/pi"] }] })).toEqual({ found: null, none: false });
+    if (process.platform !== "win32") expect(await look({ agentDir: join(profile, "d".repeat(100)) })).toEqual({ found: null, none: false });
+    // an extension that answers without naming a session or branch, and something there that is no trusted socket
+    mkdirSync(sockets, { mode: 0o700 });
+    const server = serveTestPiBridge(join(sockets, "860.sock"), 860, () => Response.json({ version: 1, flows: [], openCalls: [], pid: 860, sessionFile: null }));
+    try { expect(await look()).toEqual({ found: null, none: false }); } finally { await server.stop(true); }
+    rmSync(join(sockets, "860.sock"), { force: true });
+    writeFileSync(join(sockets, "860.sock"), "");
+    expect(await look()).toEqual({ found: null, none: false });
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
+
 it("reads the pi a pane herdr labels gentle-shell runs, from gentle-shell's own home (#4198)", async () => {
   // herdr 0.9.5's answers for a gentle-shell pane: its own agent name, no session (herdr drops a custom source's)
   const recorded = JSON.parse(readFileSync(join(import.meta.dir, "../../fixtures/herdr-0.9.5-gentle-shell-pane.json"), "utf8"));
@@ -939,42 +987,37 @@ it("reads the pi a pane herdr labels gentle-shell runs, from gentle-shell's own 
   }
 });
 
-it("refuses malformed, oversized, or symlinked Windows pi bridge endpoint files", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-win-check-"));
+it("refuses malformed, oversized, or symlinked Windows pi bridge endpoint files", () => withTempDir("pi-win-check-", async (dir) => {
   const token = "a".repeat(64);
-  try {
-    const file = join(dir, "999.sock");
-    for (const bad of [
-      "not json",
-      JSON.stringify({ version: 2, pid: 999, port: 1234, token }),
-      JSON.stringify({ version: 1, pid: 0, port: 1234, token }),
-      JSON.stringify({ version: 1, pid: 999, port: 0, token }),
-      JSON.stringify({ version: 1, pid: 999, port: 70000, token }),
-      JSON.stringify({ version: 1, pid: 999, port: 1234, token: "short" }),
-      JSON.stringify({ version: 1, pid: 999, port: 1234, token: "z".repeat(64) }),
-      // another pid's record under this pid's name
-      JSON.stringify({ version: 1, pid: 998, port: 1234, token }),
-      " ".repeat(5000),
-    ]) {
-      writeFileSync(file, bad);
-      expect(ownSocket(file, "win32")).toBe(false);
-      await expect(fetchPiBridge(file, "/v1/state", {}, "win32")).rejects.toThrow("Untrusted or invalid pi bridge endpoint");
-    }
-    // directory occupying endpoint path
-    const asDir = join(dir, "dir.sock");
-    mkdirSync(asDir);
-    expect(ownSocket(asDir, "win32")).toBe(false);
-    if (canSymlink) {
-      const target = join(dir, "real.sock");
-      writeFileSync(target, JSON.stringify({ version: 1, pid: 999, port: 1234, token }));
-      const linked = join(dir, "link.sock");
-      symlinkSync(target, linked);
-      expect(ownSocket(linked, "win32")).toBe(false);
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+  const file = join(dir, "999.sock");
+  for (const bad of [
+    "not json",
+    JSON.stringify({ version: 2, pid: 999, port: 1234, token }),
+    JSON.stringify({ version: 1, pid: 0, port: 1234, token }),
+    JSON.stringify({ version: 1, pid: 999, port: 0, token }),
+    JSON.stringify({ version: 1, pid: 999, port: 70000, token }),
+    JSON.stringify({ version: 1, pid: 999, port: 1234, token: "short" }),
+    JSON.stringify({ version: 1, pid: 999, port: 1234, token: "z".repeat(64) }),
+    // another pid's record under this pid's name
+    JSON.stringify({ version: 1, pid: 998, port: 1234, token }),
+    " ".repeat(5000),
+  ]) {
+    writeFileSync(file, bad);
+    expect(ownSocket(file, "win32")).toBe(false);
+    await expect(fetchPiBridge(file, "/v1/state", {}, "win32")).rejects.toThrow("Untrusted or invalid pi bridge endpoint");
   }
-});
+  // directory occupying endpoint path
+  const asDir = join(dir, "dir.sock");
+  mkdirSync(asDir);
+  expect(ownSocket(asDir, "win32")).toBe(false);
+  if (canSymlink) {
+    const target = join(dir, "real.sock");
+    writeFileSync(target, JSON.stringify({ version: 1, pid: 999, port: 1234, token }));
+    const linked = join(dir, "link.sock");
+    symlinkSync(target, linked);
+    expect(ownSocket(linked, "win32")).toBe(false);
+  }
+}));
 
 it("resolves a Windows pi descendant below herdr-core __resume / cmd.exe wrappers, ignores nested subagent pis, and fails closed on siblings or unreadable table", async () => {
   const profile = join(root, "win-descendant-profile");

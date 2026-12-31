@@ -18,6 +18,7 @@ ${script}`;
   const run = Bun.spawnSync(["bash", "-c", loaded], {
     env: { ...process.env, INSTALLER: resolve(root, installer), LC_ALL: "C" },
   });
+  if (run.exitCode === null) throw new Error(`Installer fixture stopped: ${run.signalCode}`);
   return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
 }
 

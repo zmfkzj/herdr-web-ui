@@ -5,24 +5,21 @@
  *
  * PI_TUI_IMAGE_MODULE may name an installed pi-tui/dist/terminal-image.js: then its real encoder is
  * used. Otherwise the fixture uses Pi's documented Kitty PNG framing (a=T,f=100,C=1, 4096-char chunks).
- * The native herdr client and the web attach read the SAME owned pane. A loopback MachineRelay
- * captures the bridge route too (not real SSH). All dumps/screenshots contain fixture data only.
+ * The native herdr client and v1 attach read the same owned pane. Another paired loopback Ovis
+ * captures the remote route too. All dumps/screenshots contain fixture data only.
  */
-import "./test-herdr.ts";
+import { TEST_SESSION } from "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
-import { createServer } from "../apps/host/index.ts";
+import { imageProbeSocket, imageTestPCs } from "./terminal-image-attach-probe.ts";
 import { herdrRpc, paneRead, paneSendKeys, paneSendText } from "../apps/host/herdr/client.ts";
 import { PtySession } from "../apps/host/pty/session.ts";
-import { MachineRelay } from "../apps/host/services/machines/machine-relay.ts";
-import type { MachineManager } from "../apps/host/services/machines/machines.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
-import type { ServerMessage } from "../packages/protocol/protocol.ts";
 
 if (process.env["HERDR_TEST_LIVE"] === "1") throw new Error("This diagnostic refuses HERDR_TEST_LIVE=1");
 const root = mkdtempSync(join(tmpdir(), "terminal-image-"));
@@ -40,14 +37,12 @@ const commands = (text: string) => [...text.matchAll(new RegExp(`${ESC}_G([^;${E
 const imagePayload = (text: string) => new RegExp(`${ESC}_G[^${ESC}]*;[A-Za-z0-9+/]{8}`).test(text) || text.includes(`${ESC}]1337;File=`) || new RegExp(`${ESC}P[\\d;]*q`).test(text);
 
 let workspace: string | undefined;
-let server: ReturnType<typeof createServer> | undefined;
+let pcs: Awaited<ReturnType<typeof imageTestPCs>> | undefined;
 let native: PtySession | undefined;
-let proxy: ReturnType<typeof Bun.serve<{ relay: MachineRelay }>> | undefined;
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 const sockets: WebSocket[] = [];
 // terminal escapes, built from ESC (a regex literal may not hold control characters)
 const ESC = "\x1b";
-const relays = new Set<MachineRelay>();
 let nativeOutput = "";
 const captured = { local: "", bridge: "" };
 try {
@@ -64,14 +59,14 @@ try {
   const created = await herdrRpc<{ workspace: { workspace_id: string }; root_pane: { pane_id: string } }>("workspace.create", { label: "herdr-web-ui-test-terminal-image", cwd: root, focus: true });
   workspace = created.workspace.workspace_id;
   const pane = created.root_pane.pane_id;
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", herdrProfiles: async () => [], tailscaleOwner: null, stateDir: join(root, "state") });
+  pcs = await imageTestPCs(root);
 
   // Remove inherited *live* herdr selectors for the native client. Its --session and XDG config
   // identify only the isolated test session. TMUX blocks herdr's file-transport fast path: pixels
   // must travel inline in this experiment, never by a filename sent by the terminal.
   native = new PtySession({ command: "/usr/bin/env", args: [
     ...Object.keys(process.env).filter((key) => key.startsWith("HERDR_")).flatMap((key) => ["-u", key]),
-    process.env["OVIS_HERDR_BIN"] || "herdr", "--session", process.env["HERDR_TEST_SESSION"] || "herdr-web-ui-test",
+    process.env["OVIS_HERDR_BIN"] || "herdr", "--session", TEST_SESSION,
   ], cols: 100, rows: 30, env: { TERM_PROGRAM: "xterm", TMUX: "fixture" }, onExit() {}, onData(data) {
     nativeOutput += data;
     if (nativeOutput.length > 8 * 1024 * 1024) throw new Error("Fixture native output exceeded its bound");
@@ -82,32 +77,11 @@ try {
     if (data.includes("\x1b[?1016$p")) native?.write("\x1b[?1016;4$y");
   } });
 
-  // Reuse the production frame relay. Its manager stands in for one SSH forward to this fixture.
-  // No actual SSH command or remote PC is accessed. This tests byte forwarding, not SSH/auth setup.
-  const endpoint = { url: `http://127.0.0.1:${server.port}`, token: "fixture-only" };
-  const manager = { endpoint: () => endpoint, trackTerminal: () => () => {} } as unknown as MachineManager;
-  proxy = Bun.serve<{ relay: MachineRelay }>({ port: 0, hostname: "127.0.0.1", async fetch(request, app) {
-    if (new URL(request.url).pathname !== "/ws") return new Response("not found", { status: 404 });
-    const relay = new MachineRelay(manager, "fixture-pc", false, (snapshot) => snapshot); relays.add(relay);
-    try { await relay.ready; } catch { relay.close(); return new Response("upstream failed", { status: 502 }); }
-    if (app.upgrade(request, { data: { relay } })) return;
-    relay.close(); return new Response("upgrade failed", { status: 400 });
-  }, websocket: {
-    open(client) { client.data.relay.bind(client); },
-    message(client, data) { client.data.relay.message(data); },
-    close(client) { client.data.relay.close(); relays.delete(client.data.relay); },
-  } });
-  for (const [route, port] of [["local", server.port], ["bridge", proxy.port]] as const) {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`); sockets.push(ws);
-    ws.onmessage = (event) => {
-      const frame = JSON.parse(String(event.data)) as ServerMessage;
-      if (frame.type !== "pty-data" || frame.pane_id !== pane) return;
-      captured[route] += frame.data;
+  for (const [route, address] of [["local", ""], ["bridge", pcs.far]] as const) {
+    sockets.push(imageProbeSocket(pcs.base + address, pane, 100, 30, (bytes) => {
+      captured[route] += bytes;
       if (captured[route].length > 8 * 1024 * 1024) throw new Error("Fixture attach output exceeded its bound");
-      if (frame.flow) ws.send(JSON.stringify({ type: "pty-ack", pane_id: pane, ...frame.flow }));
-    };
-    await until(() => ws.readyState === WebSocket.OPEN, `${route} socket`);
-    ws.send(JSON.stringify({ type: "attach", pane_id: pane, cols: 100, rows: 30, flow_control: "ack" }));
+    }));
     await until(() => captured[route].length > 0, `${route} initial frame`);
   }
 
@@ -115,11 +89,10 @@ try {
   const page = await (await appContext(browser, { viewport: { width: 1280, height: 850 } })).newPage();
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.addInitScript((id) => localStorage.setItem(`ovis:view:${id}`, "terminal"), pane);
-  await page.goto(`http://127.0.0.1:${server.port}/?pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  const terminal = `${pcs.base}/pane/${encodeURIComponent(pane)}/terminal`;
+  await page.goto(terminal);
+  await page.locator(".pane-terminal[data-renderer=ghostty] .xterm-screen").first().waitFor();
   await page.screenshot({ path: join(evidence, "before.png") });
-  await page.locator(".terminal-surface .xterm:visible").first().waitFor();
   await paneSendText(pane, `python3 -c 'import sys;sys.stdout.buffer.write(open("${fixture}","rb").read())'`);
   await paneSendKeys(pane, ["Enter"]);
   await page.getByText("IMAGE_END", { exact: false }).first().waitFor();
@@ -145,7 +118,7 @@ try {
   console.log(`Fixture evidence: ${evidence}`);
   if (process.env["IMAGE_HOLD_FILE"]) {
     const file = process.env["IMAGE_HOLD_FILE"]!; writeFileSync(file, "holding");
-    console.log(`Fixture URL: http://127.0.0.1:${server.port}/?pane=${encodeURIComponent(pane)}&view=terminal`);
+    console.log(`Fixture URL: ${terminal}`);
     for (const end = Date.now() + 600_000; Date.now() < end && await Bun.file(file).exists();) await Bun.sleep(500);
   }
   process.exitCode = result.local.image && result.bridgeFixture.image ? 0 : 2;
@@ -154,9 +127,7 @@ try {
   for (const [route, bytes] of Object.entries(captured)) writeFileSync(join(evidence, `${route}-attach.txt`), bytes);
   await browser?.close();
   for (const ws of sockets) ws.close();
-  for (const relay of relays) relay.close();
-  void proxy?.stop(true);
+  await pcs?.close();
   native?.kill(); await native?.exited;
-  void server?.stop();
   if (workspace) await herdrRpc("workspace.close", { workspace_id: workspace });
 }

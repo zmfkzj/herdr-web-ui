@@ -1,3 +1,4 @@
+import { reportedPaneTitle } from "../protocol/pane-title.ts";
 import type { AgentInfo, AgentSessionInfo, AgentStatus, PaneInfo, PaneLayoutSnapshot, PaneProcessInfo, SessionSnapshot, TabInfo, WorkspaceInfo } from "../protocol/runtime-api.ts";
 import { HC_OTHER_WORKSPACE_ID } from "../protocol/machines.ts";
 import type { CoreStatusTime, HerdrPane } from "../protocol/protocol.ts";
@@ -7,6 +8,7 @@ import { isRecord } from "./record.ts";
 import { worktreeOfLabels } from "./worktrees.ts";
 import { paneAgent, type ProgramPlatform, reportedAgent, reportedStatus } from "./agent-identity.ts";
 import { AGENT_CATALOG, catalogPlatform, type CatalogPlatform } from "../protocol/agent-catalog.ts";
+import { isAgentBusy, rollupStatus, statusTime } from "../protocol/agent-status.ts";
 import { shownStatusOfWord } from "../protocol/attention.ts";
 
 /**
@@ -22,6 +24,7 @@ export const HERDR_PROTOCOL = 22;
 export const OTHER_WORKSPACE_ID = HC_OTHER_WORKSPACE_ID;
 export const LAYOUT_DOC = "herdr-app";
 /** The labels the Herdr app groups its terminals by (herdr-app apps/web/src/window.rs): a terminal it has not placed is adopted there. */
+export const OTHER_LABEL = "ovis.other";
 export const SPACE_LABEL = "herdr.space";
 export const TAB_LABEL = "herdr.tab";
 /** The names a person gave a workspace or tab Ovis made: names live in the app's document, which Ovis never writes. */
@@ -61,20 +64,46 @@ export function agyPlanReview(status: HcStatus | null | undefined): boolean {
   return status?.app === "antigravity" && status.state === "blocked" && status.kind === "permission" && status.msg === "Approve plan";
 }
 
+/**
+ * A status report hc keeps under a terminal's `records` (a child report, OSC 7501 with an id), as a status: its words
+ * of the shape hc sends, nothing else. Null for one with no state word.
+ */
+function recordStatus(record: unknown): HcStatus | null {
+  if (!isRecord(record) || typeof record["state"] !== "string") return null;
+  const { app, title, msg, kind, progress } = record;
+  return {
+    state: record["state"],
+    ...(typeof app === "string" ? { app } : {}),
+    ...(typeof title === "string" ? { title } : {}),
+    ...(typeof msg === "string" ? { msg } : {}),
+    ...(typeof kind === "string" || kind === null ? { kind } : {}),
+    ...(typeof progress === "number" || progress === null ? { progress } : {}),
+  };
+}
+
+/**
+ * The report a terminal is shown by, as hc reads it (herdr-core status.rs `active`, `event_state`): its root report,
+ * else the first child record that is blocked (a startup trust dialog before the main session reports). Read alike from
+ * every hc: an older core (0.1.23) sends the same records, and only itself counted such a terminal as running. Its
+ * `status_ms` there still dates the root state only, so a time is read with a root report alone (`paneOf`).
+ */
+export function effectiveStatus(status: HcStatus | null | undefined, records: unknown): HcStatus | null {
+  if (status) return status;
+  if (!isRecord(records)) return null;
+  for (const record of Object.values(records)) {
+    const child = recordStatus(record);
+    if (child?.state === "blocked") return child;
+  }
+  return null;
+}
+
 export function agentStatusOf(status: HcStatus | null | undefined): AgentStatus {
   return agyPlanReview(status) ? "done" : reportedStatus(status?.state);
 }
-
-/** The first core that sends times in status events and applies them to cached remote records. */
-export function statusTimeSupported(version: string): boolean {
-  return Bun.semver.satisfies(version, ">=0.1.23");
-}
-
 export function coreStatusTime(status: HcStatus | null | undefined, ms: unknown): CoreStatusTime | undefined {
   // Agy can move between a prompt and plan review without changing hc's raw state or its timestamp.
   if (status?.app === "antigravity" && status.state === "blocked") return undefined;
-  const state = agentStatusOf(status);
-  return state !== "unknown" && typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? { state, status_ms: ms } : undefined;
+  return statusTime(agentStatusOf(status), ms);
 }
 
 /** The status a terminal shows (packages/protocol/attention.ts `shownStatusOfWord`), from its program's report. */
@@ -106,10 +135,10 @@ export function terminalPlatform(cwd: string | undefined, host: CoreHost): Progr
   return cwd.startsWith("/") ? "posix" : null;
 }
 
-export function agentOf(terminal: Pick<HcTerminal, "status" | "foreground"> & { cwd?: string | undefined; argv?: readonly string[] | undefined; pid?: number | null | undefined }, host: CoreHost): string | null {
+export function agentOf(terminal: Pick<HcTerminal, "status" | "records" | "foreground"> & { cwd?: string | undefined; argv?: readonly string[] | undefined; pid?: number | null | undefined }, host: CoreHost): string | null {
   const front = terminal.foreground;
   const platform = terminalPlatform(front?.cwd || terminal.cwd, host);
-  return paneAgent({ reported: terminal.status?.app, foreground: front?.argv?.length ? front.argv : front?.name ? [front.name] : null, foregroundPid: front?.pid ?? null, launcher: terminal.argv?.length ? { argv: terminal.argv, pid: terminal.pid ?? null } : null }, platform);
+  return paneAgent({ reported: effectiveStatus(terminal.status, terminal.records)?.app, foreground: front?.argv?.length ? front.argv : front?.name ? [front.name] : null, foregroundPid: front?.pid ?? null, launcher: terminal.argv?.length ? { argv: terminal.argv, pid: terminal.pid ?? null } : null }, platform);
 }
 
 /** hc's record of the process in front of a terminal (a record's `foreground`, a `foreground` event's data); null for none or another shape. */
@@ -136,15 +165,6 @@ export function opencodeRecords(records: unknown): string[] {
 
 
 export type SessionOf = (terminal: HcTerminal) => AgentSessionInfo | null;
-
-const STATUS_RANK: Record<string, number> = { blocked: 4, working: 3, done: 2, idle: 1 };
-
-/** A group's status is its most pressing pane's, as herdr's sidebar rolls it up. */
-function rollUp(statuses: readonly AgentStatus[]): AgentStatus {
-  let best: AgentStatus = "unknown";
-  for (const status of statuses) if ((STATUS_RANK[status] ?? 0) > (STATUS_RANK[best] ?? 0)) best = status;
-  return best;
-}
 
 /** A size the Herdr app gives a node (herdr-app apps/web/src/layout.rs `Size`): pixels, or a weight that shares its row; none weighs 1. */
 type Size = { px: number } | { weight: number };
@@ -226,7 +246,7 @@ const nameKey = (name: string): string => name.toLowerCase().replace(/[^\p{L}\p{
 /**
  * The Herdr app names a tab after its program until someone names it, and such a tab shows its agent's
  * session title (herdr-app defaults/mods/tabs/main.js): no name of its own here either. The app's program
- * names are its own ("Copilot", "oh-my-pi"), so the agent's id and catalog name are read without case
+ * names are its own ("Droid", "oh-my-pi"), so the agent's id and catalog name are read without case
  * or punctuation. Only the app's names: one given through Ovis (`ovis.tab`) is a name someone gave, an
  * agent's name typed as one included. As in the app, only the tab's first agent counts, known as a pane's is.
  */
@@ -336,7 +356,7 @@ function groups(terminals: readonly HcTerminal[], layout: unknown, host: CoreHos
     moved = false;
     const still: HcTerminal[] = [];
     for (const terminal of waiting) {
-      const home = terminal.parent ? tabOf.get(terminal.parent) : undefined;
+      const home = terminal.parent && terminal.labels?.[OTHER_LABEL] !== "1" ? tabOf.get(terminal.parent) : undefined;
       if (!home) { still.push(terminal); continue; }
       let tabId = `${home.group.id}:${terminal.address}`;
       for (let n = 2; ids.has(tabId); n++) tabId = `${home.group.id}:${terminal.address}:${n}`;
@@ -385,30 +405,33 @@ export function reportedFacts(status: HcStatus | null | undefined): Pick<HerdrPa
   return {
     ...(status.state === "blocked" && typeof kind === "string" && kind !== "" ? { agent_kind: kind } : {}),
     ...(status.state === "blocked" && typeof msg === "string" && msg.trim() !== "" ? { agent_message: msg } : {}),
-    ...((status.state === "working" || status.state === "blocked") && typeof progress === "number" && Number.isInteger(progress) && progress >= 0 && progress <= 100 ? { agent_progress: progress } : {}),
+    ...(isAgentBusy(status.state) && typeof progress === "number" && Number.isInteger(progress) && progress >= 0 && progress <= 100 ? { agent_progress: progress } : {}),
   };
 }
 
 export function paneOf(terminal: HcTerminal, workspaceId: string, tabId: string, shown: ReadonlySet<string>, host: CoreHost, firstTurn?: FirstTurn, sessionOf?: SessionOf): HerdrPane {
   const cwd = terminal.foreground?.cwd ?? terminal.cwd;
   const session = sessionOf?.(terminal) ?? null;
-  const time = coreStatusTime(terminal.status, terminal.status_ms);
+  const status = effectiveStatus(terminal.status, terminal.records);
+  const time = terminal.status ? coreStatusTime(status, terminal.status_ms) : undefined;
+  const agent = agentOf(terminal, host);
   return {
     ...(time ? { core_status_time: time } : {}),
     ...(session ? { agent_session: session } : {}),
     ...(terminal.parent && terminal.parent !== terminal.address && shown.has(terminal.parent) ? { parent_pane_id: terminal.parent } : {}),
     ...(terminal.labels?.[SPACE_LABEL] === workspaceId && terminal.labels?.[TAB_LABEL] === tabId ? {} : { own_tab: true as const }),
-    ...reportedFacts(terminal.status),
+    ...reportedFacts(status),
     pane_id: terminal.address,
     terminal_id: terminal.address,
     grid: { cols: terminal.cols, rows: terminal.rows },
     workspace_id: workspaceId,
     tab_id: tabId,
-    agent: agentOf(terminal, host),
-    agent_status: shownStatusOf(terminal.status, terminal.turn, terminal.labels, firstTurn?.(terminal)),
+    agent,
+    agent_status: shownStatusOf(status, terminal.turn, terminal.labels, firstTurn?.(terminal)),
     cwd,
     foreground_cwd: cwd,
-    title: terminal.title ?? null,
+    // Antigravity leaves its terminal the shell's title, and calls its conversation by name in its report
+    title: reportedPaneTitle(agent, status?.title) ?? terminal.title ?? null,
     terminal_title: terminal.title ?? null,
     label: terminal.labels?.[PANE_NAME_LABEL] || terminal.name || null,
     focused: false,
@@ -495,7 +518,7 @@ export function buildSnapshot(terminals: readonly HcTerminal[], layout: unknown,
       const alone = zoomed.get(tab.id);
       const focused = alone ?? tabPanes[0]!.pane_id;
       // an unnamed tab is named by its place among the tabs shown, as herdr names one
-      tabs.push({ tab_id: tab.id, workspace_id: group.id, label: tab.label || String(tabIndex + 1), number: tabIndex + 1, agent_status: rollUp(tabPanes.map((pane) => pane.agent_status)), focused: false, pane_count: tabPanes.length });
+      tabs.push({ tab_id: tab.id, workspace_id: group.id, label: tab.label || String(tabIndex + 1), number: tabIndex + 1, agent_status: rollupStatus(tabPanes.map((pane) => pane.agent_status)), focused: false, pane_count: tabPanes.length });
       layouts.push({
         workspace_id: group.id,
         tab_id: tab.id,
@@ -514,7 +537,7 @@ export function buildSnapshot(terminals: readonly HcTerminal[], layout: unknown,
       label: group.label,
       number: index + 1,
       active_tab_id: group.tabs[0]!.id,
-      agent_status: rollUp(groupPanes.map((pane) => pane.agent_status)),
+      agent_status: rollupStatus(groupPanes.map((pane) => pane.agent_status)),
       focused: false,
       pane_count: groupPanes.length,
       tab_count: group.tabs.length,

@@ -47,10 +47,10 @@ final class BundledShell {
     /** The page a bundled start opens first while a worker of the network's copy may be left (needsBoot): outside every PC's scope, which no worker controls. */
     static final String BOOT_PATH = "/_ovis/boot";
 
-    /** The cache the client keeps its own files in (FILES_CACHE in apps/web/src/lib/shellMode.ts, which a test holds this to): kept, as no worker serves from it. */
+    /** The cache the client keeps its own files in (FILES_CACHE in apps/web/bridge/lib/shellMode.ts, which a test holds this to): kept, as no worker serves from it. */
     static final String FILES_CACHE = "ovis-files-v1";
 
-    private static final Pattern SCOPE_FILE = Pattern.compile("/s/[^/]+/(manifest\\.webmanifest|sw\\.js|~render)");
+    private static final Pattern SCOPE_FILE = Pattern.compile("/s/[^/]+/(manifest\\.webmanifest|sw\\.js|(?:before/)?~render|next/|before/)");
 
     static final String BOOT_HTML =
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Ovis</title>" +
@@ -143,13 +143,17 @@ final class BundledShell {
         }
 
         static final Route INDEX = file("index.html", null);
+        /** The new screens of a PC, in a shell that has them (scripts/next-shell-build.ts). */
+        static final Route NEXT = file("next.html", INDEX);
+        /** The finished shell of 0.5.19 for a PC that still runs it, in a shell that carries it (scripts/before-shell.ts). */
+        static final Route BEFORE = file("before.html", INDEX);
         static final Route RENDER = new Route(Kind.FILE, 200, "render.html", null, null, "text/html", true);
         static final Route WORKER = body(RETIRING_WORKER, "text/javascript");
     }
 
     /**
      * How the shell's host answers `method` for `path` (as the request carries it, percent-encoded), as Pages answers
-     * app.ovis.sh (scripts/shell-build.ts shellRedirects): a PC's manifest, worker and render host under its scope, the
+     * app.ovis.sh (scripts/shell-build.ts shellRedirects): a PC's manifest, worker, new screens and render host under its scope, the
      * shell for anything else there, a file of the shell where there is one, a 404 for a hashed asset there is not,
      * and the shell for any other address. Two exceptions: Pages sends `/s/<id>` to `/s/<id>/` (an answer here cannot
      * redirect, so it is the shell there too, which reads its PC from either), and every `sw.js` retires
@@ -168,7 +172,9 @@ final class BundledShell {
         if (scoped.matches()) {
             String file = scoped.group(1);
             if (file.equals("sw.js")) return Route.WORKER;
-            if (file.equals("~render")) return Route.RENDER;
+            if (file.endsWith("~render")) return Route.RENDER;
+            if (file.equals("next/")) return Route.NEXT;
+            if (file.equals("before/")) return Route.BEFORE;
             return Route.file("manifest.webmanifest", Route.status(404));
         }
         if (path.equals("/sw.js")) return Route.WORKER;

@@ -8,7 +8,7 @@ export const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
 export const REVALIDATE = "no-cache";
 
 /**
- * The hosted shell's mark that this browser held a pairing or a sign-in (apps/web/src/lib/relay/keptStorage.ts), set by the host
+ * The hosted shell's mark that this browser held a pairing or a sign-in (apps/web/bridge/lib/relay/keptStorage.ts), set by the host
  * on `KEPT_PATH`: a browser clearing the page's storage keeps the cookies a server set. 400 days, Chrome's longest.
  */
 export const KEPT_PATH = "/kept";
@@ -200,8 +200,7 @@ export const pagePolicy = (mediaSource: string | null): string => [
 /**
  * The two policies a dist-shell's `_headers` gives (scripts/shell-build.ts shellHeaders): `page` on every path,
  * `render` alone on a PC's render host, the first detached there. Read from the copy served, so the Android app
- * (apps/mobile/scripts/bundled-shell.ts) and the regional copy (apps/relay/shell-mirror.ts) send what Pages sends for that very
- * copy; anything else in that place throws.
+ * (apps/mobile/scripts/bundled-shell.ts) sends what Pages sends for that very copy; anything else in that place throws.
  */
 export function shellPoliciesOf(headers: string): { page: string; render: string } {
   const blocks = new Map<string, string[]>();
@@ -220,10 +219,3 @@ export function shellPoliciesOf(headers: string): { page: string; render: string
   }
   return { page: page[0], render: render[0] };
 }
-
-/**
- * Where the regional copy keeps those two policies, beside the files it serves: apps/relay/shell-mirror.ts writes them
- * from the copy's `_headers`, and its Caddy site (scripts/shell-build.ts shellCaddyfile) reads them on every answer,
- * so a policy changes there with the copy, as it does on Pages.
- */
-export const SHELL_POLICY_FILES = { page: ".policy-page", render: ".policy-render" } as const;

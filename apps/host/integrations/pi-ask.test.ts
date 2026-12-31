@@ -64,6 +64,43 @@ async function submit(path: string, body: unknown): Promise<{ status: number; bo
 }
 
 describe("pi-ask bridge extension", () => {
+  it("says a session is fresh only when its branch is readable and holds no entry", async () => {
+    const path = socketPath();
+    const bridge = createPiAskBridge({ events: bus(), socketPath: path, pid: 4242 });
+    bridges.push(bridge);
+    let branch: () => unknown = () => [];
+    await bridge.start(ui("/sessions/new.jsonl", () => branch()));
+    const branchState = async () => await (await fetchPiBridge(path, "/v1/state", { headers: { "x-ovis-branch": "1" } })).json() as PiAskBridgeState;
+    const initial = await branchState();
+    expect(initial).toMatchObject({ fresh: true, selection: null });
+    expect(typeof initial.freshGeneration).toBe("string");
+    // the entries Pi records as it starts are still fresh, in any number, with the same generation
+    branch = () => [{ type: "model_change", id: "m", parentId: null }, { type: "thinking_level_change", id: "t", parentId: "m" }];
+    expect(await branchState()).toMatchObject({ fresh: true, freshGeneration: initial.freshGeneration, selection: null });
+    // appending the first message on that branch preserves the generation onto selection
+    branch = () => [{ type: "model_change", id: "m", parentId: null }, { type: "thinking_level_change", id: "t", parentId: "m" }, { type: "message", id: "u", parentId: "t", message: { role: "user", content: [] } }];
+    expect(await branchState()).toMatchObject({ selection: { generation: initial.freshGeneration, leaf: "u" } });
+    // a /tree navigation (bridge.start) changes the fresh generation
+    branch = () => [];
+    await bridge.start(ui("/sessions/new.jsonl", () => branch()));
+    const navigated = await branchState();
+    expect(navigated).toMatchObject({ fresh: true, selection: null });
+    expect(navigated.freshGeneration).not.toBe(initial.freshGeneration);
+    // anything else, a message, an unreadable branch, a branch that is not a list: none is fresh
+    for (const next of [() => [{ type: "model_change", id: "m", parentId: null }, { type: "label", id: "l", parentId: "m" }], () => [{ type: "message", id: "u", message: { role: "user", content: [] } }],
+      () => { throw new Error("not bound"); }, () => undefined, () => "x"]) {
+      branch = next;
+      const seen = await branchState();
+      expect(seen.fresh).toBeUndefined();
+      expect(seen.freshGeneration).toBeUndefined();
+    }
+    // a caller that does not ask for the branch (the old request) sees no new field
+    branch = () => [];
+    const bare = await state(path);
+    expect(bare).not.toHaveProperty("fresh");
+    expect(bare).not.toHaveProperty("freshGeneration");
+  });
+
   it("serves the open forms on a socket only the user can open", async () => {
     const events = bus();
     const path = socketPath();
@@ -513,6 +550,21 @@ describe("pi-ask bridge extension", () => {
       }
       expect(await change(path, { pid: 99, effort: "high" })).toMatchObject({ status: 409, body: { ok: false, error: "wrong_process" } });
       expect(session.calls).toEqual([]);
+    });
+
+    it("applies a change only in the session it names, and one that names none, as an older Ovis sends, in the current one", async () => {
+      const { path, session } = await serve([sonnet, mini], sonnet);
+      const here = "/sessions/one.jsonl", elsewhere = "/sessions/two.jsonl";
+
+      for (const pick of [{ effort: "high" }, { model: "openai/gpt-mini" }, { effort: "no such level" }, { model: "no/such" }]) {
+        expect(await change(path, { pid: 4242, ...pick, sessionFile: elsewhere })).toMatchObject({ status: 409, body: { ok: false, error: "wrong_session" } });
+      }
+      for (const sessionFile of [null, 3, { file: here }]) expect(await change(path, { pid: 4242, effort: "high", sessionFile })).toMatchObject({ status: 400, body: { error: "invalid_request" } });
+      expect([session.calls, session.renders]).toEqual([[], 0]);
+
+      expect((await change(path, { pid: 4242, effort: "high", sessionFile: here })).body).toMatchObject({ ok: true, state: { thinkingLevel: "high" } });
+      expect((await change(path, { pid: 4242, effort: "low" })).body).toMatchObject({ ok: true, state: { thinkingLevel: "low" } });
+      expect(session.calls).toEqual(["effort:high", "effort:low"]);
     });
 
     it("answers the composer's model API through Ovis's pi driver, from pi's state after each change", async () => {

@@ -1,5 +1,24 @@
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { Env } from "../../cli/setup/places.ts";
+
+/**
+ * The AppImage that this very program runs from: its file, and the folder that its runtime mounts it at or unpacks it into. The
+ * name of a file alone (APPIMAGE) may be left over from another one, which the app was only opened from.
+ */
+export function ownImage(env: Env, execPath: string): { readonly file: string; readonly folder: string } | null {
+  const file = env["APPIMAGE"], folder = env["APPDIR"]?.replace(/\/+$/, "");
+  return file && folder && execPath.startsWith(`${folder}/`) ? { file, folder } : null;
+}
+
+/**
+ * Tells what lies in `folder`, or in that of an earlier run of the same AppImage: the end of its name is another one each time
+ * (`.mount_Ovis-lA1b2C3`, `appimage_extracted_<hash>`). An update starts the next one with what this one was given and has added.
+ */
+export function ofImage(folder: string): (path: string) => boolean {
+  const [, stem] = /^(.*\/\.mount_.+)[A-Za-z0-9]{6}$/.exec(folder) ?? /^(.*\/appimage_extracted_)[0-9a-f]+$/.exec(folder) ?? [];
+  return (path) => path === folder || path.startsWith(`${folder}/`) || (stem !== undefined && path.startsWith(stem) && /^[A-Za-z0-9]+(?:\/|$)/.test(path.slice(stem.length)));
+}
 
 /**
  * The folder this AppImage unpacked itself into to run without FUSE (`--appimage-extract-and-run`
@@ -8,10 +27,9 @@ import { basename, join } from "node:path";
  * runtime names it `appimage_extracted_<hash>` in the temporary folder and is meant to remove it
  * after the app exits, but it was seen left behind (about 400 MB), so the app removes it as it quits.
  */
-export function extractedAppDir(env: Record<string, string | undefined>, execPath: string): string | null {
-  const dir = env["APPDIR"]?.replace(/\/+$/, "");
-  if (!env["APPIMAGE"] || env["NO_CLEANUP"] !== undefined || !dir || !/^appimage_extracted_[0-9a-f]+$/.test(basename(dir))) return null;
-  return execPath.startsWith(`${dir}/`) ? dir : null;
+export function extractedAppDir(env: Env, execPath: string): string | null {
+  const folder = ownImage(env, execPath)?.folder;
+  return folder && env["NO_CLEANUP"] === undefined && /^appimage_extracted_[0-9a-f]+$/.test(basename(folder)) ? folder : null;
 }
 
 /**

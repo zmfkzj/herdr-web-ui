@@ -16,7 +16,7 @@ import { withTempDir } from "../../../packages/protocol/fs-test-helpers.ts";
 
 const COMPACT = { ...UNASKED_ROSTER_WIRE, compact: true };
 
-function harness({ deviceId, readOnly = false, relay, revokedAlready = false, store, machineEvents, open = false }: { deviceId?: string; readOnly?: boolean; relay?: MachineRelay; revokedAlready?: boolean; store?: DeviceStore; open?: boolean; machineEvents?: MachineEventDocument } = {}) {
+function harness({ deviceId, readOnly = false, relay, revokedAlready = false, store, machineEvents, open = false, gui }: { gui?: NonNullable<Parameters<typeof createConnections>[0]["gui"]>; deviceId?: string; readOnly?: boolean; relay?: MachineRelay; revokedAlready?: boolean; store?: DeviceStore; open?: boolean; machineEvents?: MachineEventDocument } = {}) {
   const log: string[] = [];
   const revocations: (() => void)[] = [];
   const devices = store ?? {
@@ -37,7 +37,7 @@ function harness({ deviceId, readOnly = false, relay, revokedAlready = false, st
   const clients = new Set<Client>([client]);
   const present = new Set<Client>([client]);
   const connections = createConnections({
-    clients, present, pending, devices,
+    clients, present, pending, devices, ...gui && { gui },
     detachClaimed: () => log.push("detach claimed"),
     dropClaims: () => log.push("drop claims"),
   });
@@ -68,25 +68,27 @@ function watching() {
 }
 const GRID = { cols: 80, rows: 24 };
 
-it("offers blocking hook cards only to a connected driver watching that pane's Chat", () => {
-  const h = harness();
-  h.client.data.attached.set("p", { keepSize: false });
-  h.client.data.conversationWatches.add("p");
-  h.client.data.promptWatches.add("p");
-  expect(h.chatConnected("p")).toBe(false);
-  h.client.data.conversationInterests.add("p");
-  expect(h.chatConnected("p")).toBe(false); // older client: its watch survives a temporary Terminal view
-  h.client.data.attached.set("p", { keepSize: false, visibleCards: true });
-  expect(h.chatConnected("p")).toBe(true);
-  expect(h.chatConnected("other")).toBe(false);
-  h.client.data.conversationInterests.delete("p");
-  expect(h.chatConnected("p")).toBe(false);
-  h.client.data.conversationInterests.add("p");
-  h.setRole(h.client, "observe");
-  expect(h.chatConnected("p")).toBe(false);
-  h.setRole(h.client, "interact");
-  h.end(h.client, "closed");
-  expect(h.chatConnected("p")).toBe(false);
+it("only the admitted sender can report a delivered Pi command, never a watcher or a late receipt after revocation", () => {
+  const seen: string[] = [];
+  const gui = {
+    entered: (_client: Client, pane: string) => { seen.push(pane); },
+    submitted: (_client: Client, _pane: string, text: string) => { seen.push(text); },
+    revoked() {}, closed() {},
+  };
+  const watch = harness({ gui, readOnly: true });
+  expect(watch.admit(watch.client)).toBe(true);
+  expect(watch.client.data.piDelivered).toBeUndefined();
+  const active = harness({ gui, deviceId: "browser" });
+  expect(active.admit(active.client)).toBe(true);
+  const report = active.client.data.piDelivered!;
+  report("p", 1, "/gui view W1");
+  active.setRole(active.client, "observe");
+  report("p", 2, "/gui view W2");
+  active.setRole(active.client, "interact");
+  active.revoke();
+  report("p", 3, "/gui view W3");
+  expect(active.client.data.piDelivered).toBeUndefined();
+  expect(seen).toEqual(["p", "/gui view W1"]);
 });
 
 it("a refusal fired between the upgrade and opening prevents admission", () => {
@@ -414,7 +416,7 @@ it("sends no client a PC's own agent_refs, so none restores a row or a value thi
   const agents = [{ pane_id: "pA", agent: "codex", agent_status: "working", tokens: { quota: "SECRET" } }] as unknown as AgentInfo[];
   const snapshot = { version: "test", protocol: 22, workspaces: [], tabs: [], layouts: [], panes, agents,
     agent_refs: [{ pane_id: "pA", agent: "codex", agent_status: "done", tokens: { quota: "SECRET" } }] } as SessionSnapshot;
-  const event: MachineEvent = { type: "machines", machines: [{ id: "remote", name: "Away", kind: "ssh", enabled: true, state: "connected", error: null, snapshot }] };
+  const event: MachineEvent = { type: "machines", machines: [{ id: "remote", name: "Away", kind: "address", enabled: true, state: "connected", error: null, snapshot }] };
   const machineEvents: MachineEventDocument = {
     manager: { subscribe: (listener) => { listener(event); return () => {}; }, list: () => [] },
     herdrSidebar: { get: () => ({ rows: [{ name: "quota", rules: [{ equals: "SECRET", hide: true }] }], by_agent: {} }), subscribe: () => () => {} },
@@ -433,9 +435,27 @@ it("sends no client a PC's own agent_refs, so none restores a row or a value thi
   }
 });
 
+it("tells a client of a change of the browser panels only when it said it reads them again, never an older one", () => {
+  const listeners = new Set<() => void>();
+  const machineEvents: MachineEventDocument = {
+    manager: { subscribe: () => () => {}, list: () => [] },
+    browserPanels: { subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; } },
+  };
+  for (const [wire, told] of [[UNASKED_ROSTER_WIRE, []], [COMPACT, []], [{ ...COMPACT, browserPanels: true }, [{ type: "machine-event", event: { type: "browser-panels" } }, { type: "machine-event", event: { type: "browser-panels" } }]]] as const) {
+    const { client } = harness({ machineEvents });
+    const sent: unknown[] = [];
+    Object.assign(client, { send: (raw: string) => { sent.push(JSON.parse(raw)); return raw.length; } });
+    setMachineEvents(client, true, wire);
+    for (const listener of [...listeners]) listener();
+    expect(sent).toEqual([...told]);
+    setMachineEvents(client, false);
+  }
+  expect(listeners.size).toBe(0);
+});
+
 it("sends a PC's snapshot without agents to a compact client as it came, rather than nothing", () => {
   const { agents: _agents, ...partial }: SessionSnapshot = { version: "test", protocol: 22, workspaces: [], tabs: [], layouts: [], panes: [], agents: [] };
-  const event = { type: "machines", machines: [{ id: "remote", name: "Away", kind: "ssh", enabled: true, state: "connected", error: null, snapshot: partial }] } as unknown as MachineEvent;
+  const event = { type: "machines", machines: [{ id: "remote", name: "Away", kind: "address", enabled: true, state: "connected", error: null, snapshot: partial }] } as unknown as MachineEvent;
   const machineEvents: MachineEventDocument = { manager: { subscribe: (listener) => { listener(event); return () => {}; }, list: () => [] } };
   const { client } = harness({ machineEvents });
   const sent: string[] = [];

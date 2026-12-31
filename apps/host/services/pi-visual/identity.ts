@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync } from "node:fs";
 import { paneGet } from "../../herdr/client.ts";
-import { piTranscriptPath } from "../../agents/pi/pi.ts";
+import { isOriginalPi, piTranscriptPath } from "../../agents/pi/pi.ts";
 import { object, type PiVisualIdentity } from "../../../../packages/protocol/pi-visual.ts";
 
 export class VisualError extends Error {
@@ -25,7 +25,7 @@ export function sessionKey(path: string, id: string): string { return createHash
 export async function originalPi(paneId: string, expected?: string): Promise<PiPane> {
   if (!paneId || paneId.length > 256) throw new VisualError("invalid_pane", "Invalid pane");
   const pane = await paneGet(paneId);
-  if ((pane.agent ?? pane.agent_session?.agent) !== "pi") throw new VisualError("original_pi_required", "This feature requires original Pi, not omp", 409);
+  if (!isOriginalPi(pane.agent ?? pane.agent_session?.agent)) throw new VisualError("original_pi_required", "This feature requires original Pi, not omp", 409);
   const transcript = await piTranscriptPath(paneId);
   if (!transcript || !("path" in transcript)) throw new VisualError("pi_session_unavailable", "Send a message in Pi before opening visual tools", 409);
   const header = readHeader(transcript.path); const sessionId = header.id as string;
@@ -33,6 +33,6 @@ export async function originalPi(paneId: string, expected?: string): Promise<PiP
   if (expected !== undefined && session !== expected) throw new VisualError("pi_session_changed", "Pi session changed; reopen the panel", 409);
   // Resolve again after asynchronous discovery, so a switched pane never gets its predecessor's tools.
   const current = await paneGet(paneId);
-  if ((current.agent ?? current.agent_session?.agent) !== "pi" || current.agent_session?.value !== pane.agent_session?.value || current.terminal_id !== pane.terminal_id) throw new VisualError("pi_session_changed", "Pi session changed; reopen the panel", 409);
+  if (!isOriginalPi(current.agent ?? current.agent_session?.agent) || current.agent_session?.value !== pane.agent_session?.value || current.terminal_id !== pane.terminal_id) throw new VisualError("pi_session_changed", "Pi session changed; reopen the panel", 409);
   return { paneId, path: transcript.path, sessionId, session, cwd: current.foreground_cwd ?? current.cwd ?? null };
 }

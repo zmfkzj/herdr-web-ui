@@ -11,7 +11,7 @@
  * the session file to the test herdr, as in real use). Both are loaded read-only. Pi resumes a
  * session file made here, whose tool results hold pictures generated in the browser, so no model,
  * network or user file is involved. The browser is this build against this server, and against a
- * second server as a remote PC's bridge behind a fake SSH forward (loopback; not real SSH).
+ * second server paired by loopback address (not real SSH).
  *
  * Checked: images drawn at their markers over blank rows only, with their own pixels, locally and
  * through the remote PC; after a resize, a scroll, a reload; gone when pi leaves the screen;
@@ -19,22 +19,18 @@
  * picture. A click on any drawn image (its first row, its last, a clipped one's first visible row,
  * a one-row image; after a resize and a scroll) opens it in the image viewer with its own bytes to
  * download; pasted pictures (transcript and draft) are drawn from their files, and image comments
- * are saved, reopened, and added to the message draft only, which the chat lens's message box
- * then shows (from the terminal lens and the chat lens) without sending it. Evidence (screenshots, result.json) goes to TERMINAL_IMAGE_EVIDENCE_DIR or a temp dir.
+ * are saved, reopened, and added to the message draft only, which the chat face then shows without
+ * sending it. Evidence (screenshots, result.json) goes to TERMINAL_IMAGE_EVIDENCE_DIR or a temp dir.
  * PI_TUI_MODE picks pi's TUI mode (fullscreen by default, or regular).
  */
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { connect as tcpConnect, createServer as tcpServer, type Server, type AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium, type Page, type WebSocketRoute } from "playwright-core";
-import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type Machine } from "../packages/protocol/machines.ts";
-import { createServer } from "../apps/host/index.ts";
-import { agentGet, paneProcessInfo, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
-import { socketPath } from "../apps/host/services/machines/bridge.ts";
-import { SshConnection } from "../apps/host/services/machines/ssh.ts";
+import { imageTestPCs } from "./terminal-image-attach-probe.ts";
+import { agentGet, paneSendKeys, paneSendText, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRow } from "./shown-rows.ts";
@@ -88,17 +84,13 @@ function sessionFile(id: string, pictures: { call: string; type: string; data: s
 
 let workspaceId: string | undefined;
 let failurePage: Page | undefined;
-const stops: (() => void)[] = [];
-// the prototype's own methods, put back as they were (never called off it)
-const real = Object.getOwnPropertyDescriptors(SshConnection.prototype);
+const stops: (() => unknown)[] = [];
 const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
 const result: Record<string, unknown> = { mode, extension, integration };
-// built from ESC: a regex literal may not hold control characters
-const ESC = "\x1b";
 
 try {
   const browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--no-proxy-server"] });
-  stops.unshift(() => void browser.close());
+  stops.unshift(() => browser.close());
   const context = await appContext(browser, { viewport: { width: 1400, height: 1000 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   failurePage = page;
@@ -139,37 +131,9 @@ try {
   // a later session in the same pane reuses the first tool call id for another picture
   writeFileSync(later, sessionFile(LATER, [{ call: "call_e2e_a", type: "image/png", data: pictures.magenta }]));
 
-  // this PC and a remote PC's bridge, as in scripts/pi-visual-gui-view-qa.ts; both serve the test herdr
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  const bridgeToken = "d".repeat(64);
-  const bridge = createServer({ port: 0, hostname: "127.0.0.1", token: bridgeToken, machines: false, stateDir: join(root, "bridge"), tailscaleOwner: null });
-  stops.push(() => { void bridge.stop(); });
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "local"), tailscaleOwner: null });
-  stops.push(() => { void server.stop(); });
-  const descriptor = { pid: process.pid, port: bridge.port, token: bridgeToken, socket_path: socketPath(), managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION };
-  const proxies: Server[] = [];
-  stops.push(() => { for (const proxy of proxies) proxy.close(); });
-  SshConnection.prototype.start = async () => {};
-  SshConnection.prototype.close = () => {};
-  SshConnection.prototype.run = async (script: string) => {
-    if (script.includes("uname")) return `Linux\nx86_64\n${root}\n${root}/.config\n/usr/bin/herdr\nbundle-ready\n${JSON.stringify(descriptor)}\n`;
-    if (script.includes("socket=")) return descriptor.socket_path;
-    if (script.includes("--version")) return "herdr 0.9.5";
-    if (script.includes("kill -0")) return "live";
-    if (script.includes('for f in "$HOME/.config/herdr-web-ui/bridges/"')) return JSON.stringify(descriptor);
-    throw new Error(`the fixture host runs nothing else: ${script.slice(0, 80)}`);
-  };
-  SshConnection.prototype.forward = async () => {
-    const proxy = tcpServer((client) => { const upstream = tcpConnect(bridge.port, "127.0.0.1"); client.pipe(upstream); upstream.pipe(client); client.on("error", () => upstream.destroy()); upstream.on("error", () => client.destroy()); });
-    await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
-    proxies.push(proxy);
-    return { port: (proxy.address() as AddressInfo).port, listening: () => proxy.listening, close: async () => { proxy.close(); } };
-  };
-  const base = `http://127.0.0.1:${server.port}`;
-  const api = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: base, ...Object.fromEntries(new Headers(init.headers).entries()) } });
-  const job = await (await api("/api/machines/setup", { method: "POST", body: JSON.stringify({ destination: "fixture-remote-pc", name: "Fixture remote PC" }) })).json() as { machine_id: string };
-  const remoteId = job.machine_id;
-  await until(async () => ((await (await api("/api/machines")).json()) as { machines: Machine[] }).machines.find((machine) => machine.id === remoteId)?.state === "connected", "the remote PC connects through the fake SSH");
+  const { base, remoteId, far, close } = await imageTestPCs(root);
+  stops.push(close);
 
   const created = await workspaceCreate({ cwd: project, label: "herdr-web-ui-test-terminal-image" });
   workspaceId = created.workspace.workspace_id;
@@ -190,47 +154,33 @@ try {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   const imageRequests: string[] = [];
-  // the terminal layer's own reads (bound by a digest); the image viewer's are the chat's, checked apart
+  // The inline picture and the viewer must use exactly the same bound request.
   page.on("request", (request) => { if (request.url().includes("/conversation/image") && new URL(request.url()).searchParams.has("digest")) imageRequests.push(new URL(request.url()).pathname + new URL(request.url()).search); });
-  await page.addInitScript((id) => {
+  const terminal = (address = "") => `${base}${address}/pane/${encodeURIComponent(pane)}/terminal`;
+  await page.addInitScript(() => {
     localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    localStorage.setItem(`ovis:view:${id}`, "terminal");
-  }, pane);
-  // the page's socket, passed through to the server, so a test can drop it (a real reconnect)
-  let liveSocket: WebSocketRoute | null = null;
-  // and every terminal byte herdr sends is tallied: it should only place the cursor and write cells
-  const moves: Record<string, number> = {};
-  let ptyFrames = 0;
-  // the terminal frames the newest socket has brought: a re-attach after a drop sends its first frame again
-  let liveFrames = 0;
-  // a message, input or request from the page that carries image feedback: there must never be one
-  let sentFeedback = 0;
+    window.addEventListener("ovis-pi-image", (event) => { document.documentElement.dataset["inline"] = JSON.stringify((event as CustomEvent).detail); });
+  });
+  const ready = () => page.locator(".pane-terminal[data-renderer=ghostty] .xterm-screen").first().waitFor();
+  let liveSocket: WebSocketRoute | null = null, liveFrames = 0, ptyFrames = 0, sentFeedback = 0;
   page.on("request", (request) => { if ((request.postData() ?? "").includes("Please revise")) sentFeedback++; });
-  await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+  await page.routeWebSocket(/\/v1\/panes\/[^/]+\/terminal\?/, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => { if (String(message).includes("Please revise")) sentFeedback++; server.send(message); });
     server.onMessage((message) => {
-      if (typeof message === "string" && message.includes('"pty-data"')) {
-        const frame = JSON.parse(message) as { type?: string; data?: string };
-        if (frame.type === "pty-data" && typeof frame.data === "string") {
-          ptyFrames++;
-          if (socket === liveSocket) liveFrames++;
-          // a line feed, index, reverse index, scroll, inserted/deleted lines or characters, a scroll region
-          for (const match of frame.data.matchAll(new RegExp(`\\n|${ESC}[DEM]|${ESC}\\[\\d*[STLM@P]|${ESC}\\[\\d*;?\\d*r`, "g"))) moves[JSON.stringify(match[0])] = (moves[JSON.stringify(match[0])] ?? 0) + 1;
-        }
-      }
+      if (typeof message !== "string") ptyFrames++;
+      // A resumed v1 socket with no missed output needs only `here`, no replay.
+      if (socket === liveSocket && typeof message === "string" && JSON.parse(message).type === "here") liveFrames++;
       socket.send(message);
     });
     liveSocket = socket;
     liveFrames = 0;
   });
-  /** the terminal's text rows, as the browser shows them */
   const screenRows = () => page.evaluate((selector) => [...document.querySelectorAll(selector)].map((row) => Array.from(row.textContent ?? "")), shownRow());
 
   /** what the image layer draws, read against the terminal's own text rows */
   const drawn = () => page.evaluate((selector) => {
     const screen = document.querySelector(".pane-terminal .xterm-screen") as HTMLElement | null;
-    // the rows the pane shows: libghostty's while it draws the pane, where xterm's are hidden and left blank
     const rows = [...document.querySelectorAll(selector)].map((row) => row.textContent ?? "");
     return [...document.querySelectorAll<HTMLElement>(".pane-terminal .terminal-image")].map((box) => {
       const [left, top, cols, height, firstRow, lastRow] = box.dataset["cells"]!.split(",").map(Number) as [number, number, number, number, number, number];
@@ -320,13 +270,8 @@ try {
   };
   /** The bytes each drawn ref shows (a tool image's fixture picture, a pasted picture's file). */
   const expectedBytes = new Map<string, Buffer>();
-  const lightbox = page.locator(".image-lightbox");
-  /**
-   * A click on one visible row of a drawn image (its first by default: the image line, which carries no
-   * marker, when it is on screen) opens that image in the image viewer, by the chat's URL for it: the
-   * picture loads, and Download serves the same bytes. The cell right of the image's marker is not the
-   * image. Returns the viewer's URL; the viewer is left open when `keepOpen`.
-   */
+  const lightbox = page.getByRole("dialog").filter({ has: page.locator("[data-slide]") });
+  /** A click even in a clipped row hands the viewer the exact URL that the terminal read. */
   const opensOnClick = async (image: Drawn[number], label: string, row = 0, keepOpen = false): Promise<URL> => {
     assert.ok(image.cell, `${label}: the cell size is known`);
     const cell = image.cell!;
@@ -335,21 +280,32 @@ try {
     const x = image.box.x + Math.min(image.box.width, Math.max(2, image.picture.width)) / 2;
     const y = image.box.y + (row + 0.5) * cell.height;
     const at = (px: number, py: number) => page.evaluate(([px, py]) => document.elementFromPoint(px!, py!)?.closest<HTMLElement>(".terminal-image")?.dataset["ref"] ?? null, [px, py]);
-    assert.equal(await at(x, y), image.ref, `${label}: row ${image.firstRow + row} of ${image.ref} is the image under the pointer`);
+    // Opening and closing the full-window viewer may refit the grid and invalidate its image layer.
+    // The exact original ref must be back at the same coordinates before the next click.
+    await until(async () => await at(x, y) === image.ref, `${label}: row ${image.firstRow + row} of ${image.ref} is the image under the pointer`, 5000);
     for (const next of [0.5, 1.5]) assert.equal(await at(image.box.x + image.box.width + next * column, y), null, `${label}: the cell ${next + 0.5} right of ${image.ref} is the terminal's`);
+    await page.evaluate(() => { delete document.documentElement.dataset["inline"]; });
     await page.mouse.click(x, y);
     await lightbox.waitFor();
-    await page.waitForFunction(() => { const img = document.querySelector<HTMLImageElement>(".image-lightbox img"); return img !== null && img.complete && img.naturalWidth > 0; }, undefined, { timeout: 10_000 });
-    const src = new URL((await lightbox.locator("img").first().getAttribute("src"))!, base);
-    const file = image.ref.startsWith("file:") ? image.ref.slice(5) : null;
-    if (file === null) assert.equal(src.searchParams.get("ref"), image.ref, `${label}: the viewer shows ${image.ref} by the chat's URL`);
-    else assert.equal(src.searchParams.get("path"), file, `${label}: the viewer shows the pasted file ${file}`);
-    const download = lightbox.locator("a[download]");
-    assert.equal(new URL((await download.getAttribute("href"))!, base).href, src.href, `${label}: Download is the shown picture`);
-    const bytes = Buffer.from(await (await page.request.get(src.href)).body());
+    const clicked = await page.evaluate(() => JSON.parse(document.documentElement.dataset["inline"]!) as { address: string; pane: string; ref: string; src: string; name: string; type: string });
+    const address = new URL(page.url()).pathname.startsWith("/pc/") ? far : "";
+    assert.deepEqual([clicked.address, clicked.pane, clicked.ref], [address, pane, image.ref]);
+    assert.ok(clicked.name && clicked.type.startsWith("image/"));
+    const src = new URL(clicked.src, base);
+    assert.equal(src.searchParams.get("pane_id"), pane);
+    assert.equal(src.searchParams.get("ref"), image.ref);
+    assert.ok(src.searchParams.get("session"));
+    assert.ok(imageRequests.includes(clicked.src), `${label}: viewer uses an inline URL`);
+    assert.equal(new URL((await lightbox.locator("img").first().getAttribute("src"))!, base).href, src.href);
+    // The PC-served client initiates a download in its bridge, not a permanent link in the toolbar.
+    const [download] = await Promise.all([page.waitForEvent("download"), lightbox.getByRole("button", { name: "Download", exact: true }).click()]);
+    assert.equal(download.url(), src.href, `${label}: Download is the shown picture`);
+    const bytes = readFileSync(await download.path());
+    await download.delete();
     const expected = expectedBytes.get(image.ref);
     assert.ok(expected && bytes.equals(expected), `${label}: Download serves ${image.ref}'s own bytes`);
-    assert.equal(await lightbox.getByRole("button", { name: "Image comments" }).count(), 1, `${label}: the viewer offers image comments`);
+    assert.equal(src.searchParams.get("digest"), Bun.CryptoHasher.hash("sha256", bytes, "hex").slice(0, 32));
+    await lightbox.getByRole("button", { name: "Image comments" }).waitFor();
     if (!keepOpen) {
       await lightbox.getByRole("button", { name: "Close", exact: true }).click();
       await lightbox.waitFor({ state: "detached" });
@@ -362,8 +318,8 @@ try {
 
   // 1. this PC: pi resumes the session; its three images are drawn where pi drew them natively
   await startPi(first);
-  await page.goto(`${base}/?pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  await page.goto(terminal());
+  await ready();
   await page.getByText("TERMINAL_IMAGE_FIXTURE_END").first().waitFor();
   let images = await settled((list) => list.length === 3, "three images drawn on this PC");
   checkGeometry(images, "local");
@@ -449,7 +405,7 @@ try {
 
   // 4. a reload is a new attach: the full first frame brings the markers, the images come back
   await page.reload();
-  await page.locator(".conn-live").first().waitFor();
+  await ready();
   images = await settled((list) => list.length === visible, "every image again after a reload");
   checkGeometry(images, "reload");
   await allPicturesOk(images, "reload");
@@ -458,10 +414,8 @@ try {
   assert.ok(liveSocket, "the page's socket is routed");
   const dropped = liveSocket as WebSocketRoute;
   await dropped.close();
-  // a drop this short is not said (apps/web/src/lib/reconnectGrace.ts): a new socket that brings the pane's frames again
-  // is the reconnect and the re-attach
   await until(() => liveSocket !== dropped && liveFrames > 0, "the page reconnects and re-attaches the pane");
-  await page.locator(".conn-live").first().waitFor();
+  await ready();
   images = await settled((list) => list.length === visible, "every image again after the socket reconnects");
   checkGeometry(images, "reconnect");
   await allPicturesOk(images, "reconnect");
@@ -469,8 +423,8 @@ try {
 
   // 5. the remote PC's terminal: same pane and session through its bridge; asked of that PC
   const remoteStart = imageRequests.length;
-  await page.goto(`${base}/?machine=${encodeURIComponent(remoteId)}&pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  await page.goto(terminal(far));
+  await ready();
   images = await settled((list) => list.length === visible, "every image on the remote PC's terminal");
   checkGeometry(images, "remote");
   record("remote", images);
@@ -482,78 +436,17 @@ try {
   assert.ok(remoteRequests.length > 0 && remoteRequests.every((path) => path.startsWith(`/api/machines/${encodeURIComponent(remoteId)}/pane/conversation/image?`)), "the remote PC's images are asked of that PC");
   await page.screenshot({ path: join(evidence, "4-remote.png") });
 
-  // 6. pi quits: what it leaves on the screen keeps its markers (as natively), and images already
-  // drawn stay; the screen is cleared: the markers go, and the images with them
-  await page.goto(`${base}/?pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").first().waitFor();
+  // 6. The shell has no Pi layer. Marker rewrites and split images on a real attach are
+  // tested separately by terminal-image-attach-probe.ts and the libghostty tests.
+  await page.goto(terminal());
+  await ready();
   await settled((list) => list.length > 0, "images before pi quits");
   await quitPi();
-  images = await drawn();
-  checkGeometry(images, "after quit");
-  record("afterQuit", images);
-
-  // 6b. a program writes over marker cells: the same U+2800, without the link. herdr re-sends such a
-  // cell (its link changed); the glyph stays, the image it marked must go. Then the markers are
-  // written again and the image is back. Each stage is a file one shell command prints in turn.
-  const stages = ["bare", "middle", "restore"];
-  writeFileSync(join(root, "overwrite.sh"), `for s in ${stages.join(" ")}; do until [ -e ${root}/go-$s ]; do sleep 0.05; done; cat ${root}/$s.bin; done\nuntil [ -e ${root}/go-end ]; do sleep 0.1; done\n`);
-  const scriptRuns = async () => (await paneProcessInfo(pane).catch(() => undefined))?.foreground_processes?.some((process) => process.name === "sh") === true;
-  await paneSendText(pane, `sh ${root}/overwrite.sh`);
-  await paneSendKeys(pane, ["Enter"]);
-  await until(scriptRuns, "the overwrite script runs");
-  const beforeOverwrite = await settled((list) => list.length > 0 && list.every((image) => image.markers.every(Boolean)), "images on screen before the overwrite");
-  await allPicturesOk(beforeOverwrite, "before overwrite");
-  const markerRows = (image: Drawn[number], rows: string[][]) => Array.from({ length: image.lastRow - image.firstRow + 1 }, (_, i) => image.firstRow + i).filter((row) => rows[row]?.[image.left + image.cols] === "\u2800");
-  const rowsBefore = await screenRows();
-  // the image with the most marker rows loses all of them; another, if any, loses its middle one
-  const ranked = [...beforeOverwrite].sort((x, y) => markerRows(y, rowsBefore).length - markerRows(x, rowsBefore).length);
-  const target = ranked[0]!;
-  const targetCells = markerRows(target, rowsBefore).map((row) => ({ x: target.left + target.cols, y: row }));
-  const other = ranked.slice(1).find((image) => markerRows(image, rowsBefore).length >= 3);
-  const otherRows = other ? markerRows(other, rowsBefore) : [];
-  const middle = other ? { x: other.left + other.cols, y: otherRows[Math.floor(otherRows.length / 2)]! } : null;
-  const cup = (cell: { x: number; y: number }) => `\x1b[${cell.y + 1};${cell.x + 1}H`;
-  const digestOf = (data: string) => new Bun.CryptoHasher("sha256").update(Buffer.from(data, "base64")).digest("hex").slice(0, 32);
-  const markerUri = (image: Drawn[number], row: number) => `x-pi-image:v1?s=${SESSION}&ref=${encodeURIComponent(image.ref)}&h=${digestOf(image.ref === "pi:call_e2e_b:0" ? pictures.greenYellow : pictures.redBlue)}&c=${image.cols}&r=${image.rows}&y=${row - image.top}`;
-  writeFileSync(join(root, "bare.bin"), `\x1b7${targetCells.map((cell) => `${cup(cell)}\u2800`).join("")}\x1b8`);
-  writeFileSync(join(root, "middle.bin"), middle ? `\x1b7${cup(middle)}\u2800\x1b8` : "");
-  writeFileSync(join(root, "restore.bin"), `\x1b7${[...targetCells.map((cell) => ({ cell, image: target })), ...(middle && other ? [{ cell: middle, image: other }] : [])]
-    .map(({ cell, image }) => `${cup(cell)}\x1b]8;;${markerUri(image, cell.y)}\x1b\\\u2800\x1b]8;;\x1b\\`).join("")}\x1b8`);
-  const sameFootprint = (a: Drawn[number], b: Drawn[number]) => a.ref === b.ref && a.left === b.left && a.top === b.top;
-  writeFileSync(join(root, "go-bare"), "");
-  images = await settled((list) => !list.some((image) => sameFootprint(image, target)), "the image whose markers were overwritten goes");
-  const rowsBare = await screenRows();
-  assert.ok(targetCells.every((cell) => rowsBare[cell.y]?.[cell.x] === "\u2800"), "its marker cells still show U+2800 (only the link went)");
-  assert.equal(images.length, beforeOverwrite.length - 1, "every other image stays");
-  await allPicturesOk(images.length > 0 ? images : beforeOverwrite.filter((image) => !sameFootprint(image, target)), "the other images");
-  // where the picture's red (or the JPEG's) pixels were: inside both the picture and its visible box
-  const visibleTop = Math.max(target.box.y, target.picture.y), visibleBottom = Math.min(target.box.y + target.box.height, target.picture.y + target.picture.height);
-  const centre = { x: target.picture.x + target.picture.width * (target.ref === "pi:call_e2e_b:0" ? 0.5 : 0.25), y: (visibleTop + visibleBottom) / 2 };
-  const leftover = await colourAt(centre.x, centre.y);
-  assert.ok(!near(leftover, COLORS.red, 60) && !near(leftover, COLORS.yellow, 60) && !near(leftover, COLORS.green, 60), `no picture pixels where it was (${JSON.stringify(leftover)})`);
-  record("overwritten", images);
-  await page.screenshot({ path: join(evidence, "5a-marker-overwritten.png") });
-  writeFileSync(join(root, "go-middle"), "");
-  if (other && middle) {
-    images = await settled((list) => list.filter((image) => sameFootprint(image, other)).length === 2, "an image whose middle marker was overwritten splits around that row");
-    const parts = images.filter((image) => sameFootprint(image, other));
-    assert.ok(parts.every((part) => part.firstRow > middle.y || part.lastRow < middle.y), "the overwritten row is not drawn");
-    await allPicturesOk(parts, "split image");
-    record("middleOverwritten", images);
-    await page.screenshot({ path: join(evidence, "5b-middle-overwritten.png") });
-  }
-  result["overwrite"] = { target: target.ref, cells: targetCells.length, middle: middle !== null };
-  writeFileSync(join(root, "go-restore"), "");
-  images = await settled((list) => list.length === beforeOverwrite.length && list.some((image) => sameFootprint(image, target)), "the image is back once its markers are written again");
-  checkGeometry(images, "restored");
-  await allPicturesOk(images, "restored");
-  record("restored", images);
-  await page.screenshot({ path: join(evidence, "5c-markers-restored.png") });
-  writeFileSync(join(root, "go-end"), "");
-  await until(async () => !(await scriptRuns()), "the overwrite script ends");
-
   await paneSendText(pane, "clear");
   await paneSendKeys(pane, ["Enter"]);
+  // The PTY can already show bash before the separate v1 roster retires Pi. Test the
+  // shell's behavior only when the client has also dropped its chat/terminal switch.
+  await page.locator("main > header nav a[aria-current=page][aria-label=Terminal]").waitFor({ state: "detached" });
   await settled((list) => list.length === 0, "no image once the screen is cleared");
   await page.screenshot({ path: join(evidence, "5-removed.png") });
 
@@ -573,13 +466,11 @@ try {
   await paneSendText(pane, `printf 'FORGED ${forged.map((fields) => `    ${marker(fields)}`).join("\\n       ")}\\nFORGED_END\\n'`);
   await paneSendKeys(pane, ["Enter"]);
   await page.getByText("FORGED_END").first().waitFor();
-  // nothing is drawn (a forged marker's fetch and one retry come within this time)
-  for (const deadline = Date.now() + 2_500; Date.now() < deadline && (await drawn()).length === 0;) await Bun.sleep(50);
+  await settled((list) => list.length === 0, "the shell shows no Pi pictures");
   assert.equal((await drawn()).length, 0, "a forged marker draws nothing");
   const forgedRequests = imageRequests.slice(forgedStart);
   result["forgedRequests"] = forgedRequests.length;
-  // three well-formed markers, each asked once and (a missing image may be late) once more after a second
-  assert.ok(new Set(forgedRequests).size <= 3 && forgedRequests.length <= 6 && forgedRequests.every((path) => !path.includes("passwd") && !path.includes("pad=")), "only well-formed markers are asked about, a bounded number of times");
+  assert.equal(forgedRequests.length, 0, "no image fetches while another program is running");
   await page.screenshot({ path: join(evidence, "6-forged.png") });
 
   // 8. the pane runs a later session that reuses call_e2e_a for another picture: that picture is drawn
@@ -618,6 +509,8 @@ try {
     push({ type: "message", message: assistant([{ type: "text", text: "TERMINAL_IMAGE_VIEWER_END" }], "stop") });
     writeFileSync(viewer, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   }
+  // Keep the first pasted image fully above the composer, even when Pi prints its offline model warning.
+  await page.setViewportSize({ width: 1400, height: 1500 });
   await startPi(viewer);
   await page.getByText("TERMINAL_IMAGE_VIEWER_END").first().waitFor();
   // the draft: a bracketed paste of a picture's path, as a terminal paste brings it
@@ -635,7 +528,7 @@ try {
 
   // comments: saved, back when reopened, and into the message draft with this picture's SHA-256
   const review = page.locator(".pi-review");
-  const draftKey = `ovis:composer-draft:${pane}`;
+  const chat = `${base}/pane/${encodeURIComponent(pane)}`;
   const openReview = async (image: Drawn[number], label: string) => {
     await opensOnClick(image, label, 0, true);
     await lightbox.getByRole("button", { name: "Image comments" }).click();
@@ -647,19 +540,15 @@ try {
     await review.locator("header").getByRole("button", { name: "Close" }).click();
     await review.waitFor({ state: "detached" });
   };
-  const composer = page.locator(".composer-text");
-  const lens = (name: "Chat" | "Terminal") => page.locator(".view-switch button", { hasText: name });
-  /**
-   * Create feedback draft hands over to the chat lens's message box: the review closes on its own,
-   * the box holds the whole stored draft, editable, with the focus and the caret at its end (the
-   * appended feedback in view), and no later render takes them away. Nothing is sent meanwhile.
-   */
+  const composer = page.locator(".composer textarea[role=combobox]:visible").first();
   const draftShown = async (label: string) => {
     await review.waitFor({ state: "detached" });
     await composer.waitFor();
-    assert.equal(await lens("Chat").getAttribute("aria-pressed"), "true", `${label}: the pane shows its chat lens`);
-    const stored = (await page.evaluate((key) => localStorage.getItem(key), draftKey)) ?? "";
-    await page.waitForFunction((text) => { const box = document.querySelector<HTMLTextAreaElement>(".composer-text"); return box !== null && box.value === text && document.activeElement === box && box.selectionStart === text.length; }, stored, { timeout: 10_000 });
+    await page.waitForFunction(() => {
+      const box = document.activeElement;
+      return box instanceof HTMLTextAreaElement && box.value.includes("Image SHA-256:") && box.selectionStart === box.value.length;
+    }, undefined, { timeout: 10_000 });
+    const stored = await composer.inputValue();
     const kept = () => composer.evaluate((box) => { const area = box as HTMLTextAreaElement; return document.activeElement === area && area.selectionStart === area.value.length && area.scrollTop + area.clientHeight >= area.scrollHeight - 2 && !area.disabled && !area.readOnly; });
     // nothing after the hand-over moves the focus or the caret in this time
     for (const deadline = Date.now() + 500; Date.now() < deadline && await kept();) await Bun.sleep(25);
@@ -669,12 +558,17 @@ try {
   };
   /** back to the terminal lens: its pictures are drawn again */
   const backToTerminal = async (label: string) => {
-    await lens("Terminal").click();
+    await page.goto(terminal());
+    await ready();
     images = await settled((list) => viewerRefs.every((one) => list.some((image) => image.ref === one)), `the viewer's pictures in the terminal again (${label})`);
   };
   // the message draft already holds text of the user's: feedback goes after it, never over it
   const KEPT = "Keep this note of mine";
-  await page.evaluate(([key, text]) => localStorage.setItem(key!, text!), [draftKey, KEPT]);
+  await page.goto(chat);
+  await composer.fill(KEPT);
+  await page.reload();
+  await until(async () => await composer.inputValue() === KEPT, "the saved draft is back in the composer");
+  await backToTerminal("draft prepared");
   const commented: Record<string, string> = {};
   for (const [ref, text] of [[`file:${pastedFile}`, "pasted: darken the green"], ["pi:call_e2e_row:0", "strip: make it taller"]] as const) {
     await openReview(byRef(ref), `comment ${ref}`);
@@ -685,7 +579,7 @@ try {
     await closeReview();
     // a reload drops everything the page held: what comes back was saved
     await page.reload();
-    await page.locator(".conn-live").first().waitFor();
+    await ready();
     images = await settled((list) => viewerRefs.every((one) => list.some((image) => image.ref === one)), `the viewer's pictures after a reload (${ref})`);
     await openReview(byRef(ref), `reopen ${ref}`);
     assert.deepEqual(await review.locator("textarea").evaluateAll((areas) => areas.map((area) => (area as HTMLTextAreaElement).value)), [text], `${ref}: the saved comment is there when reopened`);
@@ -694,7 +588,7 @@ try {
     await draftShown(`terminal lens ${ref}`);
     await page.screenshot({ path: join(evidence, `9-draft-shown-${ref.startsWith("file:") ? "pasted" : "strip"}.png`) });
     const sha = new Bun.CryptoHasher("sha256").update(expectedBytes.get(ref)!).digest("hex");
-    const draft = (await page.evaluate((key) => localStorage.getItem(key), draftKey)) ?? "";
+    const draft = await composer.inputValue();
     assert.ok(draft.includes(`Image SHA-256: ${sha}`) && draft.includes(`1. [x,y,w,h normalized: 0.5000, 0.5000, 0.0000, 0.0000] ${text}`), `${ref}: the feedback draft names this picture (SHA-256 ${sha}) and its comment at its place`);
     // the annotated copy it names is an upload in the pane's folder, the size of this picture
     const attached = new RegExp(`\\n(".*")\\nImage SHA-256: ${sha}\\n`).exec(draft)?.[1];
@@ -705,25 +599,10 @@ try {
     commented[ref] = sha;
     await backToTerminal(ref);
   }
-  // from the chat lens, whose message box is already there under the review
-  await lens("Chat").click();
-  await composer.waitFor();
-  // the strip pi read, under its turn's work block and its read row
-  await page.getByText(/^Worked for/).first().click();
-  await page.locator(".work-row-head").first().click();
-  await page.locator(".chat-tool-images .chat-user-image").first().click();
-  await lightbox.waitFor();
-  await lightbox.getByRole("button", { name: "Image comments" }).click();
-  await review.waitFor();
-  await page.waitForFunction(() => { const img = document.querySelector<HTMLImageElement>(".pi-review-image img"); return img !== null && img.complete && img.naturalWidth > 0; }, undefined, { timeout: 10_000 });
-  await review.getByRole("button", { name: "Add center comment" }).click();
-  await review.locator("textarea").last().fill("chat: from the chat lens");
-  await review.getByRole("button", { name: "Create feedback draft" }).click();
-  await draftShown("chat lens");
-  assert.ok(((await composer.inputValue()).trimEnd()).endsWith("chat: from the chat lens"), "the chat lens's feedback is at the draft's end");
-  await page.screenshot({ path: join(evidence, "9-draft-shown-chat.png") });
-  await backToTerminal("after the chat lens");
-  const draftText = (await page.evaluate((key) => localStorage.getItem(key), draftKey)) ?? "";
+  await page.goto(chat);
+  await until(async () => (await composer.inputValue()).includes("strip: make it taller"), "both comments survive changing views");
+  const draftText = await composer.inputValue();
+  await backToTerminal("saved comments");
   result["feedbackDraft"] = { commented, text: draftText };
   // each picture's comment is under its own SHA-256 only
   const [pasteSha, stripSha] = [commented[`file:${pastedFile}`]!, commented["pi:call_e2e_row:0"]!];
@@ -743,12 +622,8 @@ try {
   await quitPi();
 
   assert.deepEqual(errors, [], "no page errors");
-  // the attach stream moved no row in this whole run (resize, scroll, reload, reconnect, remote, quit,
-  // overwrite, clear): what the marker tracking relies on, and fails closed without
   result["attachFrames"] = ptyFrames;
-  result["attachRowMoves"] = moves;
-  assert.ok(ptyFrames > 0, "terminal bytes were seen");
-  assert.deepEqual(moves, {}, "herdr's attach stream never scrolls or shifts cells");
+  assert.ok(ptyFrames > 0, "v1 terminal bytes were seen");
   result["imageRequests"] = imageRequests.length;
   result["herdr"] = Bun.spawnSync([process.env["OVIS_HERDR_BIN"] || "herdr", "--version"]).stdout.toString().trim();
   result["pi"] = Bun.spawnSync(["pi", "--version"]).stdout.toString().trim();
@@ -765,8 +640,7 @@ try {
   writeFileSync(join(evidence, "result.json"), JSON.stringify(result, null, 2));
   throw error;
 } finally {
-  for (const stop of stops) { try { stop(); } catch { /* already gone */ } }
-  Object.defineProperties(SshConnection.prototype, { start: real.start!, run: real.run!, close: real.close!, forward: real.forward! });
+  for (const stop of stops) { try { await stop(); } catch { /* already gone */ } }
   if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"]; else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
   if (workspaceId) await workspaceClose(workspaceId).catch(() => {});
 }

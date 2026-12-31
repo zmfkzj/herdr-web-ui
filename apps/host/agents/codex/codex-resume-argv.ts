@@ -1,57 +1,30 @@
-import { codexArgsAt } from "./codex-executable.ts";
+import { windowsArgv, type ProcessRow } from "../../platform/windows-processes.ts";
+import { codexArgsAt } from "../../herdr-core/codex-executable.ts";
+import { CODEX_MULTI_VALUE_FLAGS, CODEX_SINGLE_VALUE_FLAGS, localCodexCommand, skipCodexOption } from "../../herdr-core/codex-startup.ts";
 import { UUID } from "./codex-transcript-parser.ts";
 
-const CODEX_SINGLE_VALUE_FLAGS = new Set([
-  "-c", "--config", "--enable", "--disable", "--env", "-m", "--model",
-  "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd", "--add-dir",
-  "-a", "--ask-for-approval", "--remote", "--remote-auth-token-env",
-]);
-const CODEX_MULTI_VALUE_FLAGS = new Set(["-i", "--image"]);
-const CODEX_ROOT_BOOL_FLAGS = new Set([
-  "--yolo", "--full-auto", "--dangerously-bypass-approvals-and-sandbox",
-  "--no-daemon", "--oss", "--search", "--no-alt-screen",
-]);
-const CODEX_RESUME_ONLY_BOOL_FLAGS = new Set(["--all", "--include-non-interactive"]);
-const NON_CHAT_COMMANDS = new Set([
-  "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "plugin", "app-server", "remote-control",
-  "completion", "update", "doctor", "sandbox", "debug", "queue", "archive", "delete", "unarchive",
-  "migrate-rollouts", "migrate-nfs-db", "exec-server", "features", "help", "apply", "a", "cloud",
-]);
-
-/** Advance past one known Codex CLI option at `argv[i]`, or null on an unknown/terminator flag. */
-function skipCodexOption(argv: readonly string[], i: number, inResume: boolean): number | null {
-  const arg = argv[i]!;
-  if (arg === "--" || (inResume && (arg === "--last" || arg === "-l"))) return null;
-  if (CODEX_SINGLE_VALUE_FLAGS.has(arg)) return i + 2;
-  if (CODEX_MULTI_VALUE_FLAGS.has(arg)) {
-    // clap declares `-i`/`--image` with `num_args = 1..`, consuming all non-flag tokens until the next option.
-    let next = i + 1;
-    while (next < argv.length && !argv[next]!.startsWith("-")) next++;
-    return next === i + 1 ? null : next;
-  }
-  const eq = arg.indexOf("=");
-  if (eq > 0) {
-    const flag = arg.slice(0, eq);
-    if (CODEX_SINGLE_VALUE_FLAGS.has(flag) || CODEX_MULTI_VALUE_FLAGS.has(flag)) return i + 1;
-    return null;
-  }
-  if (CODEX_ROOT_BOOL_FLAGS.has(arg) || (inResume && CODEX_RESUME_ONLY_BOOL_FLAGS.has(arg))) return i + 1;
-  return null;
+export function windowsCodexArgv(row: ProcessRow): string[] | null {
+  const argv = windowsArgv(row.commandLine ?? "");
+  if (!argv[0]) return null;
+  if (row.path) argv[0] = row.path;
+  return argv;
 }
 
-/** Only the first positional argument can name a subcommand. A resume prompt can itself be "review". */
-export function interactiveCodexArgs(args: readonly string[]): boolean {
-  for (let i = 0; i < args.length;) {
+/** A Windows executable path alone cannot distinguish a TUI from a remote client or batch run. */
+export function windowsCodexCommand(row: ProcessRow) {
+  const argv = windowsCodexArgv(row);
+  return argv && localCodexCommand(argv);
+}
+
+/** A profile, remote server or explicit TUI override can select a different footer. */
+export function usesLocalCodexStatusLine(args: readonly string[]): boolean {
+  if (localCodexCommand(["codex", ...args]) !== "interactive") return false;
+  for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (arg === "--") return true;
-    if (!arg.startsWith("-")) return !NON_CHAT_COMMANDS.has(arg);
-    if (["--strict-config", "--approve-for-me", "--dangerously-bypass-hook-trust", "--worktree"].includes(arg)) {
-      i++;
-      continue;
-    }
-    const next = skipCodexOption(args, i, false);
-    if (next === null || next > args.length) return false;
-    i = next;
+    if (arg === "--") break;
+    if (arg.startsWith("-p") || /^(?:--cloud|--profile)(?:=|$)/.test(arg)) return false;
+    const option = arg === "-c" || arg === "--config" ? args[++i] : /^(?:-c=?|--config=)(.+)$/.exec(arg)?.[1];
+    if (option && /^\s*tui\s*(?:=|\.\s*status_line(?:_provider)?\b)/.test(option)) return false;
   }
   return true;
 }

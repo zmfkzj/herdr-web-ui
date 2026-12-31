@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { withTempDir } from "../packages/protocol/fs-test-helpers.ts";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { conflictMarkers, foldChangelog, FRAGMENTS_DIR, fragmentFiles, linkPr, parseFragment } from "./changelog-fold.ts";
 import { releaseNotes } from "./release-notes.ts";
@@ -42,6 +42,19 @@ describe("changelog fold", () => {
     expect(folded).toContain("## [Unreleased]\n\n## [1.2.3]");
     // a fragment merged after the fold would ship unnoted, so the pre-tag gate refuses it
     expect(() => releaseNotes("1.2.3", "1.2.3", 'version = "1.2.3"', folded, summaries, ["late.md"])).toThrow("changelog.d/ still holds late.md");
+  });
+
+  test("the whole release body fits GitHub's limit including the final newline, or links the tagged changelog", () => {
+    const told = { fixed: ["A < B."] };
+    const summaries = JSON.stringify({ "1.2.3": { en: told, ko: told, ja: told, zh: told } });
+    const render = (more: string, fragments: string[] = []) =>
+      releaseNotes("1.2.3", "1.2.3", 'version = "1.2.3"', `## [1.2.3]\n\n### Fixed\n- 🐑${more}\n`, summaries, fragments);
+    const fill = "x".repeat(125_000 - Array.from(render("")).length - 1);
+    const exact = render(fill);
+    expect(Array.from(`${exact}\n`)).toHaveLength(125_000);
+    expect(exact).toContain("<details><summary>Full changelog</summary>");
+    expect(render(fill + "x")).toBe("### Bug fixes\n\n- A &lt; B.\n\n[Full changelog for Ovis 1.2.3](https://github.com/ovis-sh/ovis/blob/v1.2.3/CHANGELOG.md)");
+    expect(() => render(fill + "x", ["late.md"])).toThrow("changelog.d/ still holds late.md");
   });
 
   test("an empty Unreleased with fragments, and Unreleased with no fragments, both release", () => {
@@ -94,16 +107,11 @@ describe("changelog fold", () => {
     expect(linked.get("Fixed")).toEqual([`- A.\n  Wrapped.\n  ([#9](${pull(9)}))`, `- B. ([#9](${pull(9)}) by @x)`, `- Follow-up to [#80](${pull(80)}).\n  ([#9](${pull(9)}))`]);
   });
 
-  test("only regular, visible files besides the README are fragments", () => {
-    const dir = mkdtempSync(join(tmpdir(), "changelog-d-"));
-    try {
-      for (const name of ["b.md", "a.md", "README.md", ".a.md.swp", ".DS_Store"]) writeFileSync(join(dir, name), "");
-      mkdirSync(join(dir, "sub"));
-      expect(fragmentFiles(dir)).toEqual(["a.md", "b.md"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  test("only regular, visible files besides the README are fragments", () => withTempDir("changelog-d-", (dir) => {
+    for (const name of ["b.md", "a.md", "README.md", ".a.md.swp", ".DS_Store"]) writeFileSync(join(dir, name), "");
+    mkdirSync(join(dir, "sub"));
+    expect(fragmentFiles(dir)).toEqual(["a.md", "b.md"]);
+  }));
 
   test("conflict markers are found only as whole markers at a line start", () => {
     expect(conflictMarkers("a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> main\n")).toEqual([2, 4, 6]);

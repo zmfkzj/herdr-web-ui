@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { evaluate, namedCommands, type Evals } from "./skill-evals.ts";
+import { withTempDir } from "../packages/protocol/fs-test-helpers.ts";
+import { checkoutCommand } from "../apps/cli/worker-prompts.ts";
+import { evaluate, namedCommands, playRun, sdkSurfaceProblems, type Evals } from "./skill-evals.ts";
 
 const scratch: string[] = [];
 afterAll(() => {
@@ -60,6 +62,29 @@ describe("skill evals", () => {
     expect(namedCommands(skill)).toEqual(new Map([
       ["ovis pair", new Set(["--code"])], ["ovis status", new Set(["--json"])], ["ovis add", new Set(["--account"])], ["ovis login", new Set(["--web"])],
     ]));
+  });
+
+  test("reads no flag in the JSON a call passes a tool, and each one beside it", () => {
+    const skill = "```sh\novis sdk call x --input '{\"args\":[\"--model\",\"m\"]}' --read-only\n```\n";
+    expect(namedCommands(skill)).toEqual(new Map([["ovis sdk", new Set(["--input", "--read-only"])]]));
+  });
+
+  test("checks commands in the offline guides as well as in the main skill", async () => {
+    const dir = repo({ ...GOOD, guides: ["skills/demo/topic.md"] });
+    writeFileSync(join(dir, "skills/demo/topic.md"), "Run `ovis status --missing`.");
+    expect((await evaluate("skills/demo/evals/evals.json", dir)).some(result => result.problem?.includes("--missing"))).toBe(true);
+  });
+
+  test("resolves links in nested guides relative to the guide file", async () => {
+    const topic = "skills/demo/references/topic.md";
+    const dir = repo({ ...GOOD, guides: [topic] });
+    mkdirSync(join(dir, "skills/demo/references"));
+    writeFileSync(join(dir, topic), "Read [the guide](../../../GUIDE.md).");
+    const check = async () => (await evaluate("skills/demo/evals/evals.json", dir)).filter(r => r.problem);
+    expect(await check()).toEqual([]);
+    writeFileSync(join(dir, topic), "Read [the guide](../../GUIDE.md).");
+    expect(await check()).toEqual([{ name: "covers skills/GUIDE.md",
+      problem: "skills/demo/references/topic.md links ../../GUIDE.md, which skills/demo/evals/evals.json has no file eval for" }]);
   });
 
   test("pass when every named command answers its help and every file and fact holds", async () => {
@@ -120,4 +145,81 @@ describe("skill evals", () => {
       { name: "GUIDE.md says \"# Gone\"", problem: "GUIDE.md no longer says \"# Gone\"" },
     ]);
   });
+
+  test("checks all distributed SDK command examples against the installed schemas", () => {
+    const dir = join(import.meta.dir, "../skills/ovis-workspace");
+    const files = readdirSync(join(dir, "references")).filter(name => name.endsWith(".md")).map(name => `skills/ovis-workspace/references/${name}`);
+    const evals = JSON.parse(readFileSync(join(dir, "evals/evals.json"), "utf8")) as Evals;
+    expect(evals.guides?.toSorted()).toEqual(files.sort());
+    for (const path of [evals.skill, ...files]) {
+      expect(sdkSurfaceProblems(readFileSync(join(import.meta.dir, "..", path), "utf8")), path).toEqual([]);
+    }
+  });
+
+  test("checks missing and wrapped inputs with the CLI's field overrides and quoting", async () => {
+    const fenced = (args: string) => ["```sh", `ovis sdk call ${args}`, "```"].join("\n");
+    const list = "workspaces.worktrees_list";
+    expect(sdkSurfaceProblems(`Use \`ovis sdk call ${list}\` to inspect them.`)).toEqual([]);
+    expect(sdkSurfaceProblems(fenced(list))[0]).toContain("workspaceId");
+    expect(sdkSurfaceProblems(fenced("machines.list"))).toEqual([]);
+    expect(sdkSurfaceProblems(fenced(list + ' --workspace-id "work space"'))).toEqual([]);
+    expect(sdkSurfaceProblems(fenced("tasks.read --input '{}' --id=T"))).toEqual([]);
+    const wrapped = (json: string) => fenced("tasks.read \\\n    --input    '" + json + "'");
+    expect(sdkSurfaceProblems(wrapped('{"id":"T"}'))).toEqual([]);
+    expect(sdkSurfaceProblems(wrapped('{"paneId":"P"}'))[0]).toContain("tasks.read --input");
+    expect(sdkSurfaceProblems(fenced("tasks.read --id 'unterminated"))[0]).toContain("unclosed quote");
+    const evals = { commands: [{ name: "ovis sdk", help: help("Usage: ovis sdk call <toolName> [--key value]") }] };
+    expect(await problems(evals, fenced(list + " --workspace-id W"))).toEqual([]);
+  });
+
+  test("rejects unknown names, malformed JSON and an argument belonging to a different tool", () => {
+    expect(sdkSurfaceProblems("Run `ovis sdk guide missing`")).toEqual(["unknown guide missing"]);
+    expect(sdkSurfaceProblems("Try `ovis sdk describe missing.tool` or `sessions.unknown`")).toEqual([
+      "unknown SDK tool missing.tool", "unknown SDK tool sessions.unknown",
+    ]);
+    const command = (input: string) => sdkSurfaceProblems(`ovis sdk call tasks.read --input '${input}'`);
+    expect(command('{"id":"T"}')).toEqual([]);
+    expect(command('{"id":}')[0]).toContain("--input requires valid JSON");
+    expect(command('{"paneId":"P"}')[0]).toContain("tasks.read --input");
+    expect(command('{"id":"T","force":true}')[0]).toContain("tasks.read --input");
+  });
+});
+
+describe("coordinated runs by the typed workspace policy", () => {
+  const root = join(import.meta.dir, "..");
+  const { scenarios } = (JSON.parse(readFileSync(join(root, "skills/ovis-workspace/evals/evals.json"), "utf8")) as Evals).runs!;
+
+  test("come out as the scenarios say without parsing guide prose", () => {
+    expect(scenarios.length).toBeGreaterThan(0);
+    for (const run of scenarios) expect(playRun(run), run.name).toEqual(run.expect);
+  });
+
+  test("show with one command whether a worktree holds only code the person already works with", () => withTempDir("skill-trust-", (dir) => {
+    const git = (cwd: string, ...args: string[]) => {
+      const { exitCode, stderr } = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd });
+      if (exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${stderr.toString()}`);
+    };
+    const own = join(dir, "own"), commit = (name: string) => git(own, "commit", "--allow-empty", "-m", name);
+    git(dir, "init", "-q", "-b", "main", own);
+    commit("default branch");
+    git(own, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(own, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    commit("own work");
+    git(own, "checkout", "-q", "-b", "fork-pr", "origin/main");
+    commit("a stranger's");
+    git(own, "checkout", "-q", "main");
+    const says = (base: string, name: string) => {
+      const path = join(dir, name);
+      git(own, "worktree", "add", "-q", "-b", name, path, base);
+      const command = checkoutCommand.replace("WORKTREE_PATH", path).replace("COORDINATOR_PATH", own);
+      const checkFrom = (cwd: string) => Bun.spawnSync(["sh", "-c", command], { cwd }).stdout.toString().trim();
+      const trusted = checkFrom(own);
+      expect(checkFrom(path)).toBe(trusted);
+      return trusted;
+    };
+    expect([says("HEAD", "a"), says("origin/main", "b"), says("fork-pr", "c")]).toEqual(["same", "same", ""]);
+    // a repository that does not know its default branch still knows its own commit
+    git(own, "symbolic-ref", "-d", "refs/remotes/origin/HEAD");
+    expect([says("HEAD", "d"), says("origin/main", "e")]).toEqual(["same", ""]);
+  }));
 });

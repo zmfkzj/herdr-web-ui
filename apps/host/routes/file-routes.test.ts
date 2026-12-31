@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +7,7 @@ import { createOvisClient } from "../../../packages/sdk/index.ts";
 import * as herdr from "../herdr/client.ts";
 import { HerdrError } from "../herdr/client.ts";
 import { setFilePoolOptions } from "../platform/file-pool.ts";
+import { pageFileHooks } from "../services/files/file-page.ts";
 import { createServer } from "../index.ts";
 
 describe("file routes", () => {
@@ -54,18 +55,14 @@ describe("file routes", () => {
   });
 
   it("finds a relative path in the named pane's folder, and none when herdr cannot say it", async () => {
-    const get = spyOn(herdr, "paneGet").mockImplementation(async (paneId) => ({ pane_id: paneId, workspace_id: "w1", tab_id: "w1:t1", cwd: folder, agent_status: "idle" }) as unknown as Awaited<ReturnType<typeof herdr.paneGet>>);
-    try {
-      const found = await fetch(url("/api/fs/stat?pane_id=w1:p1&path=notes.txt"));
-      expect(found.status).toBe(200);
-      expect(await found.json()).toMatchObject({ name: "notes.txt", size: 5 });
-      get.mockImplementation(async (paneId) => { throw new HerdrError("pane_not_found", `pane ${paneId} not found`); });
-      expect(await error(await fetch(url("/api/fs/stat?pane_id=w1:p1&path=notes.txt")))).toEqual([404, "pane_unknown"]);
-      expect(await error(await fetch(url(`/api/fs/stat?pane_id=w1:p1&path=${q(join(folder, "missing.txt"))}`)))).toEqual([404, "not_found"]);
-      expect((await fetch(url(`/api/fs/stat?pane_id=w1:p1&path=${q(notes)}`))).status).toBe(200);
-    } finally {
-      get.mockRestore();
-    }
+    using get = spyOn(herdr, "paneGet").mockImplementation(async (paneId) => ({ pane_id: paneId, workspace_id: "w1", tab_id: "w1:t1", cwd: folder, agent_status: "idle" }) as unknown as Awaited<ReturnType<typeof herdr.paneGet>>);
+    const found = await fetch(url("/api/fs/stat?pane_id=w1:p1&path=notes.txt"));
+    expect(found.status).toBe(200);
+    expect(await found.json()).toMatchObject({ name: "notes.txt", size: 5 });
+    get.mockImplementation(async (paneId) => { throw new HerdrError("pane_not_found", `pane ${paneId} not found`); });
+    expect(await error(await fetch(url("/api/fs/stat?pane_id=w1:p1&path=notes.txt")))).toEqual([404, "pane_unknown"]);
+    expect(await error(await fetch(url(`/api/fs/stat?pane_id=w1:p1&path=${q(join(folder, "missing.txt"))}`)))).toEqual([404, "not_found"]);
+    expect((await fetch(url(`/api/fs/stat?pane_id=w1:p1&path=${q(notes)}`))).status).toBe(200);
   });
 
   it("prefers foreground_cwd for relative images even when pane.cwd has another copy", async () => {
@@ -77,17 +74,13 @@ describe("file routes", () => {
     const image = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg"><title>${label}</title></svg>`;
     writeFileSync(parentImage, image("pane cwd"));
     writeFileSync(foregroundImage, image("foreground cwd"));
-    const get = spyOn(herdr, "paneGet").mockImplementation(async (paneId) => ({ pane_id: paneId, cwd: folder, foreground_cwd: foreground }) as unknown as Awaited<ReturnType<typeof herdr.paneGet>>);
-    try {
-      const stat = await fetch(url(`/api/fs/stat?pane_id=w1:p1&path=${q("./out/diagram.svg")}`));
-      expect(stat.status).toBe(200);
-      const info = await stat.json() as { path: string };
-      expect(info.path).toBe(foregroundImage);
-      const bytes = await fetch(url(`/api/fs/file?pane_id=w1:p1&path=${q(info.path)}`));
-      expect(await bytes.text()).toBe(image("foreground cwd"));
-    } finally {
-      get.mockRestore();
-    }
+    using _get = spyOn(herdr, "paneGet").mockImplementation(async (paneId) => ({ pane_id: paneId, cwd: folder, foreground_cwd: foreground }) as unknown as Awaited<ReturnType<typeof herdr.paneGet>>);
+    const stat = await fetch(url(`/api/fs/stat?pane_id=w1:p1&path=${q("./out/diagram.svg")}`));
+    expect(stat.status).toBe(200);
+    const info = await stat.json() as { path: string };
+    expect(info.path).toBe(foregroundImage);
+    const bytes = await fetch(url(`/api/fs/file?pane_id=w1:p1&path=${q(info.path)}`));
+    expect(await bytes.text()).toBe(image("foreground cwd"));
   });
 
   it("answers a folder's project icon, or none", async () => {
@@ -227,7 +220,7 @@ describe("SDK files thin client against real host", () => {
 
   it("allows owner and paired drive device for stat/read/text, enforces outside_pane on text, and refuses watch with 403 read_only", async () => {
     const baseUrl = `http://127.0.0.1:${app.port}`;
-    const get = spyOn(herdr, "paneGet").mockImplementation(async (paneId) => ({
+    using _get = spyOn(herdr, "paneGet").mockImplementation(async (paneId) => ({
       pane_id: paneId,
       workspace_id: "w1",
       tab_id: "w1:t1",
@@ -235,66 +228,85 @@ describe("SDK files thin client against real host", () => {
       agent_status: "idle",
     }) as unknown as Awaited<ReturnType<typeof herdr.paneGet>>);
 
-    try {
-      for (const auth of [{ token: OWNER_TOKEN }, { deviceToken: driveToken }] as const) {
-        await using client = createOvisClient({ url: baseUrl, ...auth });
+    for (const auth of [{ token: OWNER_TOKEN }, { deviceToken: driveToken }] as const) {
+      await using client = createOvisClient({ url: baseUrl, ...auth });
 
-        const relStat = await client.files.stat({ path: "notes.txt", paneId: "w1:p1" });
-        expect(relStat).toMatchObject({ name: "notes.txt", kind: "text" });
+      const relStat = await client.files.stat({ path: "notes.txt", paneId: "w1:p1" });
+      expect(relStat).toMatchObject({ name: "notes.txt", kind: "text" });
 
-        const absStat = await client.files.stat({ path: insideFile });
-        expect(absStat).toMatchObject({ name: "notes.txt", kind: "text" });
+      const absStat = await client.files.stat({ path: insideFile });
+      expect(absStat).toMatchObject({ name: "notes.txt", kind: "text" });
 
-        const relRead = await client.files.read({ path: "notes.txt", paneId: "w1:p1" });
-        expect(relRead.text()).toBe("inside line 1\ninside line 2\n");
+      const relRead = await client.files.read({ path: "notes.txt", paneId: "w1:p1" });
+      expect(relRead.text()).toBe("inside line 1\ninside line 2\n");
 
-        const absRead = await client.files.read({ path: outsideFile });
-        expect(absRead.text()).toBe("outside secret\n");
+      const absRead = await client.files.read({ path: outsideFile });
+      expect(absRead.text()).toBe("outside secret\n");
 
-        if (!textSupported) {
-          // the host's text route is Linux and macOS only; elsewhere it refuses rather than guessing
-          await expect(client.files.text({ paneId: "w1:p1", path: "notes.txt" })).rejects.toMatchObject({
-            code: "unsupported_platform",
-            details: { status: 501 },
-          });
-          continue;
-        }
-        const relText = await client.files.text({ paneId: "w1:p1", path: "notes.txt" });
-        expect(relText).toMatchObject({
-          path: realpathSync(insideFile),
-          text: "inside line 1\ninside line 2\n",
-          line_endings: "lf",
+      if (!textSupported) {
+        // the host's text route is Linux and macOS only; elsewhere it refuses rather than guessing
+        await expect(client.files.text({ paneId: "w1:p1", path: "notes.txt" })).rejects.toMatchObject({
+          code: "unsupported_platform",
+          details: { status: 501 },
         });
-        expect(relText.revision).toMatch(/^[0-9a-f]{64}$/);
-
-        const absText = await client.files.text({ paneId: "w1:p1", path: insideFile });
-        expect(absText.revision).toBe(relText.revision);
-
-        await expect(client.files.text({ paneId: "w1:p1", path: outsideFile })).rejects.toMatchObject({
-          kind: "forbidden",
-          code: "outside_pane",
-          details: { status: 403 },
-        });
+        continue;
       }
+      const relText = await client.files.text({ paneId: "w1:p1", path: "notes.txt" });
+      expect(relText).toMatchObject({
+        path: realpathSync(insideFile),
+        text: "inside line 1\ninside line 2\n",
+        line_endings: "lf",
+      });
+      expect(relText.revision).toMatch(/^[0-9a-f]{64}$/);
 
-      await using watchClient = createOvisClient({ url: baseUrl, deviceToken: watchToken });
-      await expect(watchClient.files.stat({ path: "notes.txt", paneId: "w1:p1" })).rejects.toMatchObject({
+      const absText = await client.files.text({ paneId: "w1:p1", path: insideFile });
+      expect(absText.revision).toBe(relText.revision);
+
+      await expect(client.files.text({ paneId: "w1:p1", path: outsideFile })).rejects.toMatchObject({
         kind: "forbidden",
-        code: "read_only",
+        code: "outside_pane",
         details: { status: 403 },
       });
-      await expect(watchClient.files.read({ path: "notes.txt", paneId: "w1:p1" })).rejects.toMatchObject({
-        kind: "forbidden",
-        code: "read_only",
-        details: { status: 403 },
-      });
-      await expect(watchClient.files.text({ paneId: "w1:p1", path: "notes.txt" })).rejects.toMatchObject({
-        kind: "forbidden",
-        code: "read_only",
-        details: { status: 403 },
-      });
-    } finally {
-      get.mockRestore();
     }
+
+    await using watchClient = createOvisClient({ url: baseUrl, deviceToken: watchToken });
+    await expect(watchClient.files.stat({ path: "notes.txt", paneId: "w1:p1" })).rejects.toMatchObject({
+      kind: "forbidden",
+      code: "read_only",
+      details: { status: 403 },
+    });
+    await expect(watchClient.files.read({ path: "notes.txt", paneId: "w1:p1" })).rejects.toMatchObject({
+      kind: "forbidden",
+      code: "read_only",
+      details: { status: 403 },
+    });
+    await expect(watchClient.files.text({ paneId: "w1:p1", path: "notes.txt" })).rejects.toMatchObject({
+      kind: "forbidden",
+      code: "read_only",
+      details: { status: 403 },
+    });
   });
+});
+
+it("sends no more of a large file once the device that reads it is removed", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ovis-file-ends-"))), film = join(root, "film.mp4"), MIB = 1024 * 1024;
+  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir: join(root, "state"), token: "fictional-token", tailscaleOwner: null, machines: false, sidecar: false });
+  // it takes no room on the disk, and is far more than what is under way between the two
+  writeFileSync(film, "");
+  truncateSync(film, 200 * MIB);
+  // however busy this machine is, its disk is no slow one
+  pageFileHooks.fastDiskMs = 60_000;
+  try {
+    const { devices } = app.context.services, phone = devices.pair(devices.startPairing().code, "Phone", "drive")!;
+    const answer = await fetch(`http://127.0.0.1:${app.port}/api/fs/file?download=1&path=${encodeURIComponent(film)}`, { headers: { authorization: `Device ${phone.token}` } }), reader = answer.body!.getReader();
+    let came = 0;
+    const read = async () => { const { done, value } = await reader.read(); came += value?.length ?? 0; return !done; };
+    expect([answer.status, await read(), devices.revoke(phone.device.id)]).toEqual([200, true, true]);
+    await expect((async () => { while (await read()); })()).rejects.toThrow();
+    expect(came).toBeLessThan(40 * MIB);
+  } finally {
+    delete pageFileHooks.fastDiskMs;
+    await app.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

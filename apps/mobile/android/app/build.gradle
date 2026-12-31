@@ -92,8 +92,8 @@ android {
         applicationId "sh.ovis.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 21
-        versionName "1.0.13"
+        versionCode 22
+        versionName "1.0.14"
         buildConfigField "String", "PREVIEW_FEED", '""'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField "String", "APP_ORIGIN", "\"${appOrigin}\""
@@ -250,6 +250,8 @@ dependencies {
     testImplementation "org.json:json:20240303"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    // AlertsOnThePhoneTest hands OvisMessagingService a push as FCM does (PushPhone)
+    androidTestImplementation "com.google.firebase:firebase-messaging:26.0.1"
     implementation project(':capacitor-cordova-android-plugins')
 }
 
