@@ -14,6 +14,8 @@ bun run build:remote linux-x64
 HERDR_BUNDLE_PTY_SIDECAR=/absolute/path/to/arm64/ovis-pty-sidecar bun run build:remote linux-arm64
 ```
 
+On a **Linux x64 build host** targeting `linux-x64`, the optional `ovis-agy-reader` helper pages through large Antigravity histories. It needs a C compiler, `sqlite3.h` and the static `libsqlite3.a`. On Debian/Ubuntu, install `build-essential` and `libsqlite3-dev` **on the build host**, then rebuild. The `sqlite3` command or runtime library alone is not enough. Without these files the bundle still works, but Antigravity uses the snapshot reader with its size limit. The remote PC needs no SQLite development package.
+
 The target is `linux-x64`, `linux-arm64`, `darwin-x64` or `darwin-arm64`; omitting it selects the build machine's OS and CPU. For cross-compilation you also need Bun's target compiler runtime available on the build machine. When in doubt, build natively on a matching machine and copy the **pair** of files below to the connection server. Use a PTY compatible with the destination's operating system and C library. There is no Windows SSH setup.
 
 The command builds the current client in a clean staging directory, compiles the CLI/host (`ovis-server`), includes the integrations, Rust PTY host and its verification record, and checks the architectures. Native builds run a PTY smoke test. The output for `linux-x64` is:

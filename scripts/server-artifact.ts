@@ -11,14 +11,29 @@ export { binaryName };
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
+const sqliteLink = ["-Wl,-Bstatic", "-lsqlite3", "-Wl,-Bdynamic", "-lm", "-ldl", "-pthread"];
+
+/** Ask the selected compiler, not pkg-config: a shared library alone cannot be shipped in this helper. */
+function canLinkSqlite(compiler: string): boolean {
+  return Bun.spawnSync([compiler, "-std=c11", "-x", "c", "-", ...sqliteLink, "-o", "/dev/null"], {
+    cwd: root, env: process.env, stdout: "ignore", stderr: "ignore",
+    stdin: Buffer.from("#include <sqlite3.h>\nint main(void) { return sqlite3_libversion_number() == 0; }\n"),
+  }).success;
+}
+
 /** Link SQLite into the Linux x64 helper, so the installed server works without a system SQLite library for it. */
-export async function buildAgyReader(dir: string): Promise<string> {
+export async function buildAgyReader(dir: string, { optional = false } = {}): Promise<string | undefined> {
   const compiler = Bun.which(process.env.CC || "cc");
+  // A local build can use snapshots. Releases always run the real build with full compiler diagnostics.
+  if (optional && (!compiler || !canLinkSqlite(compiler))) {
+    console.warn("Skipping optional ovis-agy-reader; Antigravity will use the snapshot reader. For paged history, install a C compiler and SQLite development files (libsqlite3-dev on Debian/Ubuntu) on the build host.");
+    return undefined;
+  }
   if (!compiler) throw new Error("Building ovis-agy-reader requires a C compiler (cc or CC)");
   const program = join(dir, "ovis-agy-reader");
   const build = Bun.spawn([
     compiler, "-std=c11", "-O2", "apps/host/agents/agy/native/agy-reader.c",
-    "-Wl,-Bstatic", "-lsqlite3", "-Wl,-Bdynamic", "-lm", "-ldl", "-pthread", "-o", program,
+    ...sqliteLink, "-o", program,
   ], { cwd: root, env: process.env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
   if (await build.exited !== 0) throw new Error("Could not build ovis-agy-reader. Install the SQLite headers and static library (libsqlite3-dev on Debian and Ubuntu).");
   const packed = `${program}.gz`;
@@ -34,7 +49,7 @@ export async function buildServerBinary(platform: ServerPlatform, outfile: strin
   const staging = mkdtempSync(join(dirname(resolve(root, outfile)), ".agy-reader-"));
   try {
     let reader: string | undefined;
-    try { reader = await buildAgyReader(staging); }
+    try { reader = await buildAgyReader(staging, { optional: !release }); }
     catch (error) {
       if (release) throw error;
       console.warn(`${error instanceof Error ? error.message : String(error)} Using the existing snapshot reader.`);
