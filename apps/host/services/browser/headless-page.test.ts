@@ -484,6 +484,70 @@ function withFakeBrowser(how: string, run: (fake: FakeBrowser) => Promise<void>)
   });
 }
 
+it.skipIf(process.platform !== "linux")("shares one managed Chrome start when Ubuntu's Snap launcher cannot create the Ovis lock", () => withFakeBrowser("", async ({ saves, started, left }) => {
+  const dir = dirname(saves), profile = join(dir, "agent-browser"), snap = join(dir, "chromium-browser");
+  writeFileSync(snap, `#!/bin/sh
+echo 'Failed to create ${profile}/SingletonLock: Permission denied (13)' >&2
+exit 21
+exec /snap/bin/chromium "$@"
+`, { mode: 0o700 });
+  let installs = 0;
+  const browser = new AgentBrowser(profile, false, saves, () => snap, async () => { installs++; return join(dir, "chrome"); });
+  const pages = await Promise.all([browser.openPage(EVENTS), browser.openPage(EVENTS)]);
+  try {
+    expect(installs).toBe(1);
+    expect(started()).toHaveLength(1);
+    expect(started()[0]).toContain(`--user-data-dir=${profile}`);
+  } finally { for (const page of pages) page.close(); }
+  await until(() => left().profile.length === 0);
+}));
+
+it.skipIf(process.platform !== "linux")("keeps the sandbox and reuses a private Snap profile when managed Chrome cannot start its sandbox", () => withFakeBrowser("no-sandbox", async ({ saves }) => {
+  const dir = dirname(saves), profile = join(dir, "agent-browser"), snap = join(dir, "chromium-browser"), common = join(dir, "snap/chromium/common");
+  mkdirSync(join(common, "tmp"), { recursive: true });
+  writeFileSync(join(common, "how"), "");
+  writeFileSync(snap, `#!/bin/sh
+for arg do
+  case "$arg" in
+    --no-sandbox) exit 1 ;;
+    --user-data-dir='${profile}') echo 'Failed to create ${profile}/SingletonLock: Permission denied (13)' >&2; exit 21 ;;
+  esac
+done
+exec "${join(dir, "chrome")}" "$@"
+exec /snap/bin/chromium "$@"
+`, { mode: 0o700 });
+  let installs = 0;
+  await withEnv({ HOME: dir, OVIS_BROWSER_NO_SANDBOX: undefined }, async () => {
+    for (let i = 0; i < 2; i++) {
+      const browser = new AgentBrowser(profile, false, saves, () => snap, async () => { installs++; return join(dir, "chrome"); });
+      const page = await browser.openPage(EVENTS);
+      page.close();
+      await until(() => readdirSync(join(common, "tmp")).length === 0);
+    }
+  });
+  expect(installs).toBe(1);
+  const id = readFileSync(join(profile, "snap-profile"), "utf8");
+  expect(readdirSync(common).filter((name) => name.startsWith("ovis-"))).toEqual([`ovis-${id}`]);
+  expect(statSync(join(common, `ovis-${id}`)).mode & 0o777).toBe(0o700);
+}));
+
+it.skipIf(process.platform !== "linux")("does not switch browsers for a held profile, unrelated permissions, non-Snap launchers or disabled management", () => withTempDir("ovis-snap-", async (dir) => {
+  const profile = join(dir, "agent-browser"), snap = join(dir, "chromium-browser");
+  let installs = 0;
+  const manage = async () => { installs++; return null; };
+  const deny = (name: string, wrapper = true) => writeFileSync(snap, `#!/bin/sh\necho 'Failed to create ${profile}/${name}: Permission denied (13)' >&2\nexit 21\n${wrapper ? 'exec /snap/bin/chromium "$@"' : ""}\n`, { mode: 0o700 });
+  const open = (automatic = true) => new AgentBrowser(profile, false, dir, () => snap, automatic ? manage : null).openPage(EVENTS);
+  deny("Preferences");
+  await expect(open()).rejects.toThrow("Preferences");
+  deny("SingletonLock", false);
+  await expect(open()).rejects.toThrow("Permission denied");
+  deny("SingletonLock");
+  await expect(open(false)).rejects.toThrow("Permission denied");
+  symlinkSync("another-pc-1", join(profile, "SingletonLock"));
+  await expect(open()).rejects.toThrow("another browser has the agent profile");
+  expect(installs).toBe(0);
+}));
+
 it.skipIf(process.platform === "win32")("closes the browser over its pipe, with no signal, so that it leaves nothing in the profile or the temp folder for the next one", () => withFakeBrowser("", async ({ browser, left, found, heard, gone }) => {
   (await browser.openPage(EVENTS)).close();
   // the next browser starts once the one before it is gone: what it finds is what that one left

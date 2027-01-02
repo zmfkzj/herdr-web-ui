@@ -4,7 +4,7 @@
  * file descriptors 3 and 4 (`--remote-debugging-pipe`), so no port is opened that another program on this PC could
  * reach.
  *
- * The browser keeps one profile, the agent profile, in a folder of Ovis's state (AGENT_BROWSER_DIR), never the PC
+ * The browser keeps one profile, the agent profile, in Ovis's state (or its own Snap folder, see snap-chromium.ts), never the PC
  * user's own browser profile, and does not take over their account of this PC there: what an agent signs in to stays
  * signed in for the next control. A control may ask for a fresh profile instead: its page then opens in a browser
  * context of its own (`Target.createBrowserContext`), empty, kept in memory and gone with the control. The browser runs
@@ -32,6 +32,7 @@ import { libraryHint, missingLibraries, sandboxHint } from "./chrome-diagnostics
 import { type Cdp, overPipe } from "./chrome-cdp.ts";
 import { type Browser, type Came, comes, type Made, NotStarted, type OpenPage, openTab, type Screen, type Tab } from "./controlled-page.ts";
 import { Downloads, downloadsFolder } from "./page-downloads.ts";
+import { isSnapChromium, snapProfile } from "./snap-chromium.ts";
 import { SCREEN_RATIO, type VirtualScreen } from "./virtual-screen.ts";
 
 /** The agent profile's folder, in Ovis's state folder. */
@@ -49,6 +50,9 @@ const PROFILE_COOKIE = "SingletonCookie";
  * measured for a browser that runs on this PC, and for a lock that names another PC.
  */
 const PROFILE_IN_USE = 21;
+
+class ProfileLockDenied extends Error {}
+class NoSandbox extends Error {}
 
 /** Where Chrome, Chromium, Edge or Brave is on this PC: OVIS_CHROME_PATH when set, else the usual places. */
 export function findChrome(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -304,14 +308,17 @@ async function startBrowser(chrome: string, shared: string, mac: boolean, saves:
         const timer = setTimeout(resolve, LAST_WORDS_MS);
         void saidAll.then(() => { clearTimeout(timer); resolve(); });
       });
-      if (/No usable sandbox|Failed to move to new namespace/.test(said)) throw new Error(sandboxHint());
+      if (/No usable sandbox|Failed to move to new namespace/.test(said)) throw new NoSandbox(sandboxHint());
       const missing = missingLibraries(said);
       if (missing.length) throw new Error(libraryHint(missing));
       // By that code Chrome left the profile to the browser that has it. Its own lock, had it written one, went as it
       // ended (clearLock): the lock on the profile is that browser's. Without the code a lock there says nothing: one
       // a browser of this PC left behind gives way to the next start, and is still there if that start failed first
       const theirs = code === PROFILE_IN_USE ? linkIn(profile, PROFILE_LOCK) : null;
-      throw new Error(theirs === null ? `the browser ended as it started. It said: ${said.trim().slice(0, 500)}` : `another browser has the agent profile (its lock ${join(profile, PROFILE_LOCK)} reads ${theirs})`);
+      if (theirs !== null) throw new Error(`another browser has the agent profile (its lock ${join(profile, PROFILE_LOCK)} reads ${theirs})`);
+      const message = `the browser ended as it started. It said: ${said.trim().slice(0, 500)}`;
+      if (said.includes(`Failed to create ${join(profile, PROFILE_LOCK)}: Permission denied (13)`) && !isHeld(profile)) throw new ProfileLockDenied(message);
+      throw new Error(message);
     }
     // each by itself: one that it does not take keeps out no other
     await Promise.all(cookies.map((cookie) => cdp.call("Storage.setCookies", { cookies: [cookie] }).catch(() => undefined)));
@@ -410,14 +417,40 @@ export class AgentBrowser {
     private readonly shows: Shows | null = null,
   ) {}
 
+  private async launch(program: string, profile = this.profile): Promise<Running> {
+    try {
+      return await startBrowser(program, profile, this.mac, this.saves, () => { this.pages += 1; return () => this.release(); }, this.forgotten, this.shows);
+    } catch (error) { throw new NotStarted(nameOf(program), error); }
+  }
+
+  private async start(): Promise<Running> {
+    const system = this.finds();
+    if (system === null) {
+      const managed = await this.manages?.();
+      if (!managed) throw new Error("no Chrome, Chromium, Edge or Brave found (set OVIS_CHROME_PATH)");
+      return this.launch(managed);
+    }
+    // Explicit paths and hosts with automatic downloads disabled never change browsers or profiles.
+    if (!this.manages || !isSnapChromium(system)) return this.launch(system);
+    const existing = snapProfile(this.profile, false);
+    if (existing) return this.launch(system, existing);
+    try { return await this.launch(system); } catch (error) {
+      if (!(error instanceof NotStarted && error.cause instanceof ProfileLockDenied)) throw error;
+      console.warn("Snap Chromium cannot create the Ovis profile lock. Trying managed Chrome.");
+      const managed = await this.manages();
+      if (!managed || managed === system) throw error;
+      try { return await this.launch(managed); } catch (fallback) {
+        // Ubuntu may also restrict user namespaces for downloaded Chrome. Never turn off its sandbox.
+        if (!(fallback instanceof NotStarted && fallback.cause instanceof NoSandbox)) throw fallback;
+        console.warn("Managed Chrome has no usable sandbox. Trying Chromium with a private Ovis profile in Snap storage.");
+        return this.launch(system, snapProfile(this.profile, true)!);
+      }
+    }
+  }
+
   private running(): Promise<Running> {
     if (this.current === null) {
-      const starting = this.previous.then(async () => {
-        let program = this.finds();
-        if (program === null && this.manages !== null) program = await this.manages();
-        if (program === null) throw new Error("no Chrome, Chromium, Edge or Brave found (set OVIS_CHROME_PATH)");
-        try { return await startBrowser(program, this.profile, this.mac, this.saves, () => { this.pages += 1; return () => this.release(); }, this.forgotten, this.shows); } catch (error) { throw new NotStarted(nameOf(program), error); }
-      });
+      const starting = this.previous.then(() => this.start());
       this.current = starting;
       // from here on it knows better: a sign-in that ended there does not come back, though it crashes
       void starting.then(() => { this.forgotten = []; }, () => undefined);

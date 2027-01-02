@@ -279,6 +279,11 @@ browser keeps one profile in Ovis's state folder, so sign-ins last from one cont
 an empty profile of its own. It does not take over the account of the computer either, as Edge would by itself in a new
 profile. A sign-in that its site keeps only until the browser closes lasts until Ovis is started again.
 
+On Ubuntu, if Snap Chromium cannot lock that profile, Ovis tries its managed Chrome. If that Chrome cannot
+start its sandbox either, Ovis keeps a separate agent profile in `~/snap/chromium/common/ovis-<id>` instead.
+The ID is in `agent-browser/snap-profile` in Ovis's state folder. Deleting the state folder forgets that ID but
+does not delete the Snap profile. An explicit `OVIS_CHROME_PATH` or `OVIS_MANAGED_CHROME=0` disables these retries.
+
 With `own` (`true`, or the one they named: `"chrome"`, `"aside"`), `browser.control` drives the page in the person's own
 Chrome or Aside instead, where they are signed in: on this PC, or on another one that it reaches over SSH. Chrome may be
 there on macOS or Linux, Aside on macOS alone. They connect it once in the Browser settings of the new Ovis, with Microsoft's
